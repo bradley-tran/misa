@@ -16,7 +16,7 @@ global_asm!(
     .text
     .globl vectors
 vectors:
-    .quad dispatch, page_fault, trap
+    .quad dispatch, page_fault, trap, soft_refill
 trap:
     // Deliver the synchronous exception to the RV32 direct-mode vector.
     mov eax, [r15 + {pc}]
@@ -96,6 +96,28 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     stop::<BUG>()
 }
 
+fn resolve(va: u32, access: Access, shadow: bool) -> Option<(sv32::Mapping, u32)> {
+    // SAFETY: the high direct map covers disjoint, aligned state and RAM.
+    // One VP runs and the host does not access these bytes until an exit.
+    let cpu = unsafe { &mut *((HIGH + STATE) as *mut Cpu) };
+    let ram = unsafe { core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u32, RAM_SIZE / 4) };
+    if shadow != (cpu.tlb_mask == 0) {
+        stop::<BUG>();
+    }
+    cpu.faults += shadow as u32;
+    match walk(ram, cpu.satp, va, access) {
+        Ok(mapping) => {
+            cpu.refills += 1;
+            Some((mapping, cpu.tlb_mask))
+        }
+        Err(cause) => {
+            cpu.scause = cause;
+            cpu.stval = va;
+            None
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn refill(address: u64, error: u64) -> u32 {
     // Only supervisor data accesses in the low 4 GiB belong to the guest.
@@ -108,28 +130,38 @@ extern "C" fn refill(address: u64, error: u64) -> u32 {
     } else {
         Access::Store
     };
-
-    // SAFETY: the high direct map covers disjoint, aligned state and RAM.
-    // One VP runs and the host does not access these bytes until an exit.
-    let cpu = unsafe { &mut *((HIGH + STATE) as *mut Cpu) };
-    let ram = unsafe { core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u32, RAM_SIZE / 4) };
-    cpu.faults += 1;
-    match walk(ram, cpu.satp, va, access) {
-        Ok(mapping) => {
-            let target = RAM + (mapping.pa & !(PAGE - 1));
-            let pte = (1u64 << 63) | target as u64 | if mapping.writable { 3 } else { 1 };
-            let slot = HIGH + SHADOW + (va as usize / PAGE) * 8;
-            // SAFETY: the shadow array has one slot for every possible VPN.
-            unsafe {
-                (slot as *mut u64).write_volatile(pte);
-                asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
-            }
-            0
-        }
-        Err(cause) => {
-            cpu.scause = cause;
-            cpu.stval = va;
-            1
-        }
+    let Some((mapping, _)) = resolve(va, access, true) else {
+        return 1;
+    };
+    let target = RAM + (mapping.pa & !(PAGE - 1));
+    let pte = (1u64 << 63) | target as u64 | if mapping.writable { 3 } else { 1 };
+    let slot = HIGH + SHADOW + (va as usize / PAGE) * 8;
+    // SAFETY: the shadow array has one slot for every possible VPN.
+    unsafe {
+        (slot as *mut u64).write_volatile(pte);
+        asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
     }
+    0
+}
+
+// The generated caller expects the translated address, or zero on a trap.
+#[unsafe(no_mangle)]
+extern "C" fn soft_refill(va: u32, store: u32) -> u64 {
+    let access = if store == 0 {
+        Access::Load
+    } else {
+        Access::Store
+    };
+    let Some((mapping, mask)) = resolve(va, access, false) else {
+        return 0;
+    };
+    let index = ((va >> 12) & mask) as usize;
+    if index >= Backend::Tlb1024.entries() {
+        stop::<BUG>();
+    }
+    let entry = Entry::new(va, mapping.pa, mapping.writable);
+    // SAFETY: the aligned table is reserved in the high map. Only this VP
+    // touches it and the generated code resumes after this write completes.
+    unsafe { ((HIGH + TLB) as *mut Entry).add(index).write(entry) };
+    (HIGH + RAM + mapping.pa) as u64
 }

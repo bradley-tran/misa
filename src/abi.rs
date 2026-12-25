@@ -9,6 +9,7 @@ pub const STATE: usize = 0xa000;
 pub const STACK_TOP: usize = 0x1_0000;
 pub const RUNTIME: usize = STACK_TOP;
 pub const DISPATCH_TABLE: usize = 0x8_0000;
+pub const TLB: usize = 0x9_0000;
 pub const CODE_CACHE: usize = 0x10_0000;
 pub const SHADOW: usize = 0x20_0000;
 // One 8-byte x64 leaf entry for each of the 2^20 RV32 virtual pages.
@@ -16,6 +17,64 @@ pub const SHADOW_SIZE: usize = (1 << 20) * 8;
 pub const RAM: usize = SHADOW + SHADOW_SIZE;
 pub const RAM_SIZE: usize = 4 << 20;
 pub const MEMORY_SIZE: usize = RAM + RAM_SIZE;
+pub const VECTOR_COUNT: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Shadow,
+    Tlb64,
+    Tlb256,
+    Tlb1024,
+}
+
+impl Backend {
+    pub const ALL: [Self; 4] = [Self::Shadow, Self::Tlb64, Self::Tlb256, Self::Tlb1024];
+
+    pub const fn entries(self) -> usize {
+        match self {
+            Self::Shadow => 0,
+            Self::Tlb64 => 64,
+            Self::Tlb256 => 256,
+            Self::Tlb1024 => 1024,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Shadow => "shadow",
+            Self::Tlb64 => "tlb64",
+            Self::Tlb256 => "tlb256",
+            Self::Tlb1024 => "tlb1024",
+        }
+    }
+}
+
+// VPN + 1 leaves zero invalid, even for VA zero. A second tag allows
+// the JIT to check write permission with the same single comparison.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Entry {
+    pub read: u32,
+    pub write: u32,
+    pub bias: u64,
+}
+
+impl Entry {
+    pub fn new(va: u32, pa: usize, writable: bool) -> Self {
+        let tag = (va >> 12) + 1;
+        Self {
+            read: tag,
+            write: if writable { tag } else { 0 },
+            bias: (HIGH + RAM + pa - va as usize) as u64,
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<Entry>() == 16);
+    assert!(DISPATCH_TABLE + PAGE * 2 <= TLB);
+    assert!(TLB + Backend::Tlb1024.entries() * size_of::<Entry>() <= CODE_CACHE);
+};
 
 // The experiment executes from one fixed RV32 instruction page.
 pub const CODE_VA: u32 = 0x1000;
@@ -35,6 +94,9 @@ pub struct Cpu {
     pub scause: u32,
     pub stval: u32,
     pub faults: u32,
+    pub refills: u32,
+    pub invalidations: u32,
+    pub tlb_mask: u32,
     pub blocks_left: u32,
 }
 

@@ -3,6 +3,8 @@ mod jit;
 mod sv32;
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+mod bench;
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod demo;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod machine;
@@ -11,19 +13,39 @@ mod whp;
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 fn run() -> Result<(), String> {
-    let mut args = std::env::args().skip(1);
-    let demo = args.next().unwrap_or_else(|| "all".into());
-    if args.next().is_some() {
-        return Err("Usage: misa [all|sum|protect|remap]".into());
-    }
-    match demo.as_str() {
-        "-h" | "--help" => println!("Usage: misa [all|sum|protect|remap]"),
-        "all" => {
-            for name in demo::NAMES {
-                demo::run(name)?;
-            }
+    use abi::Backend;
+    const USAGE: &str = "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]\n       misa bench [--quick]";
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let (demo, selection) = match args.as_slice() {
+        ["bench"] => return bench::run(false),
+        ["bench", "--quick"] => return bench::run(true),
+        ["-h" | "--help"] => {
+            println!("{USAGE}");
+            return Ok(());
         }
-        name => demo::run(name)?,
+        [] => ("all", "shadow"),
+        ["--backend", b] => ("all", *b),
+        [name] => (*name, "shadow"),
+        [name, "--backend", b] => (*name, *b),
+        _ => return Err(USAGE.into()),
+    };
+    let backends = if selection == "all" {
+        &Backend::ALL[..]
+    } else {
+        std::slice::from_ref(
+            Backend::ALL
+                .iter()
+                .find(|b| b.name() == selection)
+                .ok_or(USAGE)?,
+        )
+    };
+    if demo == "all" {
+        for name in demo::NAMES {
+            demo::run(name, backends)?;
+        }
+    } else {
+        demo::run(demo, backends)?;
     }
     Ok(())
 }

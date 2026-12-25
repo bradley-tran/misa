@@ -19,6 +19,15 @@ fn main() {
         return;
     }
     let rustc = env::var_os("RUSTC").unwrap();
+    let version = Command::new(&rustc).arg("-V").output().unwrap();
+    println!(
+        "cargo:rustc-env=MISA_RUSTC={}",
+        String::from_utf8(version.stdout).unwrap().trim()
+    );
+    println!(
+        "cargo:rustc-env=MISA_PROFILE={}",
+        env::var("PROFILE").unwrap()
+    );
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let obj = out.join("runtime.obj");
     let exe = out.join("runtime.exe");
@@ -82,6 +91,6 @@ fn main() {
     }
     assert!(dword(opt + 56) <= abi::DISPATCH_TABLE - abi::RUNTIME);
     let entry = dword(opt + 16);
-    assert!(entry + 24 <= image.len());
+    assert!(entry + abi::VECTOR_COUNT * 8 <= image.len());
     println!("cargo:rustc-env=MISA_VECTORS={entry}");
 }

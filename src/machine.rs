@@ -10,11 +10,11 @@ use crate::{
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.exe"));
 const ROOT: usize = PAGE;
 const CODE_PT: usize = 2 * PAGE;
-const DATA_PT: usize = 3 * PAGE;
+pub const DATA_PT: usize = 3 * PAGE;
 const ROM: usize = 4 * PAGE;
-const DATA: usize = 5 * PAGE;
-const OTHER: usize = 6 * PAGE;
-const DATA_VA: usize = 0x4000_0000;
+pub const DATA: usize = 5 * PAGE;
+pub const OTHER: usize = 6 * PAGE;
+pub const DATA_VA: usize = 0x4000_0000;
 // Terminal guest handler. Read the saved trap state into t0..t2, then
 // stop at EBREAK so the host can verify what the guest observed.
 const HANDLER: [u32; 4] = [0x1410_22f3, 0x1420_2373, 0x1430_23f3, 0x0010_0073];
@@ -24,12 +24,13 @@ fn put64(mem: &mut [u8], at: usize, value: u64) {
     mem[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn setup_x64(mem: &mut [u8]) -> (u64, u64) {
+fn setup_x64(mem: &mut [u8]) -> (u64, u64, u64) {
     mem[RUNTIME..RUNTIME + IMAGE.len()].copy_from_slice(IMAGE);
     let vectors = env!("MISA_VECTORS").parse::<usize>().unwrap();
-    let dispatch = u64::from_le_bytes(IMAGE[vectors..vectors + 8].try_into().unwrap());
-    let handler = u64::from_le_bytes(IMAGE[vectors + 8..vectors + 16].try_into().unwrap());
-    let trap = u64::from_le_bytes(IMAGE[vectors + 16..vectors + 24].try_into().unwrap());
+    let [dispatch, handler, trap, soft_refill]: [u64; VECTOR_COUNT] = std::array::from_fn(|i| {
+        let addr = vectors + i * 8;
+        u64::from_le_bytes(IMAGE[addr..addr + 8].try_into().unwrap())
+    });
 
     // One PML4 entry. The first four PDPT entries cover 4 GiB of 4 KiB
     // shadow pages. All leaves are absent until the first access.
@@ -55,7 +56,7 @@ fn setup_x64(mem: &mut [u8]) -> (u64, u64) {
         (handler & 0xffff) | 0x8e00_0008_0000 | ((handler & 0xffff_0000) << 32),
     );
     put64(mem, gate + 8, handler >> 32);
-    (dispatch, trap)
+    (dispatch, trap, soft_refill)
 }
 
 fn ram(mem: &mut [u8]) -> &mut [u32] {
@@ -70,7 +71,7 @@ fn cpu(mem: &mut [u8]) -> &mut Cpu {
     unsafe { &mut *bytes.as_mut_ptr().cast() }
 }
 
-fn pte(pa: usize, flags: u32) -> u32 {
+pub fn pte(pa: usize, flags: u32) -> u32 {
     ((pa as u32 >> 12) << 10) | V | flags
 }
 
@@ -94,89 +95,166 @@ fn setup_guest(mem: &mut [u8], program: &[u32]) {
     words[(ROM + VECTOR_OFFSET) / 4..(ROM + PAGE) / 4].copy_from_slice(&HANDLER);
 }
 
-fn translate(mem: &mut [u8], next: &mut usize) -> Result<(), String> {
-    let Cpu { pc, satp, .. } = *cpu(mem);
-    let offset = pc.wrapping_sub(CODE_VA) as usize;
-    if offset >= PAGE || !offset.is_multiple_of(4) {
-        return Err(format!("PC {pc:#010x} outside the aligned demo code page"));
+pub struct Machine {
+    vm: Vm,
+    dispatch: u64,
+    backend: Backend,
+    next: usize,
+    pub translations: usize,
+}
+
+impl Machine {
+    pub fn new(program: &[u32], backend: Backend) -> Result<Self, String> {
+        if program.is_empty() || program.len() > VECTOR_OFFSET / 4 {
+            return Err("program must fit before the code page's trap vector".into());
+        }
+        let mut vm = Vm::new()?;
+        let (dispatch, trap, soft_refill) = setup_x64(vm.memory());
+        setup_guest(vm.memory(), program);
+        cpu(vm.memory()).tlb_mask = backend.entries().saturating_sub(1) as u32;
+        vm.start(dispatch, trap, soft_refill)?;
+        Ok(Self {
+            vm,
+            dispatch,
+            backend,
+            next: CODE_CACHE,
+            translations: 0,
+        })
     }
-    let words = ram(mem);
-    let fetch = sv32::walk(words, satp, pc, Access::Fetch)
-        .map_err(|cause| format!("instruction fetch failed at {pc:#010x}, scause={cause}"))?;
-    let code = jit::translate(pc, &words[fetch.pa / 4..(fetch.pa + PAGE - offset) / 4])?;
-    let end = *next + code.len();
-    if end > SHADOW {
-        return Err("translation cache full".into());
+
+    pub fn cpu(&mut self) -> &mut Cpu {
+        cpu(self.vm.memory())
     }
-    mem[*next..end].copy_from_slice(&code);
-    put64(mem, DISPATCH_TABLE + offset * 2, (HIGH + *next) as u64);
-    *next = end;
-    Ok(())
+
+    pub fn ram(&mut self) -> &mut [u32] {
+        ram(self.vm.memory())
+    }
+
+    pub fn code_bytes(&self) -> usize {
+        self.next - CODE_CACHE
+    }
+
+    pub fn translate(&mut self, pc: u32, clear_prefix: bool) -> Result<(), String> {
+        let offset = pc.wrapping_sub(CODE_VA) as usize;
+        if offset >= PAGE || !offset.is_multiple_of(4) {
+            return Err(format!("PC {pc:#010x} outside the aligned demo code page"));
+        }
+        let backend = self.backend;
+        let satp = self.cpu().satp;
+        let words = self.ram();
+        let fetch = sv32::walk(words, satp, pc, Access::Fetch)
+            .map_err(|cause| format!("instruction fetch failed at {pc:#010x}, scause={cause}"))?;
+        let mut code = jit::translate(
+            pc,
+            &words[fetch.pa / 4..(fetch.pa + PAGE - offset) / 4],
+            backend,
+        )?;
+        if clear_prefix {
+            code.splice(..0, jit::clear_prefix(backend));
+        }
+        let end = self.next + code.len();
+        if end > SHADOW {
+            return Err("translation cache full".into());
+        }
+        let mem = self.vm.memory();
+        mem[self.next..end].copy_from_slice(&code);
+        put64(mem, DISPATCH_TABLE + offset * 2, (HIGH + self.next) as u64);
+        self.next = end;
+        self.translations += 1;
+        Ok(())
+    }
+
+    pub fn redispatch(&mut self) -> Result<(), String> {
+        self.vm.redispatch(self.dispatch)
+    }
+
+    // A timed benchmark calls this once and requires BREAK.
+    pub fn enter(&mut self) -> Result<u8, String> {
+        match self.vm.run()? {
+            port @ (TRANSLATE | BREAK) => Ok(port),
+            BUDGET => Err("guest block limit reached".into()),
+            BUG => Err("unexpected fault or panic in Ring 0 runtime".into()),
+            port => Err(format!("unknown runtime exit port {port:#x}")),
+        }
+    }
+
+    pub fn run(mut self) -> Result<Report, String> {
+        let mut whp_returns = 0;
+        loop {
+            whp_returns += 1;
+            if self.enter()? == BREAK {
+                return Ok(Report {
+                    cpu: *self.cpu(),
+                    ram: self.ram().to_vec(),
+                    translations: self.translations,
+                    code_bytes: self.code_bytes(),
+                    whp_returns,
+                });
+            }
+            let pc = self.cpu().pc;
+            self.translate(pc, false)?;
+            self.redispatch()?;
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct Report {
     pub cpu: Cpu,
-    pub data: u32,
-    pub data_pte: u32,
+    pub ram: Vec<u32>,
     pub translations: usize,
     pub code_bytes: usize,
     pub whp_returns: usize,
 }
 
-pub fn run(program: &[u32]) -> Result<Report, String> {
-    if program.is_empty() || program.len() > VECTOR_OFFSET / 4 {
-        return Err("demo must fit before the code page's trap vector".into());
-    }
-    let mut vm = Vm::new()?;
-    let (dispatch, trap) = setup_x64(vm.memory());
-    setup_guest(vm.memory(), program);
-    vm.start(dispatch, trap)?;
-    let mut next = CODE_CACHE;
-    let mut translations = 0;
-    let mut whp_returns = 0;
-    loop {
-        let port = vm.run()?;
-        whp_returns += 1;
-        match port {
-            TRANSLATE => {
-                translate(vm.memory(), &mut next)?;
-                translations += 1;
-                vm.redispatch(dispatch)?;
-            }
-            BREAK => {
-                let state = *cpu(vm.memory());
-                let words = ram(vm.memory());
-                return Ok(Report {
-                    cpu: state,
-                    data: words[DATA / 4],
-                    data_pte: words[DATA_PT / 4],
-                    translations,
-                    code_bytes: next - CODE_CACHE,
-                    whp_returns,
-                });
-            }
-            BUDGET => return Err("guest block limit reached".into()),
-            BUG => return Err("unexpected fault or panic in Ring 0 runtime".into()),
-            _ => return Err(format!("unknown runtime exit port {port:#x}")),
+impl Report {
+    pub fn compare(&self, other: &Self) -> Result<(), String> {
+        let guest = |c: &Cpu| (c.x, c.pc, c.satp, c.stvec, c.sepc, c.scause, c.stval);
+        if guest(&self.cpu) != guest(&other.cpu) {
+            return Err(format!(
+                "guest state mismatch: {:#x?} vs {:#x?}",
+                self.cpu, other.cpu
+            ));
         }
+        if let Some(i) = self.ram.iter().zip(&other.ram).position(|(a, b)| a != b) {
+            return Err(format!(
+                "RAM mismatch at PA {:#x}: {:#x} vs {:#x}",
+                i * 4,
+                self.ram[i],
+                other.ram[i]
+            ));
+        }
+        Ok(())
     }
 }
+
+// Serialize hardware tests to avoid concurrent WHP partition setup.
+#[cfg(test)]
+pub static WHP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Concurrent WHP partition setup in one test process can return
-    // ERROR_VID_PARTITION_ALREADY_EXISTS. Serialize hardware tests only.
-    static WHP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn check_all(program: &[u32], check: impl Fn(Backend, &Report)) {
+        let mut first: Option<Report> = None;
+        for backend in Backend::ALL {
+            let report = Machine::new(program, backend).unwrap().run().unwrap();
+            check(backend, &report);
+            if let Some(reference) = &first {
+                reference.compare(&report).unwrap();
+            } else {
+                first = Some(report);
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires an active WHP hypervisor"]
     fn demos() {
         let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
         for name in crate::demo::NAMES {
-            crate::demo::run(name).unwrap();
+            crate::demo::run(name, &Backend::ALL).unwrap();
         }
     }
 
@@ -185,10 +263,11 @@ mod tests {
     fn misaligned_access_traps_before_touching_memory() {
         let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
         for (word, cause) in [(0x0015_2583, 4), (0x00a5_20a3, 6)] {
-            let result = run(&[0x4000_0537, word, 0x0010_0073]).unwrap();
-            assert_eq!(result.cpu.x[5..8], [CODE_VA + 4, cause, 0x4000_0001]);
-            assert_eq!(result.cpu.faults, 0);
-            assert_eq!(result.data, 0);
+            check_all(&[0x4000_0537, word, 0x0010_0073], |_, result| {
+                assert_eq!(result.cpu.x[5..8], [CODE_VA + 4, cause, 0x4000_0001]);
+                assert_eq!((result.cpu.faults, result.cpu.refills), (0, 0));
+                assert_eq!(result.ram[DATA / 4], 0);
+            });
         }
     }
 
@@ -196,20 +275,82 @@ mod tests {
     #[ignore = "requires an active WHP hypervisor"]
     fn load_into_x0_still_faults_and_address_wraps() {
         let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
-        // addi zero,zero,1; lw zero,-4(zero); ebreak
-        let result = run(&[0x0010_0013, 0xffc0_2003, 0x0010_0073]).unwrap();
-        assert_eq!(result.cpu.x[0], 0);
-        assert_eq!(result.cpu.x[5..8], [CODE_VA + 4, 13, 0xffff_fffc]);
-        assert_eq!(result.cpu.faults, 1);
+        check_all(
+            &[0x0010_0013, 0xffc0_2003, 0x0010_0073],
+            |backend, result| {
+                assert_eq!(result.cpu.x[0], 0);
+                assert_eq!(result.cpu.x[5..8], [CODE_VA + 4, 13, 0xffff_fffc]);
+                assert_eq!(result.cpu.faults, (backend == Backend::Shadow) as u32);
+                assert_eq!(result.cpu.refills, 0);
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an active WHP hypervisor"]
+    fn colliding_page_zero_and_writable_page_have_distinct_permissions() {
+        let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+        // Both VPNs occupy slot zero for every TLB size. A refill must
+        // replace both tags and preserve the offset within the new page.
+        let program = [
+            0x4000_0537, // lui a0,0x40000
+            0x0000_2583, // lw a1,0(zero)
+            0x06b5_2e23, // sw a1,124(a0)
+            0x07c5_2603, // lw a2,124(a0)
+            0x0000_2683, // lw a3,0(zero)
+            0x00b0_2023, // sw a1,0(zero) -> denied
+            0x0010_0073,
+        ];
+        let mut first: Option<Report> = None;
+        for backend in Backend::ALL {
+            let mut vm = Machine::new(&program, backend).unwrap();
+            vm.ram()[CODE_PT / 4] = pte(OTHER, R);
+            let report = vm.run().unwrap();
+            assert_eq!(report.cpu.x[11..14], [42, 42, 42]);
+            assert_eq!(report.cpu.x[5..8], [CODE_VA + 20, 15, 0]);
+            assert_eq!(report.ram[(DATA + 124) / 4], 42);
+            assert_eq!(report.ram[CODE_PT / 4], pte(OTHER, R | A));
+            assert_eq!(report.ram[DATA_PT / 4], pte(DATA, R | W | A | D));
+            assert_eq!(
+                report.cpu.refills,
+                if backend == Backend::Shadow { 2 } else { 3 }
+            );
+            if let Some(reference) = &first {
+                reference.compare(&report).unwrap();
+            } else {
+                first = Some(report);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an active WHP hypervisor"]
+    fn fence_clears_only_active_tlb_bytes() {
+        let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+        for &backend in &Backend::ALL[1..] {
+            let mut vm = Machine::new(&[0x1200_0073, 0x0010_0073], backend).unwrap();
+            let end = TLB + backend.entries() * size_of::<Entry>();
+            vm.vm.memory()[TLB - 1..=end].fill(0xff);
+            vm.translate(CODE_VA, false).unwrap();
+            assert_eq!(vm.enter().unwrap(), BREAK);
+            let mem = vm.vm.memory();
+            assert_eq!((mem[TLB - 1], mem[end]), (0xff, 0xff));
+            assert!(mem[TLB..end].iter().all(|&b| b == 0));
+        }
     }
 
     #[test]
     #[ignore = "requires an active WHP hypervisor"]
     fn execution_budget_bounds_a_cached_loop() {
         let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(
-            run(&[0x0000_0063]).unwrap_err(),
-            "guest block limit reached"
-        );
+        for backend in Backend::ALL {
+            assert_eq!(
+                Machine::new(&[0x0000_0063], backend)
+                    .unwrap()
+                    .run()
+                    .unwrap_err(),
+                "guest block limit reached"
+            );
+        }
     }
 }

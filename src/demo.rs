@@ -1,7 +1,7 @@
 use crate::{
-    abi::{BLOCK_LIMIT, CODE_VA},
-    machine::{self, Report},
-    sv32::{A, D},
+    abi::{BLOCK_LIMIT, Backend, CODE_VA},
+    machine::{DATA, DATA_PT, Machine, OTHER, Report, pte},
+    sv32::{A, D, R, W},
 };
 
 // All programs are actual little-endian RV32 instruction words.
@@ -40,34 +40,16 @@ const REMAP: &[u32] = &[
 
 pub const NAMES: [&str; 3] = ["sum", "protect", "remap"];
 
-pub fn run(name: &str) -> Result<(), String> {
-    let program = match name {
-        "sum" => SUM,
-        "protect" => PROTECT,
-        "remap" => REMAP,
-        _ => {
-            return Err(format!(
-                "unknown demo {name:?}. Use sum, protect, remap or all."
-            ));
-        }
-    };
-    let report = machine::run(program)?;
-    let Report {
-        cpu,
-        translations,
-        code_bytes,
-        ..
-    } = report;
-    let blocks = BLOCK_LIMIT - cpu.blocks_left;
+fn verify(name: &str, report: &Report) -> Result<String, String> {
+    let cpu = &report.cpu;
+    let data = report.ram[DATA / 4];
+    let pages = &report.ram[DATA_PT / 4..];
     let (ok, result) = match name {
         "sum" => (
             cpu.scause == 0
                 && cpu.x[13] == 36
-                && report.data == 36
-                && report.data_pte & (A | D) == A | D
-                && cpu.faults == 2
-                && blocks == 9
-                && translations == 3,
+                && data == 36
+                && pages[0] == pte(DATA, R | W | A | D),
             format!("sum = {}, A/D set", cpu.x[13]),
         ),
         "protect" => (
@@ -78,28 +60,104 @@ pub fn run(name: &str) -> Result<(), String> {
                 && cpu.stval == 0x4000_1000
                 && cpu.x[12] == 99
                 && cpu.x[13] == 0
-                && report.data == 0
-                && cpu.faults == 2,
+                && data == 0
+                && pages[1] == pte(DATA, R | A),
             format!(
                 "guest caught store page fault at PC {:#x}, address {:#x}, memory unchanged",
                 cpu.sepc, cpu.stval
             ),
         ),
         _ => (
-            cpu.scause == 0 && cpu.x[11] == 0 && cpu.x[14] == 42 && cpu.faults == 3,
+            cpu.scause == 0
+                && cpu.x[11] == 0
+                && cpu.x[14] == 42
+                && pages[0] == pte(OTHER, R | W | A)
+                && pages[2] == pte(DATA_PT, R | W | A | D),
             format!(
                 "same VA before/after SFENCE.VMA = {} / {}",
                 cpu.x[11], cpu.x[14]
             ),
         ),
     };
-    if !ok || report.whp_returns != translations + 1 {
-        return Err(format!("{name} failed verification: {report:#x?}"));
+    if !ok {
+        return Err(format!(
+            "{name} failed verification: {cpu:#x?}, data {data}, PTEs {:x?}",
+            &pages[..3]
+        ));
     }
-    println!("{name:7} PASS  {result}");
-    println!(
-        "        {blocks} blocks executed, {translations} translated ({code_bytes} bytes), {} local #PF, {} WHP returns",
-        cpu.faults, report.whp_returns
-    );
+    Ok(result)
+}
+
+pub fn run(name: &str, backends: &[Backend]) -> Result<(), String> {
+    let program = match name {
+        "sum" => SUM,
+        "protect" => PROTECT,
+        "remap" => REMAP,
+        _ => {
+            return Err(format!(
+                "unknown demo {name:?}. Use sum, protect, remap or all."
+            ));
+        }
+    };
+    let mut first: Option<Report> = None;
+    for &backend in backends {
+        let report = Machine::new(program, backend)?.run()?;
+        let result = verify(name, &report)?;
+        if let Some(reference) = &first {
+            reference
+                .compare(&report)
+                .map_err(|e| format!("{name} {}: {e}", backend.name()))?;
+        }
+        let cpu = report.cpu;
+        let blocks = BLOCK_LIMIT - cpu.blocks_left;
+        println!("{name:7} {:7} PASS  {result}", backend.name());
+        println!(
+            "        {blocks} blocks executed, {} translated ({} bytes), {} refills, {} local #PF, {} invalidations, {} WHP returns",
+            report.translations,
+            report.code_bytes,
+            cpu.refills,
+            cpu.faults,
+            cpu.invalidations,
+            report.whp_returns
+        );
+        if first.is_none() {
+            first = Some(report);
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an active WHP hypervisor"]
+    fn backend_counters() {
+        let _guard = crate::machine::WHP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for backend in Backend::ALL {
+            for (program, refills, faults, fences) in
+                [(SUM, 2, 2, 0), (PROTECT, 1, 2, 0), (REMAP, 3, 3, 1)]
+            {
+                let report = Machine::new(program, backend).unwrap().run().unwrap();
+                let c = report.cpu;
+                assert_eq!(c.refills, refills);
+                assert_eq!(
+                    c.faults,
+                    if backend == Backend::Shadow {
+                        faults
+                    } else {
+                        0
+                    }
+                );
+                assert_eq!(c.invalidations, fences);
+                assert_eq!(report.whp_returns, report.translations + 1);
+                if program == SUM {
+                    assert_eq!((BLOCK_LIMIT - c.blocks_left, report.translations), (9, 3));
+                }
+            }
+        }
+    }
 }

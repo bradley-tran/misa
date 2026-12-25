@@ -1,6 +1,6 @@
 //! A small RV32-to-x64 basic block translator. R15 points to Cpu and
-//! R14 holds the runtime dispatcher and R13 the trap entry. EAX and ECX
-//! are scratch registers.
+//! R14 holds the runtime dispatcher and R13 the trap entry. RBX points
+//! to the software TLB and R12 holds its Win64 refill function.
 //! Guest registers live in Cpu between instructions, including on faults.
 use crate::abi::*;
 use std::mem::offset_of;
@@ -45,11 +45,14 @@ fn decode(word: u32) -> Option<Instruction> {
 }
 
 #[derive(Default)]
-struct Block(Vec<u8>);
+struct Block {
+    bytes: Vec<u8>,
+    misses: Vec<(usize, usize, bool)>,
+}
 
 impl Block {
     fn emit(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(bytes);
+        self.bytes.extend_from_slice(bytes);
     }
 
     fn imm(&mut self, value: u32) {
@@ -76,31 +79,95 @@ impl Block {
         }
         // Trap before the native instruction can perform a split access.
         self.emit(&[0xf6, 0xc1, 3, 0x74, 0]); // test cl,3; jz aligned
-        let skip = self.0.len() - 1;
+        let skip = self.bytes.len() - 1;
         self.emit(&[0x41, 0x89, 0x8f]);
         self.imm(offset_of!(Cpu, stval) as u32);
         self.put(offset_of!(Cpu, scause), if store { 6 } else { 4 });
         self.emit(&[0x41, 0xff, 0xe5]); // jmp r13
-        self.0[skip] = (self.0.len() - skip - 1).try_into().unwrap();
+        self.bytes[skip] = (self.bytes.len() - skip - 1).try_into().unwrap();
+    }
+
+    // ECX holds the aligned, wrapped VA. Resolve it before reading the
+    // store source so a refill may clobber all volatile registers.
+    fn memory(&mut self, backend: Backend, source: Option<u8>) {
+        if backend != Backend::Shadow {
+            self.emit(&[0x89, 0xca, 0xc1, 0xea, 12]); // mov edx,ecx; shr edx,12
+            self.emit(&[0x89, 0xd0, 0x25]); // mov eax,edx; and eax,mask
+            self.imm(backend.entries() as u32 - 1);
+            self.emit(&[0xc1, 0xe0, 4, 0x48, 0x01, 0xd8]); // shl eax,4; add rax,rbx
+            let tag = if source.is_some() {
+                offset_of!(Entry, write)
+            } else {
+                offset_of!(Entry, read)
+            };
+            self.emit(&[0xff, 0xc2, 0x39, 0x50, tag as u8]); // inc edx; cmp [rax+tag],edx
+            self.emit(&[0x0f, 0x85]); // jne out-of-line refill
+            let patch = self.bytes.len();
+            self.imm(0);
+            self.emit(&[0x48, 0x03, 0x48, offset_of!(Entry, bias) as u8]); // add rcx,[rax+bias]
+            self.misses
+                .push((patch, self.bytes.len(), source.is_some()));
+        }
+        if let Some(rs) = source {
+            self.emit(&[0x41, 0x8b, 0x47, rs * 4]); // mov eax,[rs]
+        }
+        if backend == Backend::Shadow {
+            self.emit(&[0x67]); // use the low 4 GiB VA window
+        }
+        self.emit(&[if source.is_some() { 0x89 } else { 0x8b }, 0x01]); // mov [rcx],eax or mov eax,[rcx]
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        for (patch, resume, store) in std::mem::take(&mut self.misses) {
+            let displacement = (self.bytes.len() - patch - 4) as u32;
+            self.bytes[patch..patch + 4].copy_from_slice(&displacement.to_le_bytes());
+            self.emit(&[0xba]); // mov edx,store
+            self.imm(store as u32);
+            // RSP is 16-byte aligned at block entry. Reserve Win64 home space.
+            self.emit(&[0x48, 0x83, 0xec, 32, 0x41, 0xff, 0xd4]); // sub rsp,32; call r12
+            self.emit(&[0x48, 0x83, 0xc4, 32]); // add rsp,32
+            self.emit(&[0x48, 0x85, 0xc0, 0x75, 3, 0x41, 0xff, 0xe5]); // test rax,rax; jnz ok; jmp r13
+            self.emit(&[0x48, 0x89, 0xc1, 0xe9]); // mov rcx,rax; jmp resume
+            self.imm((resume as i32 - self.bytes.len() as i32 - 4) as u32);
+        }
+        self.bytes
     }
 
     fn jump(&mut self) {
         self.emit(&[0x41, 0xff, 0xe6]); // jmp r14
     }
 
-    fn flush(&mut self) {
-        // A global SFENCE.VMA clears the non-global low-window shadow
-        // entries. Reloading CR3 flushes stale x64 translations on this VP.
-        self.emit(&[0x48, 0xbf]); // mov rdi, shadow
-        self.emit(&((HIGH + SHADOW) as u64).to_le_bytes());
+    fn clear(&mut self, backend: Backend) {
+        let (table, bytes) = match backend {
+            Backend::Shadow => (SHADOW, SHADOW_SIZE),
+            _ => (TLB, backend.entries() * size_of::<Entry>()),
+        };
+        self.emit(&[0x48, 0xbf]); // mov rdi, table
+        self.emit(&((HIGH + table) as u64).to_le_bytes());
         self.emit(&[0xb9]); // mov ecx, entry count
-        self.imm((SHADOW_SIZE / 8) as u32);
+        self.imm((bytes / 8) as u32);
         self.emit(&[0x31, 0xc0, 0xf3, 0x48, 0xab]); // xor eax,eax; rep stosq
-        self.emit(&[0x0f, 0x20, 0xd8, 0x0f, 0x22, 0xd8]); // mov rax,cr3; mov cr3,rax
+    }
+
+    fn flush(&mut self, backend: Backend) {
+        self.clear(backend);
+        if backend == Backend::Shadow {
+            self.emit(&[0x0f, 0x20, 0xd8, 0x0f, 0x22, 0xd8]); // mov rax,cr3; mov cr3,rax
+        }
+        self.emit(&[0x41, 0xff, 0x87]); // inc dword ptr [r15+invalidations]
+        self.imm(offset_of!(Cpu, invalidations) as u32);
     }
 }
 
-pub fn translate(mut pc: u32, words: &[u32]) -> Result<Vec<u8>, String> {
+// Benchmark prefix for the data-free countdown loop only. No guest fence
+// ever skips its CR3 reload.
+pub fn clear_prefix(backend: Backend) -> Vec<u8> {
+    let mut block = Block::default();
+    block.clear(backend);
+    block.bytes
+}
+
+pub fn translate(mut pc: u32, words: &[u32], backend: Backend) -> Result<Vec<u8>, String> {
     let mut block = Block::default();
     for &word in words.iter().take(64) {
         let rd = ((word >> 7) & 31) as u8;
@@ -126,13 +193,13 @@ pub fn translate(mut pc: u32, words: &[u32]) -> Result<Vec<u8>, String> {
             Instruction::Lw(imm) => {
                 block.put(PC, pc);
                 block.address(rs1, imm, false);
-                block.emit(&[0x67, 0x8b, 0x01]); // mov eax,[ecx], even for rd=x0
+                block.memory(backend, None); // even for rd=x0
                 block.store_rd(rd);
             }
             Instruction::Sw(imm) => {
                 block.put(PC, pc);
                 block.address(rs1, imm, true);
-                block.emit(&[0x41, 0x8b, 0x47, rs2 * 4, 0x67, 0x89, 0x01]); // mov eax,[rs2]; mov [ecx],eax
+                block.memory(backend, Some(rs2));
             }
             Instruction::Branch { equal, delta } => {
                 block.emit(&[0x41, 0x8b, 0x47, rs1 * 4, 0x41, 0x3b, 0x47, rs2 * 4]); // cmp
@@ -144,9 +211,9 @@ pub fn translate(mut pc: u32, words: &[u32]) -> Result<Vec<u8>, String> {
                 block.emit(&[0x41, 0x89, 0x87]);
                 block.imm(PC as u32);
                 block.jump();
-                return Ok(block.0);
+                return Ok(block.finish());
             }
-            Instruction::SfenceAll => block.flush(),
+            Instruction::SfenceAll => block.flush(backend),
             Instruction::ReadCsr(field) => {
                 block.emit(&[0x41, 0x8b, 0x87]); // mov eax, [r15+field]
                 block.imm(field as u32);
@@ -155,19 +222,36 @@ pub fn translate(mut pc: u32, words: &[u32]) -> Result<Vec<u8>, String> {
             Instruction::Break => {
                 block.put(PC, pc);
                 block.emit(&[0xe6, BREAK, 0x0f, 0x0b]); // out; ud2
-                return Ok(block.0);
+                return Ok(block.finish());
             }
         }
         pc = pc.wrapping_add(4);
     }
     block.put(PC, pc);
     block.jump();
-    Ok(block.0)
+    Ok(block.finish())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn software_tags_and_page_offsets() {
+        for va in [0, 0x4000_0abc, 0xffff_fffc] {
+            let pa = 0x7000 + (va as usize & (PAGE - 1));
+            let clean = Entry::new(va, pa, false);
+            assert_ne!(clean.read, Entry::default().read);
+            assert_eq!(clean.write, 0);
+            let dirty = Entry::new(va, pa, true);
+            assert_eq!(dirty.write, clean.read);
+            assert_eq!(dirty.bias + va as u64, (HIGH + RAM + pa) as u64);
+            assert_eq!(
+                dirty.bias + (va & !0xfff) as u64,
+                (HIGH + RAM + 0x7000) as u64
+            );
+        }
+    }
+
     #[test]
     fn signed_offsets() {
         assert_eq!(decode(0xffc5_2603), Some(Instruction::Lw(-4)));
@@ -190,7 +274,9 @@ mod tests {
 
     #[test]
     fn ends_at_break() {
-        assert!(translate(CODE_VA, &[0x0010_0073, 0xffff_ffff]).is_ok());
-        assert!(translate(CODE_VA, &[0xffff_ffff]).is_err());
+        for backend in Backend::ALL {
+            assert!(translate(CODE_VA, &[0x0010_0073, 0xffff_ffff], backend).is_ok());
+            assert!(translate(CODE_VA, &[0xffff_ffff], backend).is_err());
+        }
     }
 }

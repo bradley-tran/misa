@@ -1,6 +1,6 @@
 # Misa roadmap
 
-**Current roadmap for Misa.** The first goal is to find out when WHP shadow paging pays off.
+**Current roadmap for Misa.** The [first measurements](benchmarks/v0.1.1/report.md) show when WHP shadow paging pays off.
 The first Linux target is a reproducible, single-hart RV32 system that reaches
 an interactive shell. Version numbers indicate proposed order.
 
@@ -10,30 +10,20 @@ The [three demos](src/demo.rs) exercise cached dispatch, Sv32 fault handling
 and remapping inside a WHP partition. They use a fixed instruction page, 4 MiB
 of guest RAM and a terminal trap handler. Keep all three as regression tests.
 
-## v0.1.1 — Compare shadow paging with a software TLB
+## v0.1.1 — Shadow paging and software TLBs (complete)
 
-**Question.** How many accesses per mapping does shadow paging need to break
-even, and how does that change when the guest frequently invalidates mappings?
+The three demos agree on architectural state and guest RAM across shadow
+paging and direct-mapped software TLBs with 64, 256 and 1,024 entries.
+All four use the same [Sv32 walker](src/sv32.rs) and block dispatcher.
 
-1. Separate the demos' architectural checks from expectations about x64 page
-   faults and block counts. Both backends must agree on registers, memory,
-   accessed and dirty bits, and the guest-visible trap state.
-2. Add a software TLB to the translated load/store path. Run hits and refills
-   inside the same WHP partition, sharing the [Sv32 walker](src/sv32.rs),
-   guest programs and block dispatcher. Keep the current shadow path intact
-   for the first comparison.
-3. Sweep working-set size and accesses per mapping. Include warm sequential
-   reads, seeded random page walks, first writes and repeated remaps. Measure
-   the current 8 MiB shadow-table clear separately.
-4. Record cold startup, translation time and steady-state time per guest
-   access separately. Count refills, local x64 faults, invalidations and
-   returns to the Windows application. Save the host CPU, Windows build,
-   workload parameters, raw samples, median and spread.
+Run `cargo run --release -- bench` to reproduce the [comparison](benchmarks/v0.1.1/report.md).
+On the reference host, shadow paging won many long, stable traversals.
+All three software TLBs won every tested remap interval. Clearing the 8 MiB
+shadow table alone took about 0.88 ms per warm iteration.
 
-**Done when** one command reproduces the comparison and a checked-in report
-identifies where each backend wins or where the results are inconclusive.
-Use the measured bottleneck to choose the next optimization. Revisit
-host-side GPA remapping as a third baseline if refill cost dominates.
+The next paging experiment should track populated shadow leaf tables,
+clear only those on a global fence and retain the CR3 reload. Rerun the
+same workloads to measure both fence savings and refill overhead.
 
 ## v0.1.2 — Run external RV32I programs
 
@@ -95,7 +85,7 @@ reports timings for both memory backends.
 
 ## Independent experiment — ARMv5TE register mapping
 
-Once the v0.1.1 measurement harness is available, compare fixed ARM-to-x64
+Use the v0.1.1 measurement harness to compare fixed ARM-to-x64
 register assignments with memory-backed guest registers on identical ARM
 instruction traces. Start with arithmetic, conditional execution and
 loads/stores. Account for the guest PC, flags and x64 registers reserved by

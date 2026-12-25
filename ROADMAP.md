@@ -25,19 +25,21 @@ The next paging experiment should track populated shadow leaf tables,
 clear only those on a global fence and retain the CR3 reload. Rerun the
 same workloads to measure both fence savings and refill overhead.
 
-## v0.1.2 — Run external RV32I programs
+## v0.1.2 — Run external RV32I programs (complete)
 
-- Load small, statically linked RV32 ELF files. Validate segments, set up a
-  stack and define how a test program reports its result.
-- Complete RV32I execution, including indirect control flow, byte and halfword
-  accesses, and precise exceptions. Replace the single-page dispatcher with
-  a bounded cache that handles multiple executable pages.
-- Compare register, memory and trap results against an independent reference
-  such as Spike. Report the first differing guest PC and instruction.
+The [ELF loader](src/elf.rs) maps static RV32I programs, sets up a guarded
+stack and accepts a 32-bit result through `ECALL`. The translator handles
+the full base integer instruction set with precise exceptions. A bounded
+dispatch table and code cache support multiple immutable executable pages.
 
-**Done when** a cross-compiled program calls a function on another page,
-returns and prints or reports the expected checksum. Run the same program
-and instruction tests through both memory backends.
+Run `cargo run --release -- run tests/fixtures/checksum.elf --backend all`.
+The [Rust fixture](tests/fixtures/checksum.rs) calls a function on a second
+page, returns and reports `0x6b5ad6ad` on each backend.
+
+The [differential tests](src/reference/whp.rs) check registers, memory and
+traps against a test-only Rust interpreter, then repeat the programs with
+normal cached blocks. See the [guest contract](README.md#guest-contract)
+and [test commands](README.md#tests).
 
 ## v0.2.0 — RV32IMA and supervisor execution
 

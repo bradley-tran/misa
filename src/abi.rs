@@ -9,6 +9,8 @@ pub const STATE: usize = 0xa000;
 pub const STACK_TOP: usize = 0x1_0000;
 pub const RUNTIME: usize = STACK_TOP;
 pub const DISPATCH_TABLE: usize = 0x8_0000;
+pub const DISPATCH_SLOTS: usize = 4096;
+pub const SLOT_SIZE: usize = 16; // PC tag, padding, x64 entry address (zero if vacant)
 pub const TLB: usize = 0x9_0000;
 pub const CODE_CACHE: usize = 0x10_0000;
 pub const SHADOW: usize = 0x20_0000;
@@ -72,16 +74,28 @@ impl Entry {
 
 const _: () = {
     assert!(size_of::<Entry>() == 16);
-    assert!(DISPATCH_TABLE + PAGE * 2 <= TLB);
+    assert!(SLOT_SIZE == 16); // dispatch uses a scale of four on a byte PC
+    assert!(DISPATCH_SLOTS.is_power_of_two());
+    assert!(DISPATCH_TABLE + DISPATCH_SLOTS * SLOT_SIZE <= TLB);
     assert!(TLB + Backend::Tlb1024.entries() * size_of::<Entry>() <= CODE_CACHE);
 };
 
-// The experiment executes from one fixed RV32 instruction page.
+// Base of the built-in demos and benchmarks.
 pub const CODE_VA: u32 = 0x1000;
 pub const TRANSLATE: u8 = 0xe0;
 pub const BREAK: u8 = 0xe1;
+pub const TRAP: u8 = 0xe2;
 pub const BUG: u8 = 0xe3;
 pub const BUDGET: u8 = 0xe4;
+pub const RESULT: u8 = 0xe5;
+pub const RESULT_CALL: u32 = 0x4d49_5341;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Break,
+    Result(u32),
+    Trap,
+}
 
 #[repr(C)]
 #[derive(Default, Debug, Clone, Copy)]

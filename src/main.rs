@@ -1,5 +1,8 @@
 mod abi;
+mod elf;
 mod jit;
+#[cfg(test)]
+mod reference;
 mod sv32;
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
@@ -14,21 +17,18 @@ mod whp;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 fn run() -> Result<(), String> {
     use abi::Backend;
-    const USAGE: &str = "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]\n       misa bench [--quick]";
+    const USAGE: &str = "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]\n       misa run <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]\n       misa bench [--quick]";
     let args: Vec<_> = std::env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let (demo, selection) = match args.as_slice() {
+    let (command, selection) = match args.as_slice() {
         ["bench"] => return bench::run(false),
         ["bench", "--quick"] => return bench::run(true),
         ["-h" | "--help"] => {
             println!("{USAGE}");
             return Ok(());
         }
-        [] => ("all", "shadow"),
-        ["--backend", b] => ("all", *b),
-        [name] => (*name, "shadow"),
-        [name, "--backend", b] => (*name, *b),
-        _ => return Err(USAGE.into()),
+        [cmd @ .., "--backend", b] => (cmd, *b),
+        cmd => (cmd, "shadow"),
     };
     let backends = if selection == "all" {
         &Backend::ALL[..]
@@ -40,12 +40,56 @@ fn run() -> Result<(), String> {
                 .ok_or(USAGE)?,
         )
     };
-    if demo == "all" {
-        for name in demo::NAMES {
-            demo::run(name, backends)?;
+    match command {
+        [] | ["all"] => {
+            for name in demo::NAMES {
+                demo::run(name, backends)?;
+            }
+            Ok(())
         }
-    } else {
-        demo::run(demo, backends)?;
+        ["run", path] => run_elf(path, backends),
+        ["run"] => Err(USAGE.into()),
+        [name] => demo::run(name, backends),
+        _ => Err(USAGE.into()),
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+fn run_elf(path: &str, backends: &[abi::Backend]) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let image = elf::Image::load(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    let mut first: Option<machine::Report> = None;
+    for &backend in backends {
+        let report = machine::Machine::from_image(&image, backend)?.run()?;
+        if let Some(reference) = &first {
+            reference
+                .compare(&report)
+                .map_err(|e| format!("{}: {e}", backend.name()))?;
+        }
+        let cpu = &report.cpu;
+        let result = match report.outcome {
+            abi::Outcome::Result(value) => format!("result = {value:#010x}"),
+            abi::Outcome::Trap => format!(
+                "trap at PC {:#010x}, scause={}, stval={:#010x}",
+                cpu.sepc, cpu.scause, cpu.stval
+            ),
+            abi::Outcome::Break => return Err("unexpected built-in stop".into()),
+        };
+        println!("{:7} {result}", backend.name());
+        println!(
+            "        {} blocks executed, {} translated ({} bytes), {} cache flushes, {} WHP returns",
+            abi::BLOCK_LIMIT - cpu.blocks_left,
+            report.translations,
+            report.code_bytes,
+            report.flushes,
+            report.whp_returns
+        );
+        if first.is_none() {
+            first = Some(report);
+        }
+    }
+    if first.is_some_and(|r| r.outcome == abi::Outcome::Trap) {
+        return Err(format!("{path}: unhandled guest exception"));
     }
     Ok(())
 }

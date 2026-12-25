@@ -18,25 +18,30 @@ global_asm!(
 vectors:
     .quad dispatch, page_fault, trap, soft_refill
 trap:
-    // Deliver the synchronous exception to the RV32 direct-mode vector.
+    // External images have no trap vector. Preserve all integer registers.
     mov eax, [r15 + {pc}]
     mov [r15 + {sepc}], eax
     mov eax, [r15 + {stvec}]
+    test eax, eax
+    jz terminal_trap
     mov [r15 + {pc}], eax
 dispatch:
     // R15 points to Cpu and R14 to this dispatcher for every JIT block.
-    mov eax, [r15 + {pc}]
-    sub eax, {base}
-    cmp eax, {page}
-    jae miss
-    test al, 3
-    jnz miss
-    mov rdx, {table}
-    mov rdx, [rdx + rax*2]  // (byte offset / 4) * sizeof(pointer)
-    test rdx, rdx
-    jz miss
     cmp dword ptr [r15 + {left}], 0
     je exhausted
+    mov eax, [r15 + {pc}]
+    test al, 3
+    jnz miss
+    mov ecx, eax
+    and ecx, {mask}
+    mov rdx, {table}
+    // (PC / 4 % slots) * 16. Mappings are immutable for this machine.
+    lea rdx, [rdx + rcx*4]
+    cmp [rdx], eax
+    jne miss
+    mov rdx, [rdx + 8]
+    test rdx, rdx
+    jz miss
     dec dword ptr [r15 + {left}]
     jmp rdx
 miss:
@@ -44,6 +49,9 @@ miss:
     ud2
 exhausted:
     out {budget}, al
+    ud2
+terminal_trap:
+    out {terminal}, al
     ud2
 
 page_fault:
@@ -78,12 +86,12 @@ retry:
     pc = const PC,
     sepc = const core::mem::offset_of!(Cpu, sepc),
     stvec = const core::mem::offset_of!(Cpu, stvec),
-    base = const CODE_VA,
-    page = const PAGE,
+    mask = const (DISPATCH_SLOTS - 1) * 4,
     table = const HIGH + DISPATCH_TABLE,
     left = const LEFT,
     translate = const TRANSLATE,
     budget = const BUDGET,
+    terminal = const TRAP,
 );
 
 fn stop<const PORT: u8>() -> ! {

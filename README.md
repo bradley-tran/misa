@@ -4,20 +4,65 @@ Misa (Multiple ISA) is an experimental CPU emulator built around dynamic binary
 translation and Windows Hypervisor Platform (WHP). The long-term goal is to run
 non-native Linux distributions on Windows.
 
-Misa translates a small subset of RV32 to x64 and runs the
-translated code alongside a freestanding Rust runtime at Ring 0 **inside a WHP
-partition**. It explores whether the x64 MMU can accelerate RISC-V Sv32 data
-accesses. ARMv5TE and direct register mapping remain future experiments.
+Misa runs freestanding RV32I ELF programs. It translates RV32I to x64 and
+executes the generated code alongside a Rust runtime at Ring 0 **inside a
+WHP partition**. It explores whether the x64 MMU can accelerate RISC-V
+Sv32 data accesses.
 
 The [v0.1.1 measurements](benchmarks/v0.1.1/report.md) compare shadow paging
 with three software TLB sizes. The [roadmap](ROADMAP.md) covers RV32IMA,
 Linux bring-up and the ARMv5TE experiment.
 
-## Run the demos
+## Run an RV32I program
 
 Use x64 Windows with Windows Hypervisor Platform enabled, an active hypervisor,
 the Rust `x86_64-pc-windows-msvc` toolchain and MSVC build tools. Cargo builds
 and embeds the runtime using `rustc` and the toolchain's `rust-lld`.
+
+```powershell
+cargo run --release -- run tests/fixtures/checksum.elf --backend all
+```
+
+Expect `result = 0x6b5ad6ad` on each backend. The [example](tests/fixtures/checksum.rs)
+uses a stack slot and a zero-initialized accumulator. It calls a function
+on another page, rotates the accumulator left by five bits before adding
+each byte from 0 through 255, then returns and reports the result.
+
+Use `misa run program.elf` for the default shadow backend or add
+`--backend tlb64`, `tlb256`, `tlb1024` or `all`. With `all`, Misa checks the
+outcome, registers, PC, trap state and all 4 MiB of RAM across fresh partitions.
+
+### Guest contract
+
+- Build a static little-endian ELF32 RISC-V executable for RV32I and ILP32
+  (`ET_EXEC`, zero ELF flags). Supply your own entry point. Dynamic loading,
+  TLS, Linux system calls and runtime relocations are unsupported.
+- The [loader](src/elf.rs) maps `PT_LOAD` segments at their virtual addresses,
+  copies file bytes and zero-fills the rest. Use separate 4 KiB pages for
+  each segment and match file and virtual page offsets. Supported permissions
+  are R, RW, X and RX. The aligned entry instruction must be in executable
+  file data. Code mappings stay fixed for the entire run.
+- The image, page tables and 64 KiB stack share 4 MiB of guest RAM.
+  The stack grows down from `sp = 0x80000000` with one unmapped guard page
+  below it. All other integer registers start at zero.
+- To finish, place the unsigned 32-bit result in `a0`, set `a7 = 0x4d495341`
+  and execute `ECALL`. Misa prints the full value and exits successfully.
+  Other environment calls, breakpoints and faults stop the program, report
+  the guest PC, `scause` and `stval`, and return a failing process status.
+
+### Rebuild the example
+
+The [ELF](tests/fixtures/checksum.elf) is included for normal builds and
+tests. To regenerate it with the [linker script](tests/fixtures/checksum.ld)
+and Rust's bundled linker, run these commands from the repository root.
+The included binary was built with Rust 1.100.1.
+
+```powershell
+rustup target add riscv32i-unknown-none-elf
+.\tests\fixtures\build.ps1
+```
+
+## Run the demos
 
 ```powershell
 cargo run --release
@@ -74,10 +119,12 @@ for timing boundaries, units, noise handling and interpretation.
    The low 4 GiB of its linear address space are reserved for RV32 virtual
    addresses. A separate mapping above 4 GiB gives the runtime access to the
    state, stack, code cache, page tables and guest RAM.
-2. The [dispatcher](src/runtime.rs) looks up the guest PC. On a miss it signals
-   the host with an I/O port exit. The [translator](src/jit.rs) checks and
-   translates a basic block on demand. The dispatcher can jump to cached
-   blocks without returning to the host.
+2. The [dispatcher](src/runtime.rs) checks a 4,096-entry direct-mapped
+   table tagged with full guest PCs. On a miss the host checks Sv32 execute
+   permission and [translates](src/jit.rs) up to 64 instructions within one
+   page. Control transfers end the block. On a hit the dispatcher jumps
+   directly to cached code. When a new block would overflow the 1 MiB code
+   cache the host clears the dispatch table before reusing the space.
 3. Shadow loads and stores use x64 address-size overrides. On a missing
    shadow mapping, the partition's vector 14 handler calls the shared
    [Sv32 walker](src/sv32.rs), installs a 4 KiB x64 page-table entry and
@@ -88,23 +135,24 @@ for timing boundaries, units, noise handling and interpretation.
    the same walker inside the partition. A separate write tag forces the
    first store to a clean mapping through the walker to set the dirty bit.
 5. Both paths route denied accesses to the runtime's trap entry.
-   The guest runs a small handler at `stvec`
+   External programs stop with the faulting registers intact.
+   Built-in programs run a small handler at `stvec`
    that reads `sepc`, `scause` and `stval` into `t0` through `t2`, then stops at
    `EBREAK`. The host verifies the values.
 
 ## Scope
 
-The [built-in programs](src/demo.rs) use one fixed 4 KiB instruction page,
-4 MiB of guest RAM, one hart and a fixed S-mode Sv32 context with SUM and MXR
-clear. The translator handles `LUI`, `ADDI`, `ADD`, `LW`, `SW`, `BEQ`, `BNE`,
-three read-only CSR operations, global `SFENCE.VMA` and a terminating `EBREAK`.
-The global fence clears all 8 MiB of shadow leaf entries and reloads CR3
-or clears just the active software TLB entries. Misaligned words trap.
-The demos have a 100,000-block limit. Benchmarks derive a checked block
-budget from their loop counts.
+Misa implements the RV32I base instructions on one hart in a fixed S-mode
+Sv32 context with SUM and MXR clear. Misaligned instruction targets, halfwords
+and words trap. `FENCE` has no work to do with one hart and ordinary RAM.
+The [demos](src/demo.rs) and benchmarks additionally support three CSR reads,
+global `SFENCE.VMA` and a terminating `EBREAK`. The global fence clears all
+8 MiB of shadow leaf entries and reloads CR3 or clears just the active software
+TLB entries. Demos and external programs have a 100,000-block limit. Benchmarks
+derive a checked block budget from their loop counts.
 
-There is no general binary loader, mutable instruction mapping, full privileged
-ISA, device model or Linux boot support yet.
+Multiplication, atomics, compressed instructions, `FENCE.I`, full privileged
+execution, devices and Linux boot remain future work.
 
 ## Tests
 
@@ -115,6 +163,10 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The first command runs host-side tests. The second also creates real WHP
-partitions to check the demos, trap behavior, execution limits, TLB collisions,
-fence boundaries, workload results and counters across all four backends.
+The first command runs host-side tests, including the checksum ELF in an
+[independent Rust interpreter](src/reference.rs). The second also creates WHP
+partitions. [Differential tests](src/reference/whp.rs) compare the JIT with the
+interpreter after each instruction on all four backends. A mismatch identifies
+the backend, guest PC, instruction and differing value. The tests repeat the
+programs with normal blocks, compare final RAM and registers, and exercise
+dispatch collisions, cache eviction, traps and the demo and benchmark counters.

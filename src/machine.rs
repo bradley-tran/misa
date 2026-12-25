@@ -1,7 +1,8 @@
-//! Load a small, fixed-layout S-mode machine. The guest's code page is
-//! immutable in the demo programs. Only data translations change.
+//! Single-hart S-mode machine. Both built-in programs and ELF images
+//! keep executable mappings immutable for the lifetime of the partition.
 use crate::{
     abi::*,
+    elf::Image,
     jit,
     sv32::{self, *},
     whp::Vm,
@@ -99,7 +100,11 @@ pub struct Machine {
     vm: Vm,
     dispatch: u64,
     backend: Backend,
+    profile: jit::Profile,
     next: usize,
+    emitted: usize,
+    flushes: usize,
+    whp_returns: usize,
     pub translations: usize,
 }
 
@@ -108,16 +113,37 @@ impl Machine {
         if program.is_empty() || program.len() > VECTOR_OFFSET / 4 {
             return Err("program must fit before the code page's trap vector".into());
         }
+        Self::start(backend, jit::Profile::Builtin, |mem| {
+            setup_guest(mem, program)
+        })
+    }
+
+    pub fn from_image(image: &Image, backend: Backend) -> Result<Self, String> {
+        Self::start(backend, jit::Profile::Elf, |mem| {
+            *cpu(mem) = image.initial_cpu();
+            image.install(ram(mem));
+        })
+    }
+
+    fn start(
+        backend: Backend,
+        profile: jit::Profile,
+        setup: impl FnOnce(&mut [u8]),
+    ) -> Result<Self, String> {
         let mut vm = Vm::new()?;
         let (dispatch, trap, soft_refill) = setup_x64(vm.memory());
-        setup_guest(vm.memory(), program);
+        setup(vm.memory());
         cpu(vm.memory()).tlb_mask = backend.entries().saturating_sub(1) as u32;
         vm.start(dispatch, trap, soft_refill)?;
         Ok(Self {
             vm,
             dispatch,
             backend,
+            profile,
             next: CODE_CACHE,
+            emitted: 0,
+            flushes: 0,
+            whp_returns: 0,
             translations: 0,
         })
     }
@@ -131,35 +157,49 @@ impl Machine {
     }
 
     pub fn code_bytes(&self) -> usize {
-        self.next - CODE_CACHE
+        self.emitted
     }
 
+    // Explicit pretranslation for benchmarks. During normal execution
+    // fetch failures instead become architectural traps.
     pub fn translate(&mut self, pc: u32, clear_prefix: bool) -> Result<(), String> {
-        let offset = pc.wrapping_sub(CODE_VA) as usize;
-        if offset >= PAGE || !offset.is_multiple_of(4) {
-            return Err(format!("PC {pc:#010x} outside the aligned demo code page"));
+        self.compile(pc, clear_prefix, false)
+            .map_err(|cause| format!("instruction fetch failed at {pc:#010x}, scause={cause}"))
+    }
+
+    fn compile(&mut self, pc: u32, clear_prefix: bool, step: bool) -> Result<(), u32> {
+        if pc & 3 != 0 {
+            return Err(0);
         }
         let backend = self.backend;
+        let profile = self.profile;
         let satp = self.cpu().satp;
         let words = self.ram();
-        let fetch = sv32::walk(words, satp, pc, Access::Fetch)
-            .map_err(|cause| format!("instruction fetch failed at {pc:#010x}, scause={cause}"))?;
-        let mut code = jit::translate(
-            pc,
-            &words[fetch.pa / 4..(fetch.pa + PAGE - offset) / 4],
-            backend,
-        )?;
+        let fetch = sv32::walk(words, satp, pc, Access::Fetch)?;
+        let start = fetch.pa / 4;
+        let remaining = (PAGE - fetch.pa % PAGE) / 4;
+        let count = if step { 1 } else { remaining };
+        let mut code = jit::translate(pc, &words[start..start + count], backend, profile);
         if clear_prefix {
             code.splice(..0, jit::clear_prefix(backend));
         }
-        let end = self.next + code.len();
-        if end > SHADOW {
-            return Err("translation cache full".into());
-        }
+        // A single <=64-instruction block always fits. The VP is stopped
+        // and no block links directly to another, so evict everything before
+        // overwriting even one byte of old code.
+        assert!(code.len() <= SHADOW - CODE_CACHE);
         let mem = self.vm.memory();
+        if self.next + code.len() > SHADOW {
+            mem[DISPATCH_TABLE..DISPATCH_TABLE + DISPATCH_SLOTS * SLOT_SIZE].fill(0);
+            self.next = CODE_CACHE;
+            self.flushes += 1;
+        }
+        let end = self.next + code.len();
         mem[self.next..end].copy_from_slice(&code);
-        put64(mem, DISPATCH_TABLE + offset * 2, (HIGH + self.next) as u64);
+        let slot = DISPATCH_TABLE + ((pc as usize / 4) % DISPATCH_SLOTS) * SLOT_SIZE;
+        put64(mem, slot, pc as u64);
+        put64(mem, slot + 8, (HIGH + self.next) as u64);
         self.next = end;
+        self.emitted += code.len();
         self.translations += 1;
         Ok(())
     }
@@ -170,36 +210,69 @@ impl Machine {
 
     // A timed benchmark calls this once and requires BREAK.
     pub fn enter(&mut self) -> Result<u8, String> {
+        self.whp_returns += 1;
         match self.vm.run()? {
-            port @ (TRANSLATE | BREAK) => Ok(port),
-            BUDGET => Err("guest block limit reached".into()),
+            port @ (TRANSLATE | BREAK | BUDGET | TRAP | RESULT) => Ok(port),
             BUG => Err("unexpected fault or panic in Ring 0 runtime".into()),
             port => Err(format!("unknown runtime exit port {port:#x}")),
         }
     }
 
-    pub fn run(mut self) -> Result<Report, String> {
-        let mut whp_returns = 0;
+    fn execute<const STEP: bool>(&mut self) -> Result<Option<Outcome>, String> {
         loop {
-            whp_returns += 1;
-            if self.enter()? == BREAK {
-                return Ok(Report {
-                    cpu: *self.cpu(),
-                    ram: self.ram().to_vec(),
-                    translations: self.translations,
-                    code_bytes: self.code_bytes(),
-                    whp_returns,
-                });
+            match self.enter()? {
+                BREAK => return Ok(Some(Outcome::Break)),
+                TRAP => return Ok(Some(Outcome::Trap)),
+                RESULT => return Ok(Some(Outcome::Result(self.cpu().x[10]))),
+                BUDGET => return Ok(None),
+                TRANSLATE => {
+                    let pc = self.cpu().pc;
+                    if let Err(cause) = self.compile(pc, false, STEP) {
+                        let cpu = self.cpu();
+                        cpu.sepc = pc;
+                        cpu.scause = cause;
+                        cpu.stval = pc;
+                        if cpu.stvec == 0 {
+                            return Ok(Some(Outcome::Trap));
+                        }
+                        cpu.pc = cpu.stvec;
+                    }
+                    self.redispatch()?;
+                }
+                _ => unreachable!(),
             }
-            let pc = self.cpu().pc;
-            self.translate(pc, false)?;
-            self.redispatch()?;
         }
+    }
+
+    // A fresh diagnostic machine uses single-instruction blocks throughout.
+    // Exhaustion is checked before fetching or translating the next PC.
+    #[cfg(test)]
+    pub fn step(&mut self) -> Result<Option<Outcome>, String> {
+        self.cpu().blocks_left = 1;
+        self.redispatch()?;
+        self.execute::<true>()
+    }
+
+    pub fn run(mut self) -> Result<Report, String> {
+        let outcome = self
+            .execute::<false>()?
+            .ok_or("guest block limit reached")?;
+        Ok(Report {
+            outcome,
+            cpu: *self.cpu(),
+            ram: self.ram().to_vec(),
+            translations: self.translations,
+            code_bytes: self.code_bytes(),
+            flushes: self.flushes,
+            whp_returns: self.whp_returns,
+        })
     }
 }
 
 #[derive(Debug)]
 pub struct Report {
+    pub outcome: Outcome,
+    pub flushes: usize,
     pub cpu: Cpu,
     pub ram: Vec<u32>,
     pub translations: usize,
@@ -210,6 +283,12 @@ pub struct Report {
 impl Report {
     pub fn compare(&self, other: &Self) -> Result<(), String> {
         let guest = |c: &Cpu| (c.x, c.pc, c.satp, c.stvec, c.sepc, c.scause, c.stval);
+        if self.outcome != other.outcome {
+            return Err(format!(
+                "outcome mismatch: {:?} vs {:?}",
+                self.outcome, other.outcome
+            ));
+        }
         if guest(&self.cpu) != guest(&other.cpu) {
             return Err(format!(
                 "guest state mismatch: {:#x?} vs {:#x?}",

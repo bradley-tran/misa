@@ -1,0 +1,157 @@
+//! Single-hart Sv32. S-mode, SUM=0 and MXR=0. Guest physical addresses
+//! are offsets into RAM, never addresses of the partition's own structures.
+use crate::abi::PAGE;
+
+pub const V: u32 = 1;
+pub const R: u32 = 2;
+pub const W: u32 = 4;
+pub const X: u32 = 8;
+const U: u32 = 16;
+pub const A: u32 = 64;
+pub const D: u32 = 128;
+pub const MODE: u32 = 1 << 31;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Access {
+    Fetch,
+    #[allow(
+        dead_code,
+        reason = "only the separately linked runtime performs guest loads"
+    )]
+    Load,
+    Store,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Mapping {
+    pub pa: usize,
+    pub writable: bool,
+}
+
+// Error values are RISC-V scause codes. A PTE outside RAM is an access
+// fault. A malformed or permission-denied translation is a page fault.
+pub fn walk(ram: &mut [u32], satp: u32, va: u32, access: Access) -> Result<Mapping, u32> {
+    let access_fault = match access {
+        Access::Fetch => 1u32,
+        Access::Load => 5,
+        Access::Store => 7,
+    };
+    let page_fault = match access {
+        Access::Fetch => 12u32,
+        Access::Load => 13,
+        Access::Store => 15,
+    };
+    if satp & MODE == 0 {
+        return Err(page_fault);
+    }
+    let mut table = ((satp & 0x3f_ffff) as usize) << 12;
+    let bytes = core::mem::size_of_val(ram);
+    for shift in [22, 12] {
+        let vpn = (va >> shift) & 1023;
+        let pte = ram.get_mut(table / 4 + vpn as usize).ok_or(access_fault)?;
+        let bits = *pte;
+        if bits & V == 0 || (bits & W != 0 && bits & R == 0) {
+            return Err(page_fault);
+        }
+        let base = ((bits >> 10) as usize) << 12;
+        if bits & (R | X) == 0 {
+            if bits & (D | A | U) != 0 {
+                return Err(page_fault);
+            }
+            table = base;
+            continue;
+        }
+        let required = match access {
+            Access::Fetch => X,
+            Access::Load => R,
+            Access::Store => W,
+        };
+        let mask = (1usize << shift) - 1;
+        if bits & U != 0 || bits & required == 0 || base & mask != 0 {
+            return Err(page_fault);
+        }
+        let pa = base | (va as usize & mask);
+        if (pa & !(PAGE - 1)) + PAGE > bytes {
+            return Err(access_fault);
+        }
+        // No other hart or DMA can modify a PTE during this walk.
+        *pte |= A | if access == Access::Store { D } else { 0 };
+        // A clean writable page traps once more on its first write.
+        return Ok(Mapping {
+            pa,
+            writable: *pte & (W | D) == W | D,
+        });
+    }
+    Err(page_fault)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Root at PA 0, leaf table at PA 0x1000, mapped page at PA 0x2000.
+    const LEAF: usize = PAGE / 4;
+    fn tables(flags: u32) -> Vec<u32> {
+        let mut ram = vec![0; 3 * PAGE / 4];
+        ram[0] = (1 << 10) | V;
+        ram[LEAF] = (2 << 10) | V | flags;
+        ram
+    }
+
+    #[test]
+    fn first_read_then_write_sets_accessed_and_dirty() {
+        let mut ram = tables(R | W);
+        assert_eq!(
+            walk(&mut ram, MODE, 0xabc, Access::Load),
+            Ok(Mapping {
+                pa: 0x2abc,
+                writable: false
+            })
+        );
+        assert_eq!(ram[LEAF] & (A | D), A);
+        assert!(walk(&mut ram, MODE, 0xabc, Access::Store).unwrap().writable);
+        assert_eq!(ram[LEAF] & (A | D), A | D);
+    }
+
+    #[test]
+    fn permission_failures_leave_leaf_intact() {
+        for (flags, access, cause) in [
+            (X, Access::Load, 13),
+            (R, Access::Store, 15),
+            (R | W, Access::Fetch, 12),
+            (W, Access::Store, 15),
+            (R | U, Access::Load, 13),
+            (X | U, Access::Fetch, 12),
+        ] {
+            let mut ram = tables(flags);
+            let old = ram[LEAF];
+            assert_eq!(walk(&mut ram, MODE, 0, access), Err(cause));
+            assert_eq!(ram[LEAF], old);
+        }
+        assert!(walk(&mut tables(X), MODE, 0, Access::Fetch).is_ok());
+    }
+
+    #[test]
+    fn invalid_table_and_out_of_bounds_physical_addresses() {
+        let mut ram = tables(R);
+        ram[0] |= A;
+        assert_eq!(walk(&mut ram, MODE, 0, Access::Load), Err(13));
+        assert_eq!(walk(&mut ram, MODE | 0x3f_ffff, 0, Access::Fetch), Err(1));
+        ram[0] = 0xffff_fc01;
+        assert_eq!(walk(&mut ram, MODE, 0, Access::Store), Err(7));
+        ram[0] = 0xffff_fc03;
+        assert_eq!(walk(&mut ram, MODE, 0, Access::Load), Err(13)); // unaligned megapage
+        ram[0] = (1 << 10) | V;
+        ram[LEAF] = 0xffff_fc03;
+        assert_eq!(walk(&mut ram, MODE, 0, Access::Load), Err(5));
+    }
+
+    #[test]
+    fn megapage_retains_the_low_22_address_bits() {
+        let mut ram = vec![0u32; (4 << 20) / 4];
+        ram[1023] = V | R;
+        let mapping = walk(&mut ram, MODE, 0xffff_fffc, Access::Load).unwrap();
+        assert_eq!(mapping.pa, 0x3f_fffc);
+        assert_eq!(ram[1023], V | R | A);
+    }
+}

@@ -12,18 +12,53 @@ pub const DISPATCH_TABLE: usize = 0x8_0000;
 pub const DISPATCH_SLOTS: usize = 4096;
 pub const SLOT_SIZE: usize = 16; // PC tag, padding, x64 entry address (zero if vacant)
 pub const TLB: usize = 0x9_0000;
+pub const TRACKER: usize = 0x9_4000;
 pub const CODE_CACHE: usize = 0x10_0000;
 pub const SHADOW: usize = 0x20_0000;
 // One 8-byte x64 leaf entry for each of the 2^20 RV32 virtual pages.
 pub const SHADOW_SIZE: usize = (1 << 20) * 8;
+pub const SHADOW_TABLES: usize = SHADOW_SIZE / PAGE;
+pub const SHADOW_SPAN: usize = PAGE / size_of::<u64>() * PAGE;
 pub const RAM: usize = SHADOW + SHADOW_SIZE;
 pub const RAM_SIZE: usize = 4 << 20;
 pub const MEMORY_SIZE: usize = RAM + RAM_SIZE;
-pub const VECTOR_COUNT: usize = 4;
+pub const VECTOR_COUNT: usize = 6;
+
+// One bit per x64 leaf table. The summary lets sparse and empty fences
+// skip whole groups of 64 tables. This state lives as long as the mappings.
+#[repr(C)]
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct ShadowTracker {
+    words: [u64; SHADOW_TABLES / 64],
+    groups: u32,
+}
+
+impl ShadowTracker {
+    pub fn mark(&mut self, va: u32) {
+        let table = va as usize / SHADOW_SPAN;
+        let group = table / 64;
+        self.words[group] |= 1 << (table % 64);
+        self.groups |= 1 << group;
+    }
+
+    pub fn drain(&mut self, mut clear: impl FnMut(usize)) {
+        let mut groups = core::mem::take(&mut self.groups);
+        while groups != 0 {
+            let group = groups.trailing_zeros() as usize;
+            groups &= groups - 1;
+            let mut bits = core::mem::take(&mut self.words[group]);
+            while bits != 0 {
+                clear(group * 64 + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Shadow,
+    ShadowFull,
     Tlb64,
     Tlb256,
     Tlb1024,
@@ -31,10 +66,21 @@ pub enum Backend {
 
 impl Backend {
     pub const ALL: [Self; 4] = [Self::Shadow, Self::Tlb64, Self::Tlb256, Self::Tlb1024];
+    pub const BENCH: [Self; 5] = [
+        Self::Shadow,
+        Self::ShadowFull,
+        Self::Tlb64,
+        Self::Tlb256,
+        Self::Tlb1024,
+    ];
+
+    pub const fn is_shadow(self) -> bool {
+        matches!(self, Self::Shadow | Self::ShadowFull)
+    }
 
     pub const fn entries(self) -> usize {
         match self {
-            Self::Shadow => 0,
+            Self::Shadow | Self::ShadowFull => 0,
             Self::Tlb64 => 64,
             Self::Tlb256 => 256,
             Self::Tlb1024 => 1024,
@@ -44,6 +90,7 @@ impl Backend {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Shadow => "shadow",
+            Self::ShadowFull => "shadow_full",
             Self::Tlb64 => "tlb64",
             Self::Tlb256 => "tlb256",
             Self::Tlb1024 => "tlb1024",
@@ -77,7 +124,11 @@ const _: () = {
     assert!(SLOT_SIZE == 16); // dispatch uses a scale of four on a byte PC
     assert!(DISPATCH_SLOTS.is_power_of_two());
     assert!(DISPATCH_TABLE + DISPATCH_SLOTS * SLOT_SIZE <= TLB);
-    assert!(TLB + Backend::Tlb1024.entries() * size_of::<Entry>() <= CODE_CACHE);
+    assert!(TLB + Backend::Tlb1024.entries() * size_of::<Entry>() <= TRACKER);
+    assert!(TRACKER.is_multiple_of(PAGE));
+    assert!(TRACKER + size_of::<ShadowTracker>() <= CODE_CACHE);
+    assert!(SHADOW_TABLES == 32 * 64);
+    assert!(SHADOW_TABLES * SHADOW_SPAN == HIGH);
 };
 
 // Base of the built-in demos and benchmarks.
@@ -117,3 +168,39 @@ pub struct Cpu {
 pub const BLOCK_LIMIT: u32 = 100_000;
 pub const PC: usize = core::mem::offset_of!(Cpu, pc);
 pub const LEFT: usize = core::mem::offset_of!(Cpu, blocks_left);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_shadow_tables_are_drained_once() {
+        let mut tracker = ShadowTracker::default();
+        for table in [2047, 64, 0, 1, 63, 64, 128] {
+            tracker.mark((table * SHADOW_SPAN) as u32);
+            tracker.mark(((table + 1) * SHADOW_SPAN - 1) as u32);
+        }
+        let mut cleared = Vec::new();
+        tracker.drain(|table| cleared.push(table));
+        assert_eq!(cleared, [0, 1, 63, 64, 128, 2047]);
+        assert_eq!(tracker, ShadowTracker::default());
+        tracker.drain(|_| panic!("empty fence cleared a table"));
+    }
+
+    #[test]
+    fn every_shadow_table_can_be_reused_after_a_fence() {
+        let mut tracker = ShadowTracker::default();
+        for _ in 0..2 {
+            for table in 0..SHADOW_TABLES {
+                tracker.mark((table * SHADOW_SPAN) as u32);
+            }
+            let mut next = 0;
+            tracker.drain(|table| {
+                assert_eq!(table, next);
+                next += 1;
+            });
+            assert_eq!(next, SHADOW_TABLES);
+            assert_eq!(tracker, ShadowTracker::default());
+        }
+    }
+}

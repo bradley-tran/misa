@@ -1,6 +1,6 @@
 //! A small RV32-to-x64 basic block translator. R15 points to Cpu and
 //! R14 holds the runtime dispatcher and R13 the trap entry. RBX points
-//! to the software TLB and R12 holds its Win64 refill function.
+//! to the software TLB. R12 holds the Win64 software refill or shadow clear.
 //! Guest registers live in Cpu between instructions, including on faults.
 use crate::abi::*;
 use std::mem::offset_of;
@@ -204,7 +204,7 @@ impl Block {
     // store source so a refill may clobber all volatile registers.
     fn memory(&mut self, backend: Backend, source: Option<u8>, width: u8, signed: bool) {
         self.check_alignment(width, if source.is_some() { 6 } else { 4 });
-        if backend != Backend::Shadow {
+        if !backend.is_shadow() {
             self.emit(&[0x89, 0xca, 0xc1, 0xea, 12]); // mov edx,ecx; shr edx,12
             self.emit(&[0x89, 0xd0, 0x25]); // mov eax,edx; and eax,mask
             self.imm(backend.entries() as u32 - 1);
@@ -225,7 +225,7 @@ impl Block {
         if let Some(rs) = source {
             self.emit(&[0x41, 0x8b, 0x47, rs * 4]); // mov eax,[rs]
         }
-        if backend == Backend::Shadow {
+        if backend.is_shadow() {
             self.emit(&[0x67]); // use the low 4 GiB VA window
         }
         // MOVSX/MOVZX load into EAX. Narrow stores use AL or AX.
@@ -248,9 +248,7 @@ impl Block {
             self.bytes[patch..patch + 4].copy_from_slice(&displacement.to_le_bytes());
             self.emit(&[0xba]); // mov edx,store
             self.imm(store as u32);
-            // RSP is 16-byte aligned at block entry. Reserve Win64 home space.
-            self.emit(&[0x48, 0x83, 0xec, 32, 0x41, 0xff, 0xd4]); // sub rsp,32; call r12
-            self.emit(&[0x48, 0x83, 0xc4, 32]); // add rsp,32
+            self.call_helper();
             self.emit(&[0x48, 0x85, 0xc0, 0x75, 3, 0x41, 0xff, 0xe5]); // test rax,rax; jnz ok; jmp r13
             self.emit(&[0x48, 0x89, 0xc1, 0xe9]); // mov rcx,rax; jmp resume
             self.imm((resume as i32 - self.bytes.len() as i32 - 4) as u32);
@@ -260,6 +258,12 @@ impl Block {
 
     fn jump(&mut self) {
         self.emit(&[0x41, 0xff, 0xe6]); // jmp r14
+    }
+
+    fn call_helper(&mut self) {
+        // RSP is 16-byte aligned at block entry. Reserve Win64 home space.
+        self.emit(&[0x48, 0x83, 0xec, 32, 0x41, 0xff, 0xd4]); // sub rsp,32; call r12
+        self.emit(&[0x48, 0x83, 0xc4, 32]); // add rsp,32
     }
 
     fn jump_ecx(&mut self) {
@@ -276,7 +280,8 @@ impl Block {
 
     fn clear(&mut self, backend: Backend) {
         let (table, bytes) = match backend {
-            Backend::Shadow => (SHADOW, SHADOW_SIZE),
+            Backend::Shadow => return self.call_helper(),
+            Backend::ShadowFull => (SHADOW, SHADOW_SIZE),
             _ => (TLB, backend.entries() * size_of::<Entry>()),
         };
         self.emit(&[0x48, 0xbf]); // mov rdi, table
@@ -288,7 +293,7 @@ impl Block {
 
     fn flush(&mut self, backend: Backend) {
         self.clear(backend);
-        if backend == Backend::Shadow {
+        if backend.is_shadow() {
             self.emit(&[0x0f, 0x20, 0xd8, 0x0f, 0x22, 0xd8]); // mov rax,cr3; mov cr3,rax
         }
         self.emit(&[0x41, 0xff, 0x87]); // inc dword ptr [r15+invalidations]
@@ -463,8 +468,20 @@ mod tests {
     }
 
     #[test]
+    fn both_shadow_fences_unconditionally_reload_cr3_after_clearing() {
+        let reload = [0x0f, 0x20, 0xd8, 0x0f, 0x22, 0xd8];
+        for backend in [Backend::Shadow, Backend::ShadowFull] {
+            let prefix = clear_prefix(backend);
+            let code = translate(CODE_VA, &[0x1200_0073], backend, Profile::Builtin);
+            assert!(code.starts_with(&prefix));
+            assert!(code[prefix.len()..].starts_with(&reload));
+            assert!(!prefix.windows(reload.len()).any(|w| w == reload));
+        }
+    }
+
+    #[test]
     fn ends_at_break() {
-        for backend in Backend::ALL {
+        for backend in Backend::BENCH {
             let code = |words: &[u32]| translate(CODE_VA, words, backend, Profile::Builtin);
             assert_eq!(code(&[0x0010_0073, 0xffff_ffff]), code(&[0x0010_0073]));
             assert_eq!(code(&[0xffff_ffff, 0x0010_0073]), code(&[0xffff_ffff]));

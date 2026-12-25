@@ -1,13 +1,14 @@
 //! Small RV32 loops. All address sequences and checks are built by the
 //! host before timing. A traversal needs no auxiliary guest index loads.
 use crate::{
-    abi::{Backend, CODE_VA, Cpu, PAGE, RAM_SIZE},
-    machine::{DATA, DATA_PT, DATA_VA, OTHER, pte},
+    abi::{Backend, CODE_VA, Cpu, PAGE, RAM_SIZE, SHADOW_SPAN, SHADOW_TABLES},
+    machine::{CODE_PT, DATA, DATA_PT, DATA_VA, OTHER, ROOT, pte},
     sv32::{A, D, R, W},
 };
 
 pub const SEED: u32 = 0x4d49_5341;
 pub const REMAPS: u32 = 16;
+pub const SWEEP_PASSES: u32 = 16;
 pub const WARM_STEPS: u32 = 65_536;
 const CONTROL_STEPS: u32 = 64;
 const EBREAK: u32 = 0x0010_0073;
@@ -22,6 +23,8 @@ pub enum Kind {
     Random,
     FirstWrite,
     Remap,
+    PopulatedFence,
+    RefillFence,
     Clear,
     Fence,
     Loop,
@@ -30,12 +33,18 @@ pub enum Kind {
 use Kind::*;
 
 impl Kind {
+    pub fn sweep(self) -> bool {
+        matches!(self, PopulatedFence | RefillFence)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Sequential => "sequential",
             Random => "random",
             FirstWrite => "first_write",
             Remap => "remap",
+            PopulatedFence => "populated_fence",
+            RefillFence => "refill_fence",
             Clear => "clear",
             Fence => "fence",
             Loop => "loop",
@@ -89,7 +98,22 @@ pub fn cases(quick: bool) -> Vec<Case> {
             reuse,
         });
     }
+    let tables: &[u32] = if quick {
+        &[1, 64, 2048]
+    } else {
+        &[1, 2, 16, 64, 256, 1024, 2048]
+    };
+    for (kind, reuse) in [(PopulatedFence, 1), (RefillFence, SWEEP_PASSES)] {
+        for &pages in tables {
+            cases.push(Case { kind, pages, reuse });
+        }
+    }
     cases
+}
+
+// a5 is a 2 MiB stride. The final addition wraps to zero at 2,048 tables.
+fn populate_loop() -> [u32; 5] {
+    [LOAD, SUM, 0x00f5_0533, DEC, bnez(11, 4)] // add a0,a0,a5
 }
 
 fn bnez(register: u32, back_words: usize) -> u32 {
@@ -127,6 +151,7 @@ pub struct Program {
     pub case: Case,
     pub words: Vec<u32>,
     pub starts: Vec<usize>,
+    end_pc: u32,
     links: Vec<u32>,
 }
 
@@ -162,6 +187,13 @@ impl Program {
                 ]);
                 starts.extend([3, 7]);
             }
+            PopulatedFence => words.push(FENCE),
+            RefillFence => {
+                words.extend([0x0000_0513, 0x0007_0593]); // a0 = 0, a1 = a4
+                words.extend(populate_loop());
+                words.extend([FENCE, 0xfff9_0913, bnez(18, 9)]); // --x18
+                starts.extend([2, 7]);
+            }
             Clear | Fence | Loop => {
                 if case.kind == Fence {
                     words.push(FENCE);
@@ -171,11 +203,17 @@ impl Program {
             }
             Empty => {}
         }
-        if !words.is_empty() {
+        // Only a loop-ending branch requires a separate terminal block.
+        let end_pc = CODE_VA + 4 * words.len() as u32;
+        if !matches!(case.kind, Empty | PopulatedFence) {
             starts.push(words.len());
         }
         words.push(EBREAK);
-        if case.pages > 0 {
+        if case.kind == PopulatedFence {
+            // Separately cached population loop for the single-fence timer.
+            words.extend(populate_loop());
+            words.push(EBREAK);
+        } else if case.pages > 0 {
             // Separate entry for the untimed reset after touching all GPAs.
             words.extend([FENCE, EBREAK]);
         }
@@ -183,12 +221,21 @@ impl Program {
             case,
             words,
             starts,
+            end_pc,
             links,
         }
     }
 
     pub fn end_pc(&self) -> u32 {
-        CODE_VA + 4 * *self.starts.last().unwrap() as u32
+        self.end_pc
+    }
+
+    pub fn population_pcs(&self) -> [u32; 2] {
+        debug_assert_eq!(self.case.kind, PopulatedFence);
+        [
+            self.end_pc() + 4,
+            CODE_VA + 4 * (self.words.len() as u32 - 1),
+        ]
     }
 
     pub fn setup(&self, ram: &mut [u32]) {
@@ -202,6 +249,19 @@ impl Program {
             ram[DATA_PT / 4] = pte(DATA, R | W);
             ram[DATA_PT / 4 + 2] = pte(DATA_PT, R | W);
         }
+        if self.case.kind.sweep() {
+            // Root 0 keeps the code mapping at 0x1000. All other used
+            // roots share one L0 table. The two slots per root alias the
+            // same read-only word, so even the full 4 GiB sweep fits.
+            for root in 1..self.case.pages.div_ceil(2) as usize {
+                ram[ROOT / 4 + root] = pte(DATA_PT, 0);
+            }
+            for table in [CODE_PT, DATA_PT] {
+                for slot in [0, 512] {
+                    ram[table / 4 + slot] = pte(OTHER, R);
+                }
+            }
+        }
     }
 
     pub fn prepare(&self, cpu: &mut Cpu, batch: Batch) {
@@ -214,6 +274,12 @@ impl Program {
             cpu.x[16] = pte(OTHER, R | W);
             cpu.x[17] = pte(DATA, R | W);
             cpu.x[18] = REMAPS;
+        } else if self.case.kind == RefillFence {
+            cpu.x[14] = self.case.pages;
+            cpu.x[15] = SHADOW_SPAN as u32;
+            cpu.x[18] = batch.steps;
+        } else if self.case.kind == PopulatedFence {
+            cpu.x[11] = 0;
         }
     }
 
@@ -229,6 +295,7 @@ impl Program {
         let mut sum = 0;
         let mut fences = 0;
         let mut refills = 0;
+        let mut final_address = DATA_VA as u32;
         match kind {
             Sequential | Random | FirstWrite => {
                 let dirty = kind == FirstWrite;
@@ -251,7 +318,7 @@ impl Program {
                     .wrapping_mul(passes);
                 // In a cyclic traversal every page sharing its slot with
                 // another page misses once on every subsequent pass.
-                let conflicts = if backend == Backend::Shadow {
+                let conflicts = if backend.is_shadow() {
                     0
                 } else {
                     (2 * n.saturating_sub(backend.entries() as u32)).min(n)
@@ -273,18 +340,32 @@ impl Program {
                 fences = REMAPS;
                 refills = REMAPS * 2; // alias store and first load after each fence
             }
+            PopulatedFence | RefillFence => {
+                // The first four VAs cover every possible shared leaf slot.
+                for i in 0..self.case.pages.min(4) as usize {
+                    let table = if i < 2 { CODE_PT } else { DATA_PT };
+                    if ram[table / 4 + (i % 2) * 512] != pte(OTHER, R | A) {
+                        return Err("sweep leaf PTE mismatch".into());
+                    }
+                }
+                if ram[OTHER / 4] != 42 || cpu.x[18] != 0 {
+                    return Err("sweep state mismatch".into());
+                }
+                fences = batch.steps;
+                refills = batch.accesses;
+                sum = 42 * batch.accesses;
+                if kind == RefillFence {
+                    final_address = self.case.pages.wrapping_mul(SHADOW_SPAN as u32);
+                }
+            }
             Fence => fences = batch.steps,
             Clear | Loop | Empty => {}
         }
-        let faults = if backend == Backend::Shadow {
-            refills
-        } else {
-            0
-        };
+        let faults = if backend.is_shadow() { refills } else { 0 };
         if cpu.pc != self.end_pc()
             || cpu.scause != 0
             || cpu.blocks_left != 0
-            || cpu.x[10] != DATA_VA as u32
+            || cpu.x[10] != final_address
             || cpu.x[11] != 0
             || cpu.x[13] != sum
             || cpu.refills != refills
@@ -310,6 +391,9 @@ pub struct Batch {
 
 impl Case {
     pub fn batch(self, warm: bool) -> Result<Batch, String> {
+        if self.kind.sweep() && !(1..=SHADOW_TABLES as u32).contains(&self.pages) {
+            return Err("invalid sweep size".into());
+        }
         let (steps, accesses, pte_stores) = match self.kind {
             Sequential | Random | FirstWrite => {
                 let passes = if warm {
@@ -332,12 +416,23 @@ impl Case {
                     .ok_or("remap loop too large")?;
                 (steps, steps, REMAPS)
             }
+            PopulatedFence => (1, 0, 0),
+            RefillFence => {
+                if !(1..=SWEEP_PASSES).contains(&self.reuse) {
+                    return Err("invalid sweep pass count".into());
+                }
+                (self.reuse, self.reuse * self.pages, 0)
+            }
             Clear | Fence | Loop => (CONTROL_STEPS, 0, 0),
             Empty => (0, 0, 0),
         };
-        let blocks = steps
-            .checked_add(pte_stores + 1)
-            .ok_or("block budget overflow")?;
+        let blocks = match self.kind {
+            PopulatedFence => 1, // SFENCE.VMA and EBREAK share a block
+            RefillFence => accesses + steps + 1,
+            _ => steps
+                .checked_add(pte_stores + 1)
+                .ok_or("block budget overflow")?,
+        };
         Ok(Batch {
             warm,
             steps,
@@ -374,7 +469,8 @@ mod tests {
     #[test]
     fn phase_counts_and_checked_budgets() {
         let all = cases(false);
-        assert_eq!(all.len(), 199);
+        assert_eq!(all.len(), 213);
+        assert_eq!(cases(true).len(), 30);
         for c in all {
             let cold = c.batch(false).unwrap();
             let warm = c.batch(true).unwrap();
@@ -392,6 +488,11 @@ mod tests {
                     assert_eq!(cold.accesses, REMAPS * c.reuse);
                     assert_eq!(cold.pte_stores, REMAPS);
                     assert_eq!(cold.blocks, cold.accesses + REMAPS + 1);
+                }
+                PopulatedFence => assert_eq!((cold.blocks, cold.steps, cold.accesses), (1, 1, 0)),
+                RefillFence => {
+                    assert_eq!(cold.accesses, c.pages * SWEEP_PASSES);
+                    assert_eq!(warm.blocks, cold.accesses + SWEEP_PASSES + 1);
                 }
                 _ => assert_eq!(cold.accesses, 0),
             }

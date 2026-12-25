@@ -9,8 +9,8 @@ use crate::{
 };
 
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.exe"));
-const ROOT: usize = PAGE;
-const CODE_PT: usize = 2 * PAGE;
+pub const ROOT: usize = PAGE;
+pub const CODE_PT: usize = 2 * PAGE;
 pub const DATA_PT: usize = 3 * PAGE;
 const ROM: usize = 4 * PAGE;
 pub const DATA: usize = 5 * PAGE;
@@ -25,10 +25,17 @@ fn put64(mem: &mut [u8], at: usize, value: u64) {
     mem[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn setup_x64(mem: &mut [u8]) -> (u64, u64, u64) {
+fn setup_x64(mem: &mut [u8], backend: Backend) -> (u64, u64, u64) {
     mem[RUNTIME..RUNTIME + IMAGE.len()].copy_from_slice(IMAGE);
     let vectors = env!("MISA_VECTORS").parse::<usize>().unwrap();
-    let [dispatch, handler, trap, soft_refill]: [u64; VECTOR_COUNT] = std::array::from_fn(|i| {
+    let [
+        dispatch,
+        handler,
+        trap,
+        soft_refill,
+        full_handler,
+        clear_shadow,
+    ]: [u64; VECTOR_COUNT] = std::array::from_fn(|i| {
         let addr = vectors + i * 8;
         u64::from_le_bytes(IMAGE[addr..addr + 8].try_into().unwrap())
     });
@@ -39,7 +46,7 @@ fn setup_x64(mem: &mut [u8]) -> (u64, u64, u64) {
     for i in 0..4 {
         put64(mem, 0x2000 + 8 * i, (0x3000 + i * PAGE) as u64 | 3);
     }
-    for i in 0..2048 {
+    for i in 0..SHADOW_TABLES {
         put64(mem, 0x3000 + 8 * i, (SHADOW + i * PAGE) as u64 | 3);
     }
     // 2 MiB pages directly map partition RAM above the RV32 window.
@@ -50,6 +57,11 @@ fn setup_x64(mem: &mut [u8]) -> (u64, u64, u64) {
     put64(mem, GDT + 8, 0x00af_9b00_0000_ffff);
     put64(mem, GDT + 16, 0x00cf_9300_0000_ffff);
     // IDT vector 14, present 64-bit interrupt gate using CS=8.
+    let handler = if backend == Backend::ShadowFull {
+        full_handler
+    } else {
+        handler
+    };
     let gate = IDT + 14 * 16;
     put64(
         mem,
@@ -57,7 +69,12 @@ fn setup_x64(mem: &mut [u8]) -> (u64, u64, u64) {
         (handler & 0xffff) | 0x8e00_0008_0000 | ((handler & 0xffff_0000) << 32),
     );
     put64(mem, gate + 8, handler >> 32);
-    (dispatch, trap, soft_refill)
+    let helper = if backend == Backend::Shadow {
+        clear_shadow
+    } else {
+        soft_refill
+    };
+    (dispatch, trap, helper)
 }
 
 fn ram(mem: &mut [u8]) -> &mut [u32] {
@@ -131,10 +148,10 @@ impl Machine {
         setup: impl FnOnce(&mut [u8]),
     ) -> Result<Self, String> {
         let mut vm = Vm::new()?;
-        let (dispatch, trap, soft_refill) = setup_x64(vm.memory());
+        let (dispatch, trap, helper) = setup_x64(vm.memory(), backend);
         setup(vm.memory());
         cpu(vm.memory()).tlb_mask = backend.entries().saturating_sub(1) as u32;
-        vm.start(dispatch, trap, soft_refill)?;
+        vm.start(dispatch, trap, helper)?;
         Ok(Self {
             vm,
             dispatch,
@@ -154,6 +171,35 @@ impl Machine {
 
     pub fn ram(&mut self) -> &mut [u32] {
         ram(self.vm.memory())
+    }
+
+    fn tracker(&mut self) -> &ShadowTracker {
+        // SAFETY: the VP is stopped. TRACKER is page aligned and the
+        // tracker contains only integers, initialized to zero by VirtualAlloc.
+        let bytes = &self.vm.memory()[TRACKER..TRACKER + size_of::<ShadowTracker>()];
+        unsafe { &*bytes.as_ptr().cast::<ShadowTracker>() }
+    }
+
+    // Check a completed global fence outside the benchmark timer.
+    pub fn verify_cleared(&mut self, addresses: impl Iterator<Item = u32>) -> Result<(), String> {
+        if self.tracker() != &ShadowTracker::default() {
+            return Err("nonempty shadow tracker after fence".into());
+        }
+        let mem = self.vm.memory();
+        if self.backend.is_shadow() {
+            for va in addresses {
+                let slot = SHADOW + (va as usize / PAGE) * 8;
+                if mem[slot..slot + 8] != [0; 8] {
+                    return Err(format!("stale shadow entry for {va:#010x}"));
+                }
+            }
+        } else {
+            let end = TLB + self.backend.entries() * size_of::<Entry>();
+            if mem[TLB..end].iter().any(|&b| b != 0) {
+                return Err("nonempty software TLB after fence".into());
+            }
+        }
+        Ok(())
     }
 
     pub fn code_bytes(&self) -> usize {
@@ -317,7 +363,7 @@ mod tests {
 
     fn check_all(program: &[u32], check: impl Fn(Backend, &Report)) {
         let mut first: Option<Report> = None;
-        for backend in Backend::ALL {
+        for backend in Backend::BENCH {
             let report = Machine::new(program, backend).unwrap().run().unwrap();
             check(backend, &report);
             if let Some(reference) = &first {
@@ -333,7 +379,7 @@ mod tests {
     fn demos() {
         let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
         for name in crate::demo::NAMES {
-            crate::demo::run(name, &Backend::ALL).unwrap();
+            crate::demo::run(name, &Backend::BENCH).unwrap();
         }
     }
 
@@ -359,7 +405,7 @@ mod tests {
             |backend, result| {
                 assert_eq!(result.cpu.x[0], 0);
                 assert_eq!(result.cpu.x[5..8], [CODE_VA + 4, 13, 0xffff_fffc]);
-                assert_eq!(result.cpu.faults, (backend == Backend::Shadow) as u32);
+                assert_eq!(result.cpu.faults, backend.is_shadow() as u32);
                 assert_eq!(result.cpu.refills, 0);
             },
         );
@@ -381,7 +427,7 @@ mod tests {
             0x0010_0073,
         ];
         let mut first: Option<Report> = None;
-        for backend in Backend::ALL {
+        for backend in Backend::BENCH {
             let mut vm = Machine::new(&program, backend).unwrap();
             vm.ram()[CODE_PT / 4] = pte(OTHER, R);
             let report = vm.run().unwrap();
@@ -390,16 +436,95 @@ mod tests {
             assert_eq!(report.ram[(DATA + 124) / 4], 42);
             assert_eq!(report.ram[CODE_PT / 4], pte(OTHER, R | A));
             assert_eq!(report.ram[DATA_PT / 4], pte(DATA, R | W | A | D));
-            assert_eq!(
-                report.cpu.refills,
-                if backend == Backend::Shadow { 2 } else { 3 }
-            );
+            assert_eq!(report.cpu.refills, if backend.is_shadow() { 2 } else { 3 });
             if let Some(reference) = &first {
                 reference.compare(&report).unwrap();
             } else {
                 first = Some(report);
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires an active WHP hypervisor"]
+    fn shadow_fences_clear_only_populated_tables_and_invalidate_remaps() {
+        let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+        let program = [
+            0x4000_0537, // lui a0,0x40000
+            0x0000_2583, // lw a1,0(zero)
+            0x0005_2603, // lw a2,0(a0)
+            0x00c5_2023, // sw a2,0(a0) upgrades an existing mapping
+            0xffc0_2683, // lw a3,-4(zero)
+            0x0010_0073,
+            0x1200_0073,
+            0x0010_0073, // fence, stop
+            0x1200_0073,
+            0x0010_0073, // empty fence, stop
+        ];
+        let addresses = [0, DATA_VA as u32, 0xffff_fffc];
+        for backend in [Backend::Shadow, Backend::ShadowFull] {
+            let mut vm = Machine::new(&program, backend).unwrap();
+            let initial = *vm.cpu();
+            let words = vm.ram();
+            words[ROOT / 4 + 1023] = pte(DATA_PT, 0);
+            words[CODE_PT / 4] = pte(OTHER, R);
+            words[DATA_PT / 4 + 1023] = pte(OTHER, R);
+            words[(OTHER + PAGE - 4) / 4] = 42;
+            for i in [0, 6, 8] {
+                vm.translate(CODE_VA + i * 4, false).unwrap();
+            }
+            assert_eq!(vm.enter().unwrap(), BREAK);
+            assert_eq!(&vm.cpu().x[11..14], &[42, 0, 42]);
+            assert_eq!(vm.cpu().refills, 4);
+            let mut expected = ShadowTracker::default();
+            if backend == Backend::Shadow {
+                for va in addresses {
+                    expected.mark(va);
+                }
+            }
+            assert_eq!(vm.tracker(), &expected);
+            // Place non-present sentinels at the far end of a populated
+            // table and in an untouched table. Resetting Cpu keeps mappings.
+            vm.vm.memory()[SHADOW + PAGE - 8] = 0x5a;
+            vm.vm.memory()[SHADOW + PAGE] = 0x5a;
+            vm.ram()[CODE_PT / 4] = pte(DATA, R);
+            vm.ram()[DATA_PT / 4] = pte(OTHER, R | W);
+            vm.ram()[DATA_PT / 4 + 1023] = pte(DATA, R);
+            for i in [6, 8] {
+                *vm.cpu() = Cpu {
+                    pc: CODE_VA + i * 4,
+                    ..initial
+                };
+                vm.redispatch().unwrap();
+                assert_eq!(vm.enter().unwrap(), BREAK);
+                assert_eq!(vm.cpu().invalidations, 1);
+                vm.verify_cleared(addresses.into_iter()).unwrap();
+                let mem = vm.vm.memory();
+                assert_eq!(mem[SHADOW + PAGE - 8], 0);
+                assert_eq!(
+                    mem[SHADOW + PAGE],
+                    if backend == Backend::Shadow { 0x5a } else { 0 }
+                );
+            }
+            *vm.cpu() = initial;
+            vm.redispatch().unwrap();
+            assert_eq!(vm.enter().unwrap(), BREAK);
+            assert_eq!(&vm.cpu().x[11..14], &[0, 42, 0]);
+            assert_eq!(vm.cpu().refills, 4);
+            assert_eq!(vm.tracker(), &expected);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an active WHP hypervisor"]
+    fn denied_access_does_not_mark_a_shadow_table() {
+        let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+        let mut vm = Machine::new(&[0x0000_2003], Backend::Shadow).unwrap();
+        vm.translate(CODE_VA, false).unwrap();
+        assert_eq!(vm.enter().unwrap(), TRANSLATE); // miss at the guest trap handler
+        assert_eq!(vm.cpu().scause, 13);
+        assert_eq!(vm.cpu().refills, 0);
+        assert_eq!(vm.tracker(), &ShadowTracker::default());
     }
 
     #[test]

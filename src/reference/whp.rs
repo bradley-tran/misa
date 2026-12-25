@@ -76,7 +76,7 @@ fn lockstep(image: &Image, backend: Backend) -> (Reference, Outcome) {
 
 fn check(image: &Image) -> Report {
     let mut first: Option<Report> = None;
-    for backend in Backend::ALL {
+    for backend in Backend::BENCH {
         let (reference, outcome) = lockstep(image, backend);
         let report = Machine::from_image(image, backend).unwrap().run().unwrap();
         assert_eq!(report.outcome, outcome);

@@ -1,6 +1,7 @@
 # Misa roadmap
 
-**Current roadmap for Misa.** The [first measurements](benchmarks/v0.1.1/report.md) show when WHP shadow paging pays off.
+**Current roadmap for Misa.** The [latest measurements](benchmarks/v0.1.3/report.md)
+show how the cost of global fences changes with the number of populated shadow tables.
 The first Linux target is a reproducible, single-hart RV32 system that reaches
 an interactive shell. Version numbers indicate proposed order.
 
@@ -16,14 +17,10 @@ The three demos agree on architectural state and guest RAM across shadow
 paging and direct-mapped software TLBs with 64, 256 and 1,024 entries.
 All four use the same [Sv32 walker](src/sv32.rs) and block dispatcher.
 
-Run `cargo run --release -- bench` to reproduce the [comparison](benchmarks/v0.1.1/report.md).
+The [original comparison](benchmarks/v0.1.1/report.md) used a full shadow clear.
 On the reference host, shadow paging won many long, stable traversals.
 All three software TLBs won every tested remap interval. Clearing the 8 MiB
 shadow table alone took about 0.88 ms per warm iteration.
-
-The next paging experiment should track populated shadow leaf tables,
-clear only those on a global fence and retain the CR3 reload. Rerun the
-same workloads to measure both fence savings and refill overhead.
 
 ## v0.1.2 — Run external RV32I programs (complete)
 
@@ -40,6 +37,18 @@ The [differential tests](src/reference/whp.rs) check registers, memory and
 traps against a test-only Rust interpreter, then repeat the programs with
 normal cached blocks. See the [guest contract](README.md#guest-contract)
 and [test commands](README.md#tests).
+
+## v0.1.3 — Selective shadow clearing (complete)
+
+The runtime tracks populated shadow leaf tables on successful refills.
+A global fence clears only those tables, resets the bitmap and reloads CR3.
+The original full clear remains available as a benchmark control.
+
+Run `cargo run --release -- bench` to reproduce the
+[comparison](benchmarks/v0.1.3/report.md). On the reference host, one load
+per remap took 0.94 µs with selective clearing and 889.03 µs with the full
+clear. All three software TLBs won through 256 loads per remap. Selective
+shadow won at 4,096 loads and every longer interval tested.
 
 ## v0.2.0 — RV32IMA and supervisor execution
 

@@ -4,11 +4,13 @@ mod stats;
 mod workload;
 
 use crate::{
-    abi::{BREAK, Backend, CODE_VA, Cpu},
+    abi::{BREAK, Backend, CODE_VA, Cpu, SHADOW_SPAN},
     machine::Machine,
 };
 use std::{fmt::Write, fs, path::Path, process::Command, time::Instant};
 use workload::{Batch, Case, Kind, Program};
+
+const VARIANTS: usize = Backend::BENCH.len();
 
 struct Phase {
     batch: Batch,
@@ -26,6 +28,43 @@ struct Trial {
 
 fn elapsed(start: Instant) -> u64 {
     start.elapsed().as_nanos() as u64
+}
+
+// Place one live mapping in each requested shadow table immediately before
+// a single-fence measurement. Only CPU inputs are reset between these runs.
+fn populate(
+    vm: &mut Machine,
+    program: &Program,
+    initial: Cpu,
+    backend: Backend,
+) -> Result<(), String> {
+    let [start, end] = program.population_pcs();
+    let n = program.case.pages;
+    let mut input = Cpu {
+        pc: start,
+        blocks_left: n + 1,
+        ..initial
+    };
+    input.x[11] = n;
+    input.x[15] = SHADOW_SPAN as u32;
+    *vm.cpu() = input;
+    vm.redispatch()?;
+    let port = vm.enter()?;
+    let cpu = vm.cpu();
+    if port != BREAK
+        || cpu.pc != end
+        || cpu.blocks_left != 0
+        || cpu.scause != 0
+        || cpu.x[10] != n.wrapping_mul(SHADOW_SPAN as u32)
+        || cpu.x[11] != 0
+        || cpu.x[13] != n * 42
+        || cpu.refills != n
+        || cpu.faults != if backend.is_shadow() { n } else { 0 }
+        || cpu.invalidations != 0
+    {
+        return Err(format!("failed to populate {n} tables: {cpu:#x?}"));
+    }
+    Ok(())
 }
 
 fn trial(program: &Program, backend: Backend) -> Result<Trial, String> {
@@ -48,19 +87,28 @@ fn trial(program: &Program, backend: Backend) -> Result<Trial, String> {
     // WHP first-touch costs can dwarf a local refill. Touch every data
     // page first, then discard only guest mappings, outside the timer.
     if program.case.pages > 0 {
-        let pilot = Case {
-            reuse: 1,
-            ..program.case
-        }
-        .batch(false)?;
-        program.prepare(vm.cpu(), pilot);
-        if vm.enter()? != BREAK {
-            return Err("unexpected translation in priming pass".into());
-        }
-        let cpu = *vm.cpu();
-        program.verify(&cpu, vm.ram(), backend, pilot)?;
-        let reset = program.end_pc() + 4;
-        vm.translate(reset, false)?;
+        let reset = if program.case.kind == Kind::PopulatedFence {
+            for pc in program.population_pcs() {
+                vm.translate(pc, false)?;
+            }
+            populate(&mut vm, program, initial, backend)?;
+            CODE_VA // the timed block is already a single fence and EBREAK
+        } else {
+            let pilot = Case {
+                reuse: 1,
+                ..program.case
+            }
+            .batch(false)?;
+            program.prepare(vm.cpu(), pilot);
+            if vm.enter()? != BREAK {
+                return Err("unexpected translation in priming pass".into());
+            }
+            let cpu = *vm.cpu();
+            program.verify(&cpu, vm.ram(), backend, pilot)?;
+            let pc = program.end_pc() + 4;
+            vm.translate(pc, false)?;
+            pc
+        };
         *vm.cpu() = Cpu {
             pc: reset,
             ..initial
@@ -78,6 +126,9 @@ fn trial(program: &Program, backend: Backend) -> Result<Trial, String> {
     }
     let mut phase = |warm| -> Result<Phase, String> {
         let batch = program.case.batch(warm)?;
+        if program.case.kind == Kind::PopulatedFence {
+            populate(&mut vm, program, initial, backend)?;
+        }
         *vm.cpu() = initial;
         program.prepare(vm.cpu(), batch);
         vm.redispatch()?;
@@ -89,6 +140,9 @@ fn trial(program: &Program, backend: Backend) -> Result<Trial, String> {
         }
         let cpu = *vm.cpu();
         program.verify(&cpu, vm.ram(), backend, batch)?;
+        if program.case.kind.sweep() {
+            vm.verify_cleared((0..program.case.pages).map(|i| i * SHADOW_SPAN as u32))?;
+        }
         Ok(Phase { batch, ns, cpu })
     };
     let phases = [phase(false)?, phase(true)?];
@@ -119,6 +173,8 @@ fn metadata(rounds: usize, quick: bool) -> Result<Vec<u8>, String> {
             seed = '0x{:08X}'
             warm_min_steps = {}
             remaps = {}
+            sweep_passes = {}
+            sweep_stride_bytes = {SHADOW_SPAN}
             warmup_rounds = 1
             measured_rounds = {rounds}
             quick = ${quick}
@@ -129,7 +185,8 @@ fn metadata(rounds: usize, quick: bool) -> Result<Vec<u8>, String> {
         env!("MISA_PROFILE"),
         workload::SEED,
         workload::WARM_STEPS,
-        workload::REMAPS
+        workload::REMAPS,
+        workload::SWEEP_PASSES
     );
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -167,11 +224,12 @@ pub fn run(quick: bool) -> Result<(), String> {
             );
         }
         let program = Program::new(case);
-        let mut samples: [Vec<Trial>; 4] = std::array::from_fn(|_| Vec::with_capacity(rounds));
+        let mut samples: [Vec<Trial>; VARIANTS] =
+            std::array::from_fn(|_| Vec::with_capacity(rounds));
         for round in 0..=rounds {
-            for order in 0..4 {
-                let index = (order + round + i) % 4;
-                let backend = Backend::ALL[index];
+            for order in 0..VARIANTS {
+                let index = (order + round + i) % VARIANTS;
+                let backend = Backend::BENCH[index];
                 let t = trial(&program, backend)
                     .map_err(|e| format!("{case:?}, {} round {round}: {e}", backend.name()))?;
                 if round == 0 {
@@ -226,7 +284,7 @@ pub fn run(quick: bool) -> Result<(), String> {
     }
     println!(
         "Verified {} trials. Results in {}",
-        rounds * cases.len() * 4,
+        rounds * cases.len() * VARIANTS,
         dir.display()
     );
     Ok(())
@@ -244,14 +302,14 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         for case in workload::cases(true) {
             let program = Program::new(case);
-            for backend in Backend::ALL {
+            for backend in Backend::BENCH {
                 let t = trial(&program, backend).unwrap();
                 assert_eq!(t.translations, program.starts.len());
                 if case.kind == Kind::FirstWrite && case.pages == 257 {
                     let cold = &t.phases[0];
                     let warm = &t.phases[1];
                     let misses = match backend {
-                        Backend::Shadow | Backend::Tlb1024 => 0,
+                        Backend::Shadow | Backend::ShadowFull | Backend::Tlb1024 => 0,
                         Backend::Tlb64 => 257,
                         Backend::Tlb256 => 2,
                     };

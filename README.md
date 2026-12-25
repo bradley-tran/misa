@@ -9,9 +9,10 @@ executes the generated code alongside a Rust runtime at Ring 0 **inside a
 WHP partition**. It explores whether the x64 MMU can accelerate RISC-V
 Sv32 data accesses.
 
-The [v0.1.1 measurements](benchmarks/v0.1.1/report.md) compare shadow paging
-with three software TLB sizes. The [roadmap](ROADMAP.md) covers RV32IMA,
-Linux bring-up and the ARMv5TE experiment.
+The [v0.1.3 measurements](benchmarks/v0.1.3/report.md) compare selective
+shadow clearing with the original 8 MiB clear and three software TLB sizes.
+The [roadmap](ROADMAP.md) covers RV32IMA, Linux bring-up and the ARMv5TE
+experiment.
 
 ## Run an RV32I program
 
@@ -98,19 +99,27 @@ application. Internal hypervisor transitions are invisible to this counter.
 cargo run --release -- bench
 ```
 
-The full run uses 199 cases, four backends, one discarded warm-up round
-and 11 measured rounds. Each trial starts a fresh partition. The benchmark
-records startup and translation separately, primes the backing pages, then
-times cached guest code with cold and warm mappings. It checks guest results
-and counters after each phase. Windows PowerShell reads CPU and OS metadata
-from the local registry once before measurement.
+The full run uses 213 cases, five variants, one discarded warm-up round
+and 11 measured rounds. The benchmark adds `shadow_full`, which clears all
+8 MiB without tracking refills. The demos and ELF runner still offer four
+backends. Each trial starts a fresh partition. The benchmark records startup
+and translation separately, primes the backing pages, then times cached guest
+code and checks guest results and counters after each phase. Windows PowerShell
+reads CPU and OS metadata from the local registry once before measurement.
+
+The 199 [original cases](benchmarks/v0.1.1/report.md) cover sequential and
+shuffled page traversals, first writes, remaps and controls. Two additional
+sweeps touch one virtual page in each of 1 to 2,048 shadow leaf tables.
+`populated_fence` prepares mappings outside the timer and times one fence.
+`refill_fence` includes the guest loads and repeats the cycle 16 times.
+Both report nanoseconds per fence, including a share of the WHP return.
 
 Find `host.json`, `samples.csv`, `summary.csv` and `comparison.md` under
-`target/misa-bench/`. The comparison shows crossover intervals for sequential
-and shuffled page traversals, first writes and repeated remaps. The summary
-also includes the clear, fence, countdown and empty-return controls.
-Use `cargo run --release -- bench --quick` for a 24-case, three-round smoke
-run in `target/misa-bench/quick/`. See the [reference report](benchmarks/v0.1.1/report.md)
+`target/misa-bench/`. The comparison shows crossover intervals and fence
+timings. The summary includes paired differences against each alternative
+and the clear, fence, countdown and empty-return controls.
+Use `cargo run --release -- bench --quick` for a 30-case, three-round smoke
+run in `target/misa-bench/quick/`. See the [reference report](benchmarks/v0.1.3/report.md)
 for timing boundaries, units, noise handling and interpretation.
 
 ## How the prototype works
@@ -127,9 +136,10 @@ for timing boundaries, units, noise handling and interpretation.
    cache the host clears the dispatch table before reusing the space.
 3. Shadow loads and stores use x64 address-size overrides. On a missing
    shadow mapping, the partition's vector 14 handler calls the shared
-   [Sv32 walker](src/sv32.rs), installs a 4 KiB x64 page-table entry and
-   retries the instruction with `IRETQ`. A writable guest page with a clear
-   dirty bit is initially mapped read-only after a load.
+   [Sv32 walker](src/sv32.rs), marks the corresponding shadow leaf table,
+   installs a 4 KiB mapping and retries the instruction with `IRETQ`.
+   A writable guest page with a clear dirty bit is initially mapped
+   read-only after a load.
 4. For software TLBs the JIT emits a size-specific index and tag check.
    A hit adds the entry's address bias to the guest address. A miss calls
    the same walker inside the partition. A separate write tag forces the
@@ -146,10 +156,12 @@ Misa implements the RV32I base instructions on one hart in a fixed S-mode
 Sv32 context with SUM and MXR clear. Misaligned instruction targets, halfwords
 and words trap. `FENCE` has no work to do with one hart and ordinary RAM.
 The [demos](src/demo.rs) and benchmarks additionally support three CSR reads,
-global `SFENCE.VMA` and a terminating `EBREAK`. The global fence clears all
-8 MiB of shadow leaf entries and reloads CR3 or clears just the active software
-TLB entries. Demos and external programs have a 100,000-block limit. Benchmarks
-derive a checked block budget from their loop counts.
+global `SFENCE.VMA` and a terminating `EBREAK`. With shadow paging a two-level
+bitmap tracks which of the 2,048 leaf tables received mappings. A global
+fence clears each marked 4 KiB table once and always reloads CR3, even when
+the bitmap is empty. Software backends clear their active TLB entries.
+Demos and external programs have a 100,000-block limit. Benchmarks derive
+a checked block budget from their loop counts.
 
 Multiplication, atomics, compressed instructions, `FENCE.I`, full privileged
 execution, devices and Linux boot remain future work.
@@ -166,7 +178,8 @@ cargo fmt --all -- --check
 The first command runs host-side tests, including the checksum ELF in an
 [independent Rust interpreter](src/reference.rs). The second also creates WHP
 partitions. [Differential tests](src/reference/whp.rs) compare the JIT with the
-interpreter after each instruction on all four backends. A mismatch identifies
-the backend, guest PC, instruction and differing value. The tests repeat the
-programs with normal blocks, compare final RAM and registers, and exercise
-dispatch collisions, cache eviction, traps and the demo and benchmark counters.
+interpreter after each instruction on all four backends and the full-clear
+benchmark baseline. A mismatch identifies the backend, guest PC, instruction
+and differing value. The tests repeat the programs with normal blocks,
+compare final RAM and registers, and exercise dispatch collisions, cache
+eviction, traps, selective invalidation and the demo and benchmark counters.

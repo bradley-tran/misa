@@ -137,21 +137,14 @@ mod tests {
         let _guard = crate::machine::WHP
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for backend in Backend::ALL {
+        for backend in Backend::BENCH {
             for (program, refills, faults, fences) in
                 [(SUM, 2, 2, 0), (PROTECT, 1, 2, 0), (REMAP, 3, 3, 1)]
             {
                 let report = Machine::new(program, backend).unwrap().run().unwrap();
                 let c = report.cpu;
                 assert_eq!(c.refills, refills);
-                assert_eq!(
-                    c.faults,
-                    if backend == Backend::Shadow {
-                        faults
-                    } else {
-                        0
-                    }
-                );
+                assert_eq!(c.faults, if backend.is_shadow() { faults } else { 0 });
                 assert_eq!(c.invalidations, fences);
                 assert_eq!(report.whp_returns, report.translations + 1);
                 if program == SUM {

@@ -123,7 +123,13 @@ impl Vm {
         }
     }
 
-    pub fn start(&mut self, dispatch: u64, trap: u64, helper: u64) -> Result<(), String> {
+    pub fn start(
+        &mut self,
+        dispatch: u64,
+        trap: u64,
+        helper: u64,
+        instruction: u64,
+    ) -> Result<(), String> {
         let segment = |selector, attributes| WHV_REGISTER_VALUE {
             Segment: WHV_X64_SEGMENT_REGISTER {
                 Base: 0,
@@ -151,6 +157,7 @@ impl Vm {
             (WHvX64RegisterRflags, reg(2)),
             (WHvX64RegisterRsp, reg((HIGH + STACK_TOP) as u64)),
             (WHvX64RegisterRbx, reg((HIGH + TLB) as u64)),
+            (WHvX64RegisterRsi, reg(instruction)),
             (WHvX64RegisterR12, reg(helper)),
             (WHvX64RegisterR13, reg(trap)),
             (WHvX64RegisterR14, reg(dispatch)),

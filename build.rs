@@ -11,7 +11,12 @@ fn run(command: &mut Command) {
 }
 
 fn main() {
-    for file in ["src/runtime.rs", "src/abi.rs", "src/sv32.rs"] {
+    for file in [
+        "src/runtime.rs",
+        "src/abi.rs",
+        "src/sv32.rs",
+        "src/guest.rs",
+    ] {
         println!("cargo:rerun-if-changed={file}");
     }
     let target = env::var("TARGET").unwrap();

@@ -50,19 +50,20 @@ per remap took 0.94 µs with selective clearing and 889.03 µs with the full
 clear. All three software TLBs won through 256 loads per remap. Selective
 shadow won at 4,096 loads and every longer interval tested.
 
-## v0.2.0 — RV32IMA and supervisor execution
+## v0.2.0 — RV32IMA and supervisor execution (complete)
 
-- Implement multiply and divide edge cases, LR/SC and atomic memory operations.
-  Keep one hart for this milestone.
-- Support U/S transitions, CSR access checks, trap return, bare addressing,
-  `satp` switches and [Sv32 permission changes](https://docs.riscv.org/reference/isa/priv/supervisor.html).
-- Make block lookup respect address space and execute permission. Test
-  remapping executable pages with `SFENCE.VMA` and changing instruction bytes
-  with [`FENCE.I`](https://docs.riscv.org/reference/isa/unpriv/zifencei.html).
+Both ELF runners support multiply, divide, LR/SC, word AMOs and
+[`FENCE.I`](https://docs.riscv.org/reference/isa/unpriv/zifencei.html).
+The [supervisor runner](README.md#run-a-supervisor-program) starts one
+hart in Bare S-mode. The guest controls [Sv32 permissions](https://docs.riscv.org/reference/isa/priv/supervisor.html),
+trap delivery, `SRET` and address-space switches.
 
-**Done when** a supervisor test switches two address spaces using the same
-virtual PC, catches and repairs a user page fault, then resumes the faulting
-instruction with `SRET`. Verify both the new code and the new data are visible.
+Run `cargo run --release -- run-s tests/fixtures/supervisor.elf --backend all`.
+The [fixture](tests/fixtures/supervisor.S) reuses one user PC in two address
+spaces, repairs a page fault, retries the load and patches cached code.
+Each backend reports `0x0000002b`. The [supervisor tests](src/reference/whp/supervisor.rs)
+also check executable remapping, permission revocation and nested traps
+against a Rust interpreter with an independent page walker.
 
 ## v0.3.0 — Reach the Linux console
 

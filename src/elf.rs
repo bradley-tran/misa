@@ -1,5 +1,5 @@
-//! Host-side, fixed-address RV32I ELF loader. Guest virtual pages are
-//! independent of both the ELF's physical addresses and the WHP layout.
+//! Static RV32 ELF loading. Fixed guests use virtual pages, while supervisor
+//! guests start with an identity-linked physical image and no page tables.
 use crate::{
     abi::*,
     sv32::{MODE, R, V, W, X},
@@ -24,13 +24,21 @@ pub struct Page {
 #[derive(Clone)]
 pub struct Image {
     pub entry: u32,
-    // Keyed by the page-aligned VA. Physical page zero is the Sv32 root,
-    // followed by these pages in ascending VA order, then leaf tables.
+    pub supervisor: bool,
+    // Keyed by the page-aligned load address.
     pub pages: BTreeMap<u32, Page>,
 }
 
 impl Image {
     pub fn load(bytes: &[u8]) -> Result<Self, String> {
+        Self::parse(bytes, false)
+    }
+
+    pub fn load_supervisor(bytes: &[u8]) -> Result<Self, String> {
+        Self::parse(bytes, true)
+    }
+
+    fn parse(bytes: &[u8], supervisor: bool) -> Result<Self, String> {
         let header = FileHeader32::<LE>::parse(bytes).map_err(|e| e.to_string())?;
         if !header.is_little_endian()
             || header.e_machine(LE) != EM_RISCV
@@ -39,9 +47,15 @@ impl Image {
             || header.e_version(LE) != EV_CURRENT as u32
             || header.e_ehsize(LE) as usize != size_of::<FileHeader32<LE>>()
         {
-            return Err("expected a little-endian RV32I static executable (ELF32, ILP32)".into());
+            return Err("expected a little-endian RV32IMA static executable (ELF32, ILP32)".into());
         }
-        let mut image = Self::new(header.e_entry(LE));
+        let entry = header.e_entry(LE);
+        let mut image = if supervisor {
+            Self::bare(entry)
+        } else {
+            Self::new(entry)
+        };
+        let mut ranges = BTreeMap::new();
         let mut executable_entry = false;
         for ph in header
             .program_headers(LE, bytes)
@@ -63,7 +77,7 @@ impl Image {
             let offset = ph.p_offset(LE);
             if ph.p_filesz(LE) > size
                 || (align > 1 && (!align.is_power_of_two() || va % align != offset % align))
-                || va & MASK != offset & MASK
+                || (!supervisor && va & MASK != offset & MASK)
             {
                 return Err(format!("invalid segment size or alignment at {va:#010x}"));
             }
@@ -78,8 +92,26 @@ impl Image {
                 PF_R => R,
                 f if f == PF_R | PF_X => R | X,
                 f if f == PF_R | PF_W => R | W,
+                f if supervisor && f == PF_R | PF_W | PF_X => R | W | X,
                 _ => return Err(format!("unsupported segment permissions at {va:#010x}")),
             };
+            if supervisor {
+                let end = va as u64 + size as u64;
+                if ph.p_paddr(LE) != va || end > RAM_SIZE as u64 {
+                    return Err(format!(
+                        "expected identity-linked segment inside RAM at {va:#010x}"
+                    ));
+                }
+                // In Bare mode disjoint segments may share a physical page.
+                if ranges
+                    .range(..end)
+                    .next_back()
+                    .is_some_and(|(_, &limit)| limit > va as u64)
+                {
+                    return Err(format!("overlapping physical segment at {va:#010x}"));
+                }
+                ranges.insert(va as u64, end);
+            }
             image.segment(va, size, flags, data)?;
             if flags & X != 0
                 && image.entry >= va
@@ -108,7 +140,19 @@ impl Image {
                 },
             );
         }
-        Self { entry, pages }
+        Self {
+            entry,
+            pages,
+            supervisor: false,
+        }
+    }
+
+    pub(crate) fn bare(entry: u32) -> Self {
+        Self {
+            entry,
+            pages: BTreeMap::new(),
+            supervisor: true,
+        }
     }
 
     pub(crate) fn segment(
@@ -125,21 +169,33 @@ impl Image {
         let first = va & !MASK;
         // Check capacity before allocating, even for sparse zero-fill segments.
         let count = (end - first as u64).div_ceil(PAGE as u64) as usize;
-        if self.pages.len() + count + 1 > RAM_SIZE / PAGE {
+        let exceeds_ram = if self.supervisor {
+            end > RAM_SIZE as u64
+        } else {
+            self.pages.len() + count + 1 > RAM_SIZE / PAGE
+        };
+        if exceeds_ram {
             return Err("ELF exceeds guest RAM".into());
         }
         let mut remaining = data;
         for i in 0..count {
             let base = first + (i * PAGE) as u32;
-            if base == SP - STACK - PAGE as u32 || self.pages.contains_key(&base) {
+            if !self.supervisor
+                && (base == SP - STACK - PAGE as u32 || self.pages.contains_key(&base))
+            {
                 return Err(format!("overlapping or reserved page at {base:#010x}"));
             }
             let offset = va.saturating_sub(base) as usize;
             let n = remaining.len().min(PAGE - offset);
-            let mut bytes = Box::new([0; PAGE]);
-            bytes[offset..offset + n].copy_from_slice(&remaining[..n]);
+            let page = self.pages.entry(base).or_insert_with(|| Page {
+                flags,
+                bytes: Box::new([0; PAGE]),
+            });
+            page.bytes[offset..offset + n].copy_from_slice(&remaining[..n]);
             remaining = &remaining[n..];
-            self.pages.insert(base, Page { flags, bytes });
+        }
+        if self.supervisor {
+            return Ok(());
         }
         let tables = self
             .pages
@@ -155,18 +211,27 @@ impl Image {
     pub fn initial_cpu(&self) -> Cpu {
         let mut cpu = Cpu {
             pc: self.entry,
-            satp: MODE,
             blocks_left: BLOCK_LIMIT,
             ..Cpu::default()
         };
-        cpu.x[2] = SP;
+        if !self.supervisor {
+            cpu.satp = MODE;
+            cpu.x[2] = SP;
+        }
         cpu
     }
 
     pub fn install(&self, ram: &mut [u32]) {
-        // The loader has already accounted for each table. No writable
-        // mapping aliases executable bytes or the page tables themselves.
         ram.fill(0);
+        if self.supervisor {
+            let bytes = object::pod::bytes_of_slice_mut(ram);
+            for (&pa, page) in &self.pages {
+                bytes[pa as usize..pa as usize + PAGE].copy_from_slice(&page.bytes[..]);
+            }
+            return;
+        }
+        // Fixed images have a root at PA zero, packed pages, then leaf
+        // tables. Writable pages cannot alias code or page tables.
         let mut table = self.pages.len() + 1;
         for (index, (&va, page)) in self.pages.iter().enumerate() {
             let root = (va >> 22) as usize;
@@ -197,6 +262,39 @@ mod tests {
         let mut bytes = ELF.to_vec();
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn supervisor_identity_layout_and_bounds() {
+        let image = Image::load_supervisor(ELF).unwrap();
+        let cpu = image.initial_cpu();
+        assert_eq!(
+            (cpu.pc, cpu.satp, cpu.user, cpu.vector_set),
+            (0x10000, 0, 0, 0)
+        );
+        assert_eq!(cpu.x, [0; 32]);
+        let mut ram = vec![u32::MAX; RAM_SIZE / 4];
+        image.install(&mut ram);
+        assert_eq!(ram[0], 0);
+        assert_eq!(ram[0x12000 / 4], 0x0302_0100);
+        assert_eq!(ram[0x12100 / 4], 0);
+        assert_eq!(ram[RAM_SIZE / 4 - 1], 0);
+        for (offset, value) in [
+            (24, 0x10002),
+            (24, 0x12000),
+            (DATA + 12, 0),
+            (TEXT + 24, PF_R),
+            (DATA + 20, RAM_SIZE as u32),
+        ] {
+            assert!(Image::load_supervisor(&changed(offset, value)).is_err());
+        }
+        for (address, ok) in [(0x11000u32, false), (0x1102c, true), (0x400000, false)] {
+            let mut bytes = changed(DATA + 28, 1);
+            for offset in [DATA + 8, DATA + 12] {
+                bytes[offset..offset + 4].copy_from_slice(&address.to_le_bytes());
+            }
+            assert_eq!(Image::load_supervisor(&bytes).is_ok(), ok);
+        }
     }
 
     #[test]
@@ -253,25 +351,22 @@ mod tests {
         assert_eq!(cpu.x.iter().filter(|&&v| v != 0).count(), 1);
         let mut ram = vec![u32::MAX; RAM_SIZE / 4];
         image.install(&mut ram);
-        let text = walk(&mut ram, cpu.satp, cpu.pc, Access::Fetch).unwrap();
+        let text = walk(&mut ram, &cpu, cpu.pc, Access::Fetch).unwrap();
         assert_eq!(
             ram[text.pa / 4],
             u32::from_le_bytes(ELF[0x1000..0x1004].try_into().unwrap())
         );
-        assert_eq!(walk(&mut ram, cpu.satp, cpu.pc, Access::Load), Err(13));
-        assert_eq!(walk(&mut ram, cpu.satp, cpu.pc, Access::Store), Err(15));
-        assert_eq!(walk(&mut ram, cpu.satp, 0x12000, Access::Fetch), Err(12));
-        let data = walk(&mut ram, cpu.satp, 0x12000, Access::Store).unwrap();
+        assert_eq!(walk(&mut ram, &cpu, cpu.pc, Access::Load), Err(13));
+        assert_eq!(walk(&mut ram, &cpu, cpu.pc, Access::Store), Err(15));
+        assert_eq!(walk(&mut ram, &cpu, 0x12000, Access::Fetch), Err(12));
+        let data = walk(&mut ram, &cpu, 0x12000, Access::Store).unwrap();
         assert_eq!(ram[data.pa / 4], 0x0302_0100);
         assert_eq!(ram[(data.pa + 256) / 4], 0);
         for va in [SP - STACK, SP - 4] {
-            assert!(walk(&mut ram, cpu.satp, va, Access::Store).is_ok());
-            assert_eq!(walk(&mut ram, cpu.satp, va, Access::Fetch), Err(12));
+            assert!(walk(&mut ram, &cpu, va, Access::Store).is_ok());
+            assert_eq!(walk(&mut ram, &cpu, va, Access::Fetch), Err(12));
         }
-        assert_eq!(
-            walk(&mut ram, cpu.satp, SP - STACK - 4, Access::Store),
-            Err(15)
-        );
+        assert_eq!(walk(&mut ram, &cpu, SP - STACK - 4, Access::Store), Err(15));
     }
 
     #[test]

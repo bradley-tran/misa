@@ -2,60 +2,49 @@
 use super::*;
 use crate::machine::{Machine, Report, WHP};
 
+mod supervisor;
+
 const BREAKPOINT: u32 = 0x0010_0073;
 
 fn compare(reference: &Reference, cpu: &Cpu, ram: &[u32]) -> Result<(), String> {
-    if cpu.pc != reference.pc {
+    if cpu.guest_state() != reference.cpu.guest_state() {
+        for (i, (&got, &expected)) in cpu.x.iter().zip(&reference.cpu.x).enumerate() {
+            if got != expected {
+                return Err(format!("x{i} = {got:#010x}, expected {expected:#010x}"));
+            }
+        }
         return Err(format!(
-            "PC {:#010x}, expected {:#010x}",
-            cpu.pc, reference.pc
+            "guest state {cpu:#x?}, expected {:#x?}",
+            reference.cpu
         ));
     }
-    for (i, (&got, &expected)) in cpu.x.iter().zip(&reference.x).enumerate() {
-        if got != expected {
-            return Err(format!("x{i} = {got:#010x}, expected {expected:#010x}"));
-        }
-    }
-    let trap = [cpu.sepc, cpu.scause, cpu.stval];
-    if trap != reference.trap {
-        return Err(format!("trap {trap:#x?}, expected {:#x?}", reference.trap));
-    }
-    // Compare every mapped byte. Page table A/D bits are implementation
-    // state and are covered by the full RAM comparison between backends.
-    let physical = object::pod::bytes_of_slice(ram)
-        .as_chunks::<PAGE>()
-        .0
-        .iter()
-        .skip(1);
-    for ((&va, page), actual) in reference.memory.pages.iter().zip(physical) {
-        if page.bytes[..] != *actual {
-            let i = actual
-                .iter()
-                .zip(page.bytes.iter())
-                .position(|(a, b)| a != b)
-                .unwrap();
-            return Err(format!(
-                "memory at {:#010x} = {:#04x}, expected {:#04x}",
-                va + i as u32,
-                actual[i],
-                page.bytes[i]
-            ));
-        }
+    if ram != reference.ram {
+        let i = ram
+            .iter()
+            .zip(&reference.ram)
+            .position(|(a, b)| a != b)
+            .unwrap();
+        return Err(format!(
+            "memory at PA {:#010x} = {:#010x}, expected {:#010x}",
+            i * 4,
+            ram[i],
+            reference.ram[i]
+        ));
     }
     Ok(())
 }
 
 fn lockstep(image: &Image, backend: Backend) -> (Reference, Outcome) {
     let mut vm = Machine::from_image(image, backend).unwrap();
-    let mut reference = Reference::new(image.clone());
+    let mut reference = Reference::new(image);
     for _ in 0..BLOCK_LIMIT {
-        let pc = reference.pc;
-        let word = reference.read(pc, 4, true);
+        let pc = reference.cpu.pc;
         let expected = reference.step();
         let fail = |error: String| -> ! {
-            let insn = word
+            let insn = reference
+                .instruction
                 .map(|w| format!("{w:#010x}"))
-                .unwrap_or_else(|_| "fetch fault".into());
+                .unwrap_or_else(|| "fetch fault".into());
             panic!(
                 "{} at guest PC {pc:#010x}, instruction {insn}: {error}",
                 backend.name()
@@ -108,6 +97,69 @@ fn run(code: &[u32]) -> Cpu {
     check(&program(CODE_VA, code)).cpu
 }
 
+fn amo(op: u32, rd: u32, rs1: u32, rs2: u32) -> u32 {
+    op << 27 | rs2 << 20 | rs1 << 15 | 2 << 12 | rd << 7 | 0x2f
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn atomic_words_and_reservations() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    let mut code = vec![
+        0xffc1_0193,               // x3 = sp - 4
+        0xff81_0213,               // x4 = sp - 8
+        0x8000_02b7,               // x5 = INT_MIN
+        0x0070_0313,               // x6 = 7
+        amo(2, 0, 3, 0) | 1 << 26, // lr.w.aq x0
+        0x0000_100f,               // FENCE.I and a dispatch miss preserve the reservation
+        amo(3, 7, 3, 5) | 1 << 25, // sc.w.rl succeeds
+        amo(3, 8, 3, 6),           // second SC fails
+        amo(2, 9, 3, 0),
+        amo(3, 10, 4, 6), // wrong word, consumes reservation
+        amo(3, 11, 3, 6),
+        amo(2, 0, 3, 0),
+        0x0062_0023, // sb x6,0(x4) also clears it
+        amo(3, 12, 3, 6),
+        amo(2, 0, 3, 0),
+        amo(1, 0, 4, 5), // amoswap.w x0
+        amo(3, 13, 3, 6),
+        amo(2, 0, 3, 0),
+        amo(2, 0, 4, 0), // replace the first reservation
+        amo(3, 14, 3, 6),
+    ];
+    for op in [0, 1, 4, 8, 12, 16, 20, 24, 28] {
+        code.push(0x0051_a023); // sw x5,0(x3)
+        code.push(amo(op, 15, 3, 6) | 3 << 25); // aqrl
+        code.push(0x0001_a803); // lw x16,0(x3)
+    }
+    code.extend([amo(0, 6, 3, 6), amo(1, 3, 3, 6), BREAKPOINT]);
+    let c = run(&code);
+    assert_eq!(&c.x[7..15], &[0, 1, 0x8000_0000, 1, 1, 1, 1, 1]);
+    assert_eq!((c.x[3], c.x[6]), (0x8000_0007, 0x8000_0000));
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn atomic_faults_are_precise_even_for_failed_sc_or_discarded_results() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    for (op, cause, bad_alignment) in [(2, 13, 4), (3, 15, 6), (0, 15, 6)] {
+        let cpu = run(&[amo(op, 0, 0, 0), BREAKPOINT]);
+        assert_eq!((cpu.scause, cpu.stval), (cause, 0));
+        let cpu = run(&[0x0010_0193, amo(op, 3, 3, 0), BREAKPOINT]);
+        assert_eq!((cpu.scause, cpu.stval, cpu.x[3]), (bad_alignment, 1, 1));
+    }
+    for word in [amo(3, 3, 3, 0), amo(1, 3, 3, 0)] {
+        let c = run(&[0x0000_1197, word, BREAKPOINT]); // x3 = PC + 4096 (unmapped)
+        assert_eq!((c.scause, c.stval, c.x[3]), (15, 0x2000, 0x2000));
+        let c = run(&[0x0000_0197, word, BREAKPOINT]); // x3 = PC (RX)
+        assert_eq!((c.scause, c.stval, c.x[3]), (15, CODE_VA, CODE_VA));
+    }
+    for word in [amo(2, 0, 0, 1), amo(5, 0, 0, 0), amo(1, 0, 0, 0) | 1 << 12] {
+        let c = run(&[word]);
+        assert_eq!((c.scause, c.stval), (2, word));
+    }
+}
+
 #[test]
 #[ignore = "requires an active WHP hypervisor"]
 fn checksum_elf() {
@@ -115,6 +167,16 @@ fn checksum_elf() {
     let report = check(&Image::load(CHECKSUM).unwrap());
     assert_eq!(report.outcome, Outcome::Result(0x6b5a_d6ad));
     assert!(report.translations < BLOCK_LIMIT as usize - report.cpu.blocks_left as usize);
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn supervisor_elf() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    let report = check(&Image::load_supervisor(SUPERVISOR).unwrap());
+    assert_eq!(report.outcome, Outcome::Result(43));
+    assert_eq!(report.cpu.x[18], 42);
+    assert_eq!(report.cpu.user, 0);
 }
 
 #[test]
@@ -136,6 +198,7 @@ fn integer_operations_and_aliases() {
         for b in [0, 3, 4, 5, 6, 7] {
             for f in 0..8 {
                 code.push(b << 20 | base | f << 12 | 0x33);
+                code.push(b << 20 | base | f << 12 | 0x0200_0033); // all RV32M operations
             }
             code.push(0x4000_0033 | b << 20 | base); // sub
             code.push(0x4000_5033 | b << 20 | base); // sra
@@ -229,10 +292,10 @@ fn precise_exceptions() {
         (0x0020_02ef, 0, CODE_VA + 6), // jal x5,+2
         (0x0002_82e7, 0, 2),           // jalr x5,0(x5)
         (0xffff_ffff, 2, 0xffff_ffff),
-        (0x0200_1033, 2, 0x0200_1033), // M extension
+        (0x0400_1033, 2, 0x0400_1033), // reserved OP
         (0x0200_1013, 2, 0x0200_1013), // invalid shift
-        (0x0000_100f, 2, 0x0000_100f), // fence.i
-        (0x1200_0073, 2, 0x1200_0073), // SFENCE.VMA is only available to built-ins
+        (0x0000_200f, 2, 0x0000_200f), // unsupported MISC-MEM
+        (0x1200_0073, 2, 0x1200_0073), // no SFENCE.VMA for fixed images
         (0x1410_22f3, 2, 0x1410_22f3), // likewise for the demo's CSR reads
         (BREAKPOINT, 3, CODE_VA + 4),
         (0xffd1_1283, 4, 0x7fff_fffd), // lh

@@ -1,6 +1,7 @@
 //! A small RV32-to-x64 basic block translator. R15 points to Cpu and
 //! R14 holds the runtime dispatcher and R13 the trap entry. RBX points
 //! to the software TLB. R12 holds the Win64 software refill or shadow clear.
+//! RSI holds the runtime helper for supervisor and atomic instructions.
 //! Guest registers live in Cpu between instructions, including on faults.
 use crate::abi::*;
 use std::mem::offset_of;
@@ -9,6 +10,7 @@ use std::mem::offset_of;
 pub enum Profile {
     Builtin,
     Elf,
+    Supervisor,
 }
 
 #[derive(Debug, PartialEq)]
@@ -23,6 +25,7 @@ enum Alu {
     Sra,
     Or,
     And,
+    MulDiv(u8),
 }
 
 #[derive(Debug, PartialEq)]
@@ -50,6 +53,7 @@ enum Instruction {
     Break,
     ReadCsr(usize),
     SfenceAll,
+    Runtime,
 }
 
 fn decode(word: u32) -> Option<Instruction> {
@@ -64,6 +68,7 @@ fn decode(word: u32) -> Option<Instruction> {
         (0x17, _) => Auipc(word & !0xfff),
         (0x6f, _) => Jal((i & !0xfffff) | (word as i32 & 0xff000) | ((i & 1) << 11) | (i & 0x7fe)),
         (0x67, 0) => Jalr(i),
+        (0x33, f) if high == 1 => Arithmetic(MulDiv(f as u8), None),
         (opcode @ (0x13 | 0x33), f) => {
             let immediate = opcode == 0x13;
             let op = match f {
@@ -164,10 +169,39 @@ impl Block {
             Xor => &[0x31, 0xc8],
             Or => &[0x09, 0xc8],
             And => &[0x21, 0xc8],
+            MulDiv(0) => &[0x0f, 0xaf, 0xc1],       // imul eax,ecx
+            MulDiv(1) => &[0xf7, 0xe9, 0x89, 0xd0], // imul ecx; mov eax,edx
+            // MULHSU: EAX is signed, writing ECX zero-extended the multiplier.
+            MulDiv(2) => &[
+                0x48, 0x63, 0xc0, 0x48, 0x0f, 0xaf, 0xc1, 0x48, 0xc1, 0xe8, 32,
+            ],
+            MulDiv(3) => &[0xf7, 0xe1, 0x89, 0xd0], // mul ecx; mov eax,edx
+            MulDiv(f) => return self.divide(f),
             // cmp eax,ecx; setl / setb al; movzx eax,al
             Slt => &[0x39, 0xc8, 0x0f, 0x9c, 0xc0, 0x0f, 0xb6, 0xc0],
             Sltu => &[0x39, 0xc8, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0],
         });
+    }
+
+    fn divide(&mut self, f: u8) {
+        // For zero divisors synthesize quotient = -1 and remainder = dividend.
+        self.emit(&[0x85, 0xc9, 0x75, 9, 0x89, 0xc2, 0xb8]);
+        self.imm(u32::MAX);
+        self.emit(&[0xeb, 0]);
+        let skip = self.bytes.len() - 1;
+        if f & 1 == 0 {
+            // Widen both operands so INT_MIN / -1 cannot raise x64 #DE.
+            // movsxd rax,eax; movsxd rcx,ecx; cqo; idiv rcx
+            self.emit(&[
+                0x48, 0x63, 0xc0, 0x48, 0x63, 0xc9, 0x48, 0x99, 0x48, 0xf7, 0xf9,
+            ]);
+        } else {
+            self.emit(&[0x31, 0xd2, 0xf7, 0xf1]); // xor edx,edx; div ecx
+        }
+        self.bytes[skip] = (self.bytes.len() - skip - 1) as u8;
+        if f & 2 != 0 {
+            self.emit(&[0x89, 0xd0]); // rem[u]: mov eax,edx
+        }
     }
 
     fn trap(&mut self, pc: u32, cause: u32, value: u32) {
@@ -316,14 +350,29 @@ pub fn translate(mut pc: u32, words: &[u32], backend: Backend, profile: Profile)
         let rd = ((word >> 7) & 31) as u8;
         let rs1 = ((word >> 15) & 31) as u8;
         let rs2 = ((word >> 20) & 31) as u8;
-        let insn = decode(word)
-            .filter(|i| profile == Profile::Builtin || !matches!(i, SfenceAll | ReadCsr(_)));
+        let insn = match (profile, word & 0x7f) {
+            (Profile::Supervisor, 0x73) => Some(Runtime),
+            (Profile::Elf | Profile::Supervisor, 0x2f) => Some(Runtime),
+            (_, 0x0f) if word >> 12 & 7 == 1 => Some(Runtime),
+            _ => decode(word)
+                .filter(|i| profile == Profile::Builtin || !matches!(i, SfenceAll | ReadCsr(_))),
+        };
         let Some(insn) = insn else {
             // Defer the exception until preceding instructions have run.
             block.trap(pc, 2, word);
             return block.finish();
         };
         match insn {
+            Runtime => {
+                block.put(PC, pc);
+                block.emit(&[0xb9]); // mov ecx,word
+                block.imm(word);
+                // Win64 home space, call rsi. The helper commits PC or trap
+                // state, possibly replacing the entire translation context.
+                block.emit(&[0x48, 0x83, 0xec, 32, 0xff, 0xd6, 0x48, 0x83, 0xc4, 32]);
+                block.jump();
+                return block.finish();
+            }
             Lui(value) | Auipc(value) => {
                 let base = if matches!(insn, Auipc(_)) { pc } else { 0 };
                 if rd != 0 {
@@ -348,6 +397,9 @@ pub fn translate(mut pc: u32, words: &[u32], backend: Backend, profile: Profile)
                 block.put(PC, pc);
                 block.address(rs1, offset);
                 block.memory(backend, Some(rs2), width, false);
+                if profile != Profile::Builtin {
+                    block.put(offset_of!(Cpu, reservation), 0);
+                }
             }
             Branch { cc, delta } => {
                 let target = pc.wrapping_add_signed(delta);

@@ -1,6 +1,6 @@
-//! Single-hart Sv32. S-mode, SUM=0 and MXR=0. Guest physical addresses
+//! Single-hart Bare and Sv32 translation. Guest physical addresses
 //! are offsets into RAM, never addresses of the partition's own structures.
-use crate::abi::PAGE;
+use crate::abi::{Cpu, MXR, PAGE, SUM};
 
 pub const V: u32 = 1;
 pub const R: u32 = 2;
@@ -30,7 +30,7 @@ pub struct Mapping {
 
 // Error values are RISC-V scause codes. A PTE outside RAM is an access
 // fault. A malformed or permission-denied translation is a page fault.
-pub fn walk(ram: &mut [u32], satp: u32, va: u32, access: Access) -> Result<Mapping, u32> {
+pub fn walk(ram: &mut [u32], cpu: &Cpu, va: u32, access: Access) -> Result<Mapping, u32> {
     let access_fault = match access {
         Access::Fetch => 1u32,
         Access::Load => 5,
@@ -41,11 +41,15 @@ pub fn walk(ram: &mut [u32], satp: u32, va: u32, access: Access) -> Result<Mappi
         Access::Load => 13,
         Access::Store => 15,
     };
-    if satp & MODE == 0 {
-        return Err(page_fault);
-    }
-    let mut table = ((satp & 0x3f_ffff) as usize) << 12;
     let bytes = core::mem::size_of_val(ram);
+    if cpu.satp & MODE == 0 {
+        let pa = va as usize;
+        if (pa & !(PAGE - 1)) + PAGE > bytes {
+            return Err(access_fault);
+        }
+        return Ok(Mapping { pa, writable: true });
+    }
+    let mut table = ((cpu.satp & 0x3f_ffff) as usize) << 12;
     for shift in [22, 12] {
         let vpn = (va >> shift) & 1023;
         let pte = ram.get_mut(table / 4 + vpn as usize).ok_or(access_fault)?;
@@ -63,11 +67,17 @@ pub fn walk(ram: &mut [u32], satp: u32, va: u32, access: Access) -> Result<Mappi
         }
         let required = match access {
             Access::Fetch => X,
+            Access::Load if cpu.sstatus & MXR != 0 => R | X,
             Access::Load => R,
             Access::Store => W,
         };
+        let allowed = if cpu.user != 0 {
+            bits & U != 0
+        } else {
+            bits & U == 0 || (access != Access::Fetch && cpu.sstatus & SUM != 0)
+        };
         let mask = (1usize << shift) - 1;
-        if bits & U != 0 || bits & required == 0 || base & mask != 0 {
+        if !allowed || bits & required == 0 || base & mask != 0 {
             return Err(page_fault);
         }
         let pa = base | (va as usize & mask);
@@ -89,6 +99,30 @@ pub fn walk(ram: &mut [u32], satp: u32, va: u32, access: Access) -> Result<Mappi
 mod tests {
     use super::*;
 
+    fn supervisor(satp: u32) -> Cpu {
+        Cpu {
+            satp,
+            ..Cpu::default()
+        }
+    }
+
+    #[test]
+    fn bare_and_user_permissions() {
+        let mut cpu = supervisor(0);
+        let mut ram = tables(X | U);
+        assert_eq!(walk(&mut ram, &cpu, 0, Access::Fetch).unwrap().pa, 0);
+        assert_eq!(walk(&mut ram, &cpu, 0x3000, Access::Store), Err(7));
+        cpu.satp = MODE;
+        cpu.sstatus = SUM;
+        assert_eq!(walk(&mut ram, &cpu, 0, Access::Load), Err(13));
+        cpu.sstatus |= MXR;
+        assert!(walk(&mut ram, &cpu, 0, Access::Load).is_ok());
+        assert_eq!(walk(&mut ram, &cpu, 0, Access::Fetch), Err(12));
+        cpu.user = 1;
+        assert!(walk(&mut ram, &cpu, 0, Access::Fetch).is_ok());
+        assert_eq!(walk(&mut tables(R | W), &cpu, 0, Access::Store), Err(15));
+    }
+
     // Root at PA 0, leaf table at PA 0x1000, mapped page at PA 0x2000.
     const LEAF: usize = PAGE / 4;
     fn tables(flags: u32) -> Vec<u32> {
@@ -102,14 +136,18 @@ mod tests {
     fn first_read_then_write_sets_accessed_and_dirty() {
         let mut ram = tables(R | W);
         assert_eq!(
-            walk(&mut ram, MODE, 0xabc, Access::Load),
+            walk(&mut ram, &supervisor(MODE), 0xabc, Access::Load),
             Ok(Mapping {
                 pa: 0x2abc,
                 writable: false
             })
         );
         assert_eq!(ram[LEAF] & (A | D), A);
-        assert!(walk(&mut ram, MODE, 0xabc, Access::Store).unwrap().writable);
+        assert!(
+            walk(&mut ram, &supervisor(MODE), 0xabc, Access::Store)
+                .unwrap()
+                .writable
+        );
         assert_eq!(ram[LEAF] & (A | D), A | D);
     }
 
@@ -125,32 +163,35 @@ mod tests {
         ] {
             let mut ram = tables(flags);
             let old = ram[LEAF];
-            assert_eq!(walk(&mut ram, MODE, 0, access), Err(cause));
+            assert_eq!(walk(&mut ram, &supervisor(MODE), 0, access), Err(cause));
             assert_eq!(ram[LEAF], old);
         }
-        assert!(walk(&mut tables(X), MODE, 0, Access::Fetch).is_ok());
+        assert!(walk(&mut tables(X), &supervisor(MODE), 0, Access::Fetch).is_ok());
     }
 
     #[test]
     fn invalid_table_and_out_of_bounds_physical_addresses() {
         let mut ram = tables(R);
         ram[0] |= A;
-        assert_eq!(walk(&mut ram, MODE, 0, Access::Load), Err(13));
-        assert_eq!(walk(&mut ram, MODE | 0x3f_ffff, 0, Access::Fetch), Err(1));
+        assert_eq!(walk(&mut ram, &supervisor(MODE), 0, Access::Load), Err(13));
+        assert_eq!(
+            walk(&mut ram, &supervisor(MODE | 0x3f_ffff), 0, Access::Fetch),
+            Err(1)
+        );
         ram[0] = 0xffff_fc01;
-        assert_eq!(walk(&mut ram, MODE, 0, Access::Store), Err(7));
+        assert_eq!(walk(&mut ram, &supervisor(MODE), 0, Access::Store), Err(7));
         ram[0] = 0xffff_fc03;
-        assert_eq!(walk(&mut ram, MODE, 0, Access::Load), Err(13)); // unaligned megapage
+        assert_eq!(walk(&mut ram, &supervisor(MODE), 0, Access::Load), Err(13)); // unaligned megapage
         ram[0] = (1 << 10) | V;
         ram[LEAF] = 0xffff_fc03;
-        assert_eq!(walk(&mut ram, MODE, 0, Access::Load), Err(5));
+        assert_eq!(walk(&mut ram, &supervisor(MODE), 0, Access::Load), Err(5));
     }
 
     #[test]
     fn megapage_retains_the_low_22_address_bits() {
         let mut ram = vec![0u32; (4 << 20) / 4];
         ram[1023] = V | R;
-        let mapping = walk(&mut ram, MODE, 0xffff_fffc, Access::Load).unwrap();
+        let mapping = walk(&mut ram, &supervisor(MODE), 0xffff_fffc, Access::Load).unwrap();
         assert_eq!(mapping.pa, 0x3f_fffc);
         assert_eq!(ram[1023], V | R | A);
     }

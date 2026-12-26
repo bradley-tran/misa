@@ -1,5 +1,4 @@
-//! Single-hart S-mode machine. Both built-in programs and ELF images
-//! keep executable mappings immutable for the lifetime of the partition.
+//! Single-hart machine. Supervisor guests own their page tables and code.
 use crate::{
     abi::*,
     elf::Image,
@@ -25,7 +24,7 @@ fn put64(mem: &mut [u8], at: usize, value: u64) {
     mem[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn setup_x64(mem: &mut [u8], backend: Backend) -> (u64, u64, u64) {
+fn setup_x64(mem: &mut [u8], backend: Backend) -> (u64, u64, u64, u64) {
     mem[RUNTIME..RUNTIME + IMAGE.len()].copy_from_slice(IMAGE);
     let vectors = env!("MISA_VECTORS").parse::<usize>().unwrap();
     let [
@@ -35,6 +34,7 @@ fn setup_x64(mem: &mut [u8], backend: Backend) -> (u64, u64, u64) {
         soft_refill,
         full_handler,
         clear_shadow,
+        instruction,
     ]: [u64; VECTOR_COUNT] = std::array::from_fn(|i| {
         let addr = vectors + i * 8;
         u64::from_le_bytes(IMAGE[addr..addr + 8].try_into().unwrap())
@@ -74,7 +74,7 @@ fn setup_x64(mem: &mut [u8], backend: Backend) -> (u64, u64, u64) {
     } else {
         soft_refill
     };
-    (dispatch, trap, helper)
+    (dispatch, trap, helper, instruction)
 }
 
 fn ram(mem: &mut [u8]) -> &mut [u32] {
@@ -98,6 +98,7 @@ fn setup_guest(mem: &mut [u8], program: &[u32]) {
         pc: CODE_VA,
         satp: MODE | (ROOT / PAGE) as u32,
         stvec: CODE_VA + VECTOR_OFFSET as u32,
+        vector_set: 1,
         blocks_left: BLOCK_LIMIT,
         ..Cpu::default()
     };
@@ -116,6 +117,7 @@ fn setup_guest(mem: &mut [u8], program: &[u32]) {
 pub struct Machine {
     vm: Vm,
     dispatch: u64,
+    trap: u64,
     backend: Backend,
     profile: jit::Profile,
     next: usize,
@@ -136,7 +138,12 @@ impl Machine {
     }
 
     pub fn from_image(image: &Image, backend: Backend) -> Result<Self, String> {
-        Self::start(backend, jit::Profile::Elf, |mem| {
+        let profile = if image.supervisor {
+            jit::Profile::Supervisor
+        } else {
+            jit::Profile::Elf
+        };
+        Self::start(backend, profile, |mem| {
             *cpu(mem) = image.initial_cpu();
             image.install(ram(mem));
         })
@@ -148,13 +155,15 @@ impl Machine {
         setup: impl FnOnce(&mut [u8]),
     ) -> Result<Self, String> {
         let mut vm = Vm::new()?;
-        let (dispatch, trap, helper) = setup_x64(vm.memory(), backend);
+        let (dispatch, trap, helper, instruction) = setup_x64(vm.memory(), backend);
         setup(vm.memory());
         cpu(vm.memory()).tlb_mask = backend.entries().saturating_sub(1) as u32;
-        vm.start(dispatch, trap, helper)?;
+        cpu(vm.memory()).full_shadow = u32::from(backend == Backend::ShadowFull);
+        vm.start(dispatch, trap, helper, instruction)?;
         Ok(Self {
             vm,
             dispatch,
+            trap,
             backend,
             profile,
             next: CODE_CACHE,
@@ -219,9 +228,9 @@ impl Machine {
         }
         let backend = self.backend;
         let profile = self.profile;
-        let satp = self.cpu().satp;
+        let cpu = *self.cpu();
         let words = self.ram();
-        let fetch = sv32::walk(words, satp, pc, Access::Fetch)?;
+        let fetch = sv32::walk(words, &cpu, pc, Access::Fetch)?;
         let start = fetch.pa / 4;
         let remaining = (PAGE - fetch.pa % PAGE) / 4;
         let count = if step { 1 } else { remaining };
@@ -275,15 +284,15 @@ impl Machine {
                     let pc = self.cpu().pc;
                     if let Err(cause) = self.compile(pc, false, STEP) {
                         let cpu = self.cpu();
-                        cpu.sepc = pc;
+                        // A fetch fault consumes one diagnostic step even if
+                        // the trap vector itself can never be fetched.
+                        cpu.blocks_left -= 1;
                         cpu.scause = cause;
                         cpu.stval = pc;
-                        if cpu.stvec == 0 {
-                            return Ok(Some(Outcome::Trap));
-                        }
-                        cpu.pc = cpu.stvec;
+                        self.vm.redispatch(self.trap)?;
+                    } else {
+                        self.redispatch()?;
                     }
-                    self.redispatch()?;
                 }
                 _ => unreachable!(),
             }
@@ -328,14 +337,13 @@ pub struct Report {
 
 impl Report {
     pub fn compare(&self, other: &Self) -> Result<(), String> {
-        let guest = |c: &Cpu| (c.x, c.pc, c.satp, c.stvec, c.sepc, c.scause, c.stval);
         if self.outcome != other.outcome {
             return Err(format!(
                 "outcome mismatch: {:?} vs {:?}",
                 self.outcome, other.outcome
             ));
         }
-        if guest(&self.cpu) != guest(&other.cpu) {
+        if self.cpu.guest_state() != other.cpu.guest_state() {
             return Err(format!(
                 "guest state mismatch: {:#x?} vs {:#x?}",
                 self.cpu, other.cpu

@@ -4,11 +4,13 @@
 #![no_main]
 
 mod abi;
+mod guest;
 #[allow(dead_code)]
 mod sv32;
 
 use abi::*;
 use core::arch::{asm, global_asm};
+use guest::Effect;
 use sv32::{Access, walk};
 
 global_asm!(
@@ -16,15 +18,12 @@ global_asm!(
     .text
     .globl vectors
 vectors:
-    .quad dispatch, page_fault, trap, soft_refill, page_fault_full, clear_shadow
+    .quad dispatch, page_fault, trap, soft_refill, page_fault_full, clear_shadow, instruction
 trap:
-    // External images have no trap vector. Preserve all integer registers.
-    mov eax, [r15 + {pc}]
-    mov [r15 + {sepc}], eax
-    mov eax, [r15 + {stvec}]
-    test eax, eax
-    jz terminal_trap
-    mov [r15 + {pc}], eax
+    // Reached from the JIT, a redirected #PF, or a host fetch failure.
+    sub rsp, 32
+    call deliver_trap
+    add rsp, 32
 dispatch:
     // R15 points to Cpu and R14 to this dispatcher for every JIT block.
     cmp dword ptr [r15 + {left}], 0
@@ -35,7 +34,7 @@ dispatch:
     mov ecx, eax
     and ecx, {mask}
     mov rdx, {table}
-    // (PC / 4 % slots) * 16. Mappings are immutable for this machine.
+    // (PC / 4 % slots) * 16. Entries are scoped to the current context.
     lea rdx, [rdx + rcx*4]
     cmp [rdx], eax
     jne miss
@@ -49,9 +48,6 @@ miss:
     ud2
 exhausted:
     out {budget}, al
-    ud2
-terminal_trap:
-    out {terminal}, al
     ud2
 
     // Pick a specialized handler in the IDT at setup. Neither refill path
@@ -91,14 +87,11 @@ page_fault_full:
     handle_page_fault refill_full
 "#,
     pc = const PC,
-    sepc = const core::mem::offset_of!(Cpu, sepc),
-    stvec = const core::mem::offset_of!(Cpu, stvec),
     mask = const (DISPATCH_SLOTS - 1) * 4,
     table = const HIGH + DISPATCH_TABLE,
     left = const LEFT,
     translate = const TRANSLATE,
     budget = const BUDGET,
-    terminal = const TRAP,
 );
 
 fn stop<const PORT: u8>() -> ! {
@@ -111,6 +104,60 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     stop::<BUG>()
 }
 
+fn invalidate(cpu: &mut Cpu, effect: Effect) {
+    match effect {
+        Effect::TerminalTrap => stop::<TRAP>(),
+        Effect::Result => stop::<RESULT>(),
+        _ => {}
+    }
+    // The current block ends at the helper call. No blocks link to each
+    // other, so dropping all entry points suffices until normal eviction.
+    if matches!(effect, Effect::All | Effect::Code) {
+        // SAFETY: dispatch slots reside in their own writable high mapping.
+        unsafe { clear(HIGH + DISPATCH_TABLE, DISPATCH_SLOTS * SLOT_SIZE) };
+    }
+    if matches!(effect, Effect::All | Effect::Data) {
+        if cpu.tlb_mask == 0 {
+            if cpu.full_shadow != 0 {
+                // SAFETY: the full-clear backend owns the entire shadow array.
+                unsafe { clear(HIGH + SHADOW, SHADOW_SIZE) };
+            } else {
+                clear_shadow();
+            }
+            // SAFETY: reload the active page root, flushing stale low mappings.
+            unsafe {
+                asm!("mov rax, cr3", "mov cr3, rax", out("rax") _, options(nostack, preserves_flags))
+            };
+        } else {
+            // SAFETY: tlb_mask is set from the backend's table size by the host.
+            unsafe { clear(HIGH + TLB, (cpu.tlb_mask as usize + 1) * size_of::<Entry>()) };
+        }
+        cpu.invalidations += 1;
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn deliver_trap() {
+    // SAFETY: the VP has sole access to the aligned CPU state.
+    let cpu = unsafe { &mut *((HIGH + STATE) as *mut Cpu) };
+    let effect = guest::trap(cpu);
+    invalidate(cpu, effect);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn instruction(word: u32) {
+    // SAFETY: high mappings of CPU and guest RAM are disjoint and only
+    // this VP can access them until it returns to the host.
+    let cpu = unsafe { &mut *((HIGH + STATE) as *mut Cpu) };
+    let ram = unsafe { core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u32, RAM_SIZE / 4) };
+    let effect = guest::execute(cpu, ram, word).unwrap_or_else(|(cause, value)| {
+        cpu.scause = cause;
+        cpu.stval = value;
+        guest::trap(cpu)
+    });
+    invalidate(cpu, effect);
+}
+
 fn resolve(va: u32, access: Access, shadow: bool) -> Option<(sv32::Mapping, u32)> {
     // SAFETY: the high direct map covers disjoint, aligned state and RAM.
     // One VP runs and the host does not access these bytes until an exit.
@@ -120,7 +167,7 @@ fn resolve(va: u32, access: Access, shadow: bool) -> Option<(sv32::Mapping, u32)
         stop::<BUG>();
     }
     cpu.faults += shadow as u32;
-    match walk(ram, cpu.satp, va, access) {
+    match walk(ram, cpu, va, access) {
         Ok(mapping) => {
             cpu.refills += 1;
             Some((mapping, cpu.tlb_mask))
@@ -173,7 +220,16 @@ fn shadow_refill<const TRACK: bool>(address: u64, error: u64) -> u32 {
     0
 }
 
-// The JIT performs the CR3 reload after this call for every real fence.
+// SAFETY: caller supplies a writable range of whole qwords, inaccessible
+// to other VPs. The runtime and generated code always keep DF clear.
+unsafe fn clear(address: usize, bytes: usize) {
+    unsafe {
+        asm!("rep stosq", inout("rdi") address => _, inout("rcx") bytes / 8 => _,
+            in("rax") 0u64, options(nostack, preserves_flags));
+    }
+}
+
+// The caller performs the CR3 reload after this call for every real fence.
 #[unsafe(no_mangle)]
 extern "C" fn clear_shadow() {
     // SAFETY: only this VP accesses the tracker. The high direct map is
@@ -181,16 +237,7 @@ extern "C" fn clear_shadow() {
     let tracker = unsafe { &mut *((HIGH + TRACKER) as *mut ShadowTracker) };
     tracker.drain(|table| {
         // SAFETY: each bit represents exactly one reserved 4 KiB table.
-        // The runtime and the generated code always keep DF clear.
-        unsafe {
-            asm!(
-                "rep stosq",
-                inout("rdi") HIGH + SHADOW + table * PAGE => _,
-                inout("rcx") PAGE / 8 => _,
-                in("rax") 0u64,
-                options(nostack, preserves_flags),
-            );
-        }
+        unsafe { clear(HIGH + SHADOW + table * PAGE, PAGE) };
     });
 }
 

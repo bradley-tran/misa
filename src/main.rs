@@ -1,5 +1,7 @@
 mod abi;
 mod elf;
+#[cfg(test)]
+mod guest;
 mod jit;
 #[cfg(test)]
 mod reference;
@@ -17,7 +19,7 @@ mod whp;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 fn run() -> Result<(), String> {
     use abi::Backend;
-    const USAGE: &str = "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]\n       misa run <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]\n       misa bench [--quick]";
+    const USAGE: &str = "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]\n       misa run|run-s <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]\n       misa bench [--quick]";
     let args: Vec<_> = std::env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let (command, selection) = match args.as_slice() {
@@ -47,17 +49,23 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        ["run", path] => run_elf(path, backends),
-        ["run"] => Err(USAGE.into()),
+        ["run", path] => run_elf(path, backends, false),
+        ["run-s", path] => run_elf(path, backends, true),
+        ["run" | "run-s"] => Err(USAGE.into()),
         [name] => demo::run(name, backends),
         _ => Err(USAGE.into()),
     }
 }
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
-fn run_elf(path: &str, backends: &[abi::Backend]) -> Result<(), String> {
+fn run_elf(path: &str, backends: &[abi::Backend], supervisor: bool) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let image = elf::Image::load(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    let image = if supervisor {
+        elf::Image::load_supervisor(&bytes)
+    } else {
+        elf::Image::load(&bytes)
+    }
+    .map_err(|e| format!("{path}: {e}"))?;
     let mut first: Option<machine::Report> = None;
     for &backend in backends {
         let report = machine::Machine::from_image(&image, backend)?.run()?;

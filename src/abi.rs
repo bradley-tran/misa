@@ -22,7 +22,7 @@ pub const SHADOW_SPAN: usize = PAGE / size_of::<u64>() * PAGE;
 pub const RAM: usize = SHADOW + SHADOW_SIZE;
 pub const RAM_SIZE: usize = 4 << 20;
 pub const MEMORY_SIZE: usize = RAM + RAM_SIZE;
-pub const VECTOR_COUNT: usize = 6;
+pub const VECTOR_COUNT: usize = 7;
 
 // One bit per x64 leaf table. The summary lets sparse and empty fences
 // skip whole groups of 64 tables. This state lives as long as the mappings.
@@ -140,6 +140,11 @@ pub const BUG: u8 = 0xe3;
 pub const BUDGET: u8 = 0xe4;
 pub const RESULT: u8 = 0xe5;
 pub const RESULT_CALL: u32 = 0x4d49_5341;
+pub const SIE: u32 = 1 << 1;
+pub const SPIE: u32 = 1 << 5;
+pub const SPP: u32 = 1 << 8;
+pub const SUM: u32 = 1 << 18;
+pub const MXR: u32 = 1 << 19;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -158,11 +163,39 @@ pub struct Cpu {
     pub sepc: u32,
     pub scause: u32,
     pub stval: u32,
+    pub user: u32, // zero for S, one for U
+    pub sstatus: u32,
+    pub sscratch: u32,
+    pub vector_set: u32,  // writing stvec = 0 installs a valid vector
+    pub reservation: u32, // aligned physical byte address + 1, zero if invalid
     pub faults: u32,
     pub refills: u32,
     pub invalidations: u32,
     pub tlb_mask: u32,
+    pub full_shadow: u32,
     pub blocks_left: u32,
+}
+
+impl Cpu {
+    // Exclude backend metadata, execution budgets and diagnostic counters.
+    pub fn guest_state(&self) -> ([u32; 32], [u32; 11]) {
+        (
+            self.x,
+            [
+                self.pc,
+                self.satp,
+                self.stvec,
+                self.sepc,
+                self.scause,
+                self.stval,
+                self.user,
+                self.sstatus,
+                self.sscratch,
+                self.vector_set,
+                self.reservation,
+            ],
+        )
+    }
 }
 
 pub const BLOCK_LIMIT: u32 = 100_000;

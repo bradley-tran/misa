@@ -1,12 +1,13 @@
 [package]
 name = "misa"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license-file = "LICENSE"
 description = "Experimental RV32 dynamic translation on Windows Hypervisor Platform"
 
 [dependencies]
 object = { version = "0.39", default-features = false, features = ["read_core", "elf", "unaligned"] }
+vm-fdt = "0.3.0"
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Hypervisor", "Win32_System_Memory"] }

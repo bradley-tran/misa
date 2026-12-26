@@ -3,6 +3,7 @@ mod elf;
 #[cfg(test)]
 mod guest;
 mod jit;
+mod linux;
 #[cfg(test)]
 mod reference;
 mod sv32;
@@ -19,9 +20,16 @@ mod whp;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 fn run() -> Result<(), String> {
     use abi::Backend;
-    const USAGE: &str = "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]\n       misa run|run-s <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]\n       misa bench [--quick]";
+    const USAGE: &str =
+        "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]
+       misa run|run-s <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]
+       misa linux <Image> [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
+       misa bench [--quick]";
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+    if matches!(args.as_slice(), ["linux", _, "--backend", _, "--ram", _]) {
+        args[2..].rotate_left(2);
+    }
     let (command, selection) = match args.as_slice() {
         ["bench"] => return bench::run(false),
         ["bench", "--quick"] => return bench::run(true),
@@ -51,7 +59,13 @@ fn run() -> Result<(), String> {
         }
         ["run", path] => run_elf(path, backends, false),
         ["run-s", path] => run_elf(path, backends, true),
-        ["run" | "run-s"] => Err(USAGE.into()),
+        ["linux", path] => linux::run(path, 128, backends),
+        ["linux", path, "--ram", mib] => linux::run(
+            path,
+            mib.parse().map_err(|_| "invalid RAM size in MiB")?,
+            backends,
+        ),
+        ["run" | "run-s" | "linux"] => Err(USAGE.into()),
         [name] => demo::run(name, backends),
         _ => Err(USAGE.into()),
     }

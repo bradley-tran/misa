@@ -21,8 +21,7 @@ pub const SHADOW_TABLES: usize = SHADOW_SIZE / PAGE;
 pub const SHADOW_SPAN: usize = PAGE / size_of::<u64>() * PAGE;
 pub const RAM: usize = SHADOW + SHADOW_SIZE;
 pub const RAM_SIZE: usize = 4 << 20;
-pub const MEMORY_SIZE: usize = RAM + RAM_SIZE;
-pub const VECTOR_COUNT: usize = 7;
+pub const VECTOR_COUNT: usize = 8;
 
 // One bit per x64 leaf table. The summary lets sparse and empty fences
 // skip whole groups of 64 tables. This state lives as long as the mappings.
@@ -139,6 +138,10 @@ pub const TRAP: u8 = 0xe2;
 pub const BUG: u8 = 0xe3;
 pub const BUDGET: u8 = 0xe4;
 pub const RESULT: u8 = 0xe5;
+pub const SBI: u8 = 0xe6;
+pub const TIMER_ENABLED: u8 = 0xe7;
+pub const STIE: u32 = 1 << 5;
+pub const TM: u32 = 1 << 1;
 pub const RESULT_CALL: u32 = 0x4d49_5341;
 pub const SIE: u32 = 1 << 1;
 pub const SPIE: u32 = 1 << 5;
@@ -174,11 +177,34 @@ pub struct Cpu {
     pub tlb_mask: u32,
     pub full_shadow: u32,
     pub blocks_left: u32,
+    // A zero size selects the original fixed-size machine without SBI.
+    pub linux_ram: u32,
+    pub host_event: u32,
+    pub sie: u32,
+    pub scounteren: u32,
+    pub time: u64,
+    pub deadline: u64,
 }
 
 impl Cpu {
+    pub fn ram_bytes(&self) -> usize {
+        if self.linux_ram == 0 {
+            RAM_SIZE
+        } else {
+            self.linux_ram as usize
+        }
+    }
+
+    pub fn sip(&self) -> u32 {
+        if self.deadline != u64::MAX && self.time >= self.deadline {
+            STIE
+        } else {
+            0
+        }
+    }
+
     // Exclude backend metadata, execution budgets and diagnostic counters.
-    pub fn guest_state(&self) -> ([u32; 32], [u32; 11]) {
+    pub fn guest_state(&self) -> ([u32; 32], [u32; 13], u64, u64) {
         (
             self.x,
             [
@@ -193,7 +219,11 @@ impl Cpu {
                 self.sscratch,
                 self.vector_set,
                 self.reservation,
+                self.sie,
+                self.scounteren,
             ],
+            self.time,
+            self.deadline,
         )
     }
 }

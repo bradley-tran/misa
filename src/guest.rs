@@ -31,6 +31,15 @@ pub fn trap(cpu: &mut Cpu) -> Effect {
     if from_user { Effect::All } else { Effect::None }
 }
 
+pub fn interrupt(cpu: &mut Cpu) -> Effect {
+    if cpu.sie & cpu.sip() == 0 || (cpu.user == 0 && cpu.sstatus & SIE == 0) {
+        return Effect::None;
+    }
+    cpu.scause = 0x8000_0005;
+    cpu.stval = 0;
+    trap(cpu)
+}
+
 pub fn execute(cpu: &mut Cpu, ram: &mut [u32], word: u32) -> Result<Effect, Fault> {
     let mut next = cpu.pc.wrapping_add(4);
     let illegal = (2, word);
@@ -44,13 +53,25 @@ pub fn execute(cpu: &mut Cpu, ram: &mut [u32], word: u32) -> Result<Effect, Faul
             if cpu.user != 0 {
                 return Err((8, 0));
             }
-            if cpu.x[17] == RESULT_CALL {
+            if cpu.linux_ram != 0 {
+                cpu.host_event = SBI.into();
+                cpu.reservation = 0;
+                Effect::None
+            } else if cpu.x[17] == RESULT_CALL {
                 return Ok(Effect::Result);
+            } else {
+                return Err((9, 0));
             }
-            return Err((9, 0));
         }
         0x73 if word == 0x0010_0073 => return Err((3, cpu.pc)),
+        0x73 if cpu.linux_ram != 0
+            && matches!(word >> 20, 0xc01 | 0xc81)
+            && (cpu.user == 0 || cpu.scounteren & TM != 0) =>
+        {
+            csr(cpu, word)?
+        }
         0x73 if cpu.user != 0 => return Err(illegal),
+        0x73 if cpu.linux_ram != 0 && word == 0x1050_0073 => Effect::None, // WFI
         0x73 if word == 0x1020_0073 => {
             cpu.user = u32::from(cpu.sstatus & SPP == 0);
             let restored = if cpu.sstatus & SPIE != 0 { SIE } else { 0 };
@@ -83,8 +104,19 @@ fn csr(cpu: &mut Cpu, word: u32) -> Result<Effect, Fault> {
     let rd = (word >> 7 & 31) as usize;
     let number = word >> 20;
     let illegal = (2, word);
+    let linux = cpu.linux_ram != 0;
+    // STIP is read-only within a writable CSR. The time CSRs reject writes.
+    let mut snapshot = match number {
+        0x144 => cpu.sip(),
+        0xc01 => cpu.time as u32,
+        0xc81 => (cpu.time >> 32) as u32,
+        _ => 0,
+    };
     let register = match number {
         0x100 => &mut cpu.sstatus,
+        0x104 if linux => &mut cpu.sie,
+        0x106 if linux => &mut cpu.scounteren,
+        0x144 | 0xc01 | 0xc81 if linux => &mut snapshot,
         0x105 => &mut cpu.stvec,
         0x140 => &mut cpu.sscratch,
         0x141 => &mut cpu.sepc,
@@ -115,6 +147,15 @@ fn csr(cpu: &mut Cpu, word: u32) -> Result<Effect, Fault> {
                 cpu.vector_set = 1;
                 value & !3 // direct only
             }
+            0x104 => {
+                if value & !old & STIE != 0 {
+                    cpu.host_event = TIMER_ENABLED.into();
+                }
+                value & STIE
+            }
+            0x106 => value & TM,
+            0x144 => old,
+            0xc01 | 0xc81 => return Err(illegal),
             0x141 => value & !3,
             0x180 => {
                 cpu.reservation = 0;
@@ -194,6 +235,55 @@ fn atomic(cpu: &mut Cpu, ram: &mut [u32], word: u32) -> Result<(), Fault> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_timer_access_and_interrupt_gating() {
+        let mut c = Cpu {
+            linux_ram: 64 << 20,
+            vector_set: 1,
+            time: 0x1_0000_0002,
+            deadline: 1,
+            pc: 0x1010,
+            ..Cpu::default()
+        };
+        let read = 0xc010_22f3; // csrr x5,time
+        let write = 0xc010_1073; // csrw time,x0
+        assert_eq!(execute(&mut c, &mut [], write), Err((2, write)));
+        execute(&mut c, &mut [], 0x1440_1073).unwrap(); // csrw sip,x0
+        assert_eq!(c.sip(), STIE);
+        c.sstatus = SIE;
+        assert_eq!(interrupt(&mut c), Effect::None);
+        assert_eq!(c.pc, 0x1014);
+        c.user = 1;
+        assert_eq!(execute(&mut c, &mut [], read), Err((2, read)));
+        assert_eq!(execute(&mut c, &mut [], 0x73), Err((8, 0)));
+        c.scounteren = TM;
+        execute(&mut c, &mut [], read).unwrap();
+        assert_eq!(c.x[5], 2);
+        c.sie = STIE;
+        assert_eq!(interrupt(&mut c), Effect::All);
+        assert_eq!((c.sepc, c.scause, c.stval), (0x1018, 0x8000_0005, 0));
+        assert_eq!(c.sstatus, SPIE);
+    }
+
+    #[test]
+    fn linux_calls_resume_once_and_elf_calls_still_trap() {
+        let mut c = Cpu::default();
+        assert_eq!(execute(&mut c, &mut [], 0x73), Err((9, 0)));
+        for word in [
+            0x1040_2073,
+            0x1440_2073,
+            0x1060_2073,
+            0xc010_2073,
+            0x1050_0073,
+        ] {
+            assert_eq!(execute(&mut c, &mut [], word), Err((2, word)));
+        }
+        c.linux_ram = 64 << 20;
+        c.x[17] = RESULT_CALL;
+        assert_eq!(execute(&mut c, &mut [], 0x73), Ok(Effect::None));
+        assert_eq!((c.pc, c.host_event), (4, SBI.into()));
+    }
 
     #[test]
     fn csr_masks_zero_sources_and_context_changes() {

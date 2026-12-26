@@ -18,16 +18,16 @@ global_asm!(
     .text
     .globl vectors
 vectors:
-    .quad dispatch, page_fault, trap, soft_refill, page_fault_full, clear_shadow, instruction
+    .quad dispatch, page_fault, trap, soft_refill, page_fault_full, clear_shadow, instruction, linux_dispatch
 trap:
     // Reached from the JIT, a redirected #PF, or a host fetch failure.
     sub rsp, 32
     call deliver_trap
     add rsp, 32
-dispatch:
+    jmp r14
+
+    .macro lookup tick
     // R15 points to Cpu and R14 to this dispatcher for every JIT block.
-    cmp dword ptr [r15 + {left}], 0
-    je exhausted
     mov eax, [r15 + {pc}]
     test al, 3
     jnz miss
@@ -42,7 +42,34 @@ dispatch:
     test rdx, rdx
     jz miss
     dec dword ptr [r15 + {left}]
+    .if \tick
+    inc qword ptr [r15 + {time}]
+    .endif
     jmp rdx
+    .endm
+dispatch:
+    cmp dword ptr [r15 + {left}], 0
+    je exhausted
+    lookup 0
+linux_dispatch:
+    // Resumable exits must happen here, after all helper frames have unwound.
+    cmp dword ptr [r15 + {event}], 0
+    jne event_exit
+    cmp dword ptr [r15 + {left}], 0
+    je exhausted
+    mov rax, [r15 + {time}]
+    cmp rax, [r15 + {deadline}]
+    jb 1f
+    sub rsp, 32
+    call poll_timer
+    add rsp, 32
+1:
+    lookup 1
+event_exit:
+    mov edx, [r15 + {event}]
+    mov dword ptr [r15 + {event}], 0
+    out dx, al
+    ud2
 miss:
     out {translate}, al
     ud2
@@ -90,6 +117,9 @@ page_fault_full:
     mask = const (DISPATCH_SLOTS - 1) * 4,
     table = const HIGH + DISPATCH_TABLE,
     left = const LEFT,
+    event = const core::mem::offset_of!(Cpu, host_event),
+    time = const core::mem::offset_of!(Cpu, time),
+    deadline = const core::mem::offset_of!(Cpu, deadline),
     translate = const TRANSLATE,
     budget = const BUDGET,
 );
@@ -145,11 +175,20 @@ extern "C" fn deliver_trap() {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn poll_timer() {
+    // SAFETY: the VP has sole access to the aligned CPU state.
+    let cpu = unsafe { &mut *((HIGH + STATE) as *mut Cpu) };
+    let effect = guest::interrupt(cpu);
+    invalidate(cpu, effect);
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn instruction(word: u32) {
     // SAFETY: high mappings of CPU and guest RAM are disjoint and only
     // this VP can access them until it returns to the host.
     let cpu = unsafe { &mut *((HIGH + STATE) as *mut Cpu) };
-    let ram = unsafe { core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u32, RAM_SIZE / 4) };
+    let ram =
+        unsafe { core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u32, cpu.ram_bytes() / 4) };
     let effect = guest::execute(cpu, ram, word).unwrap_or_else(|(cause, value)| {
         cpu.scause = cause;
         cpu.stval = value;
@@ -162,7 +201,8 @@ fn resolve(va: u32, access: Access, shadow: bool) -> Option<(sv32::Mapping, u32)
     // SAFETY: the high direct map covers disjoint, aligned state and RAM.
     // One VP runs and the host does not access these bytes until an exit.
     let cpu = unsafe { &mut *((HIGH + STATE) as *mut Cpu) };
-    let ram = unsafe { core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u32, RAM_SIZE / 4) };
+    let ram =
+        unsafe { core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u32, cpu.ram_bytes() / 4) };
     if shadow != (cpu.tlb_mask == 0) {
         stop::<BUG>();
     }

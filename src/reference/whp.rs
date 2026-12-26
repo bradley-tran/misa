@@ -2,6 +2,7 @@
 use super::*;
 use crate::machine::{Machine, Report, WHP};
 
+mod linux;
 mod supervisor;
 
 const BREAKPOINT: u32 = 0x0010_0073;

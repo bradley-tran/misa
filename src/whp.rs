@@ -14,11 +14,15 @@ fn check(name: &str, hr: i32) -> Result<(), String> {
 pub struct Vm {
     handle: WHV_PARTITION_HANDLE,
     mem: *mut u8,
+    size: usize,
     has_vp: bool,
 }
 
 impl Vm {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(ram_bytes: usize) -> Result<Self, String> {
+        let size = RAM + ram_bytes;
+        // One x64 page directory backs the runtime's direct mapping.
+        assert!(size.is_multiple_of(2 << 20) && size <= 1 << 30);
         let mut present = 0u32;
         let mut written = 0;
         // SAFETY: WHP writes a BOOL and a byte count to the two locals.
@@ -39,6 +43,7 @@ impl Vm {
         let mut vm = Self {
             handle: 0,
             mem: ptr::null_mut(),
+            size,
             has_vp: false,
         };
         // SAFETY: WHP copies the property synchronously. Drop handles partial
@@ -57,13 +62,8 @@ impl Vm {
             )?;
             // Leave exception exits disabled so the VP's IDT receives #PF.
             check("WHvSetupPartition", WHvSetupPartition(vm.handle))?;
-            vm.mem = VirtualAlloc(
-                ptr::null(),
-                MEMORY_SIZE,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-            .cast();
+            vm.mem =
+                VirtualAlloc(ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast();
             if vm.mem.is_null() {
                 return Err(std::io::Error::last_os_error().to_string());
             }
@@ -74,7 +74,7 @@ impl Vm {
                 (RUNTIME, DISPATCH_TABLE, rx),
                 (DISPATCH_TABLE, CODE_CACHE, rw),
                 (CODE_CACHE, SHADOW, rx),
-                (SHADOW, MEMORY_SIZE, rw),
+                (SHADOW, size, rw),
             ] {
                 check(
                     "WHvMapGpaRange",
@@ -97,9 +97,9 @@ impl Vm {
     }
 
     pub fn memory(&mut self) -> &mut [u8] {
-        // SAFETY: VirtualAlloc commits MEMORY_SIZE zeroed bytes. There is one
+        // SAFETY: VirtualAlloc commits self.size zeroed bytes. There is one
         // VP and it runs only during the mutually exclusive run() call.
-        unsafe { slice::from_raw_parts_mut(self.mem, MEMORY_SIZE) }
+        unsafe { slice::from_raw_parts_mut(self.mem, self.size) }
     }
 
     fn registers<const N: usize>(

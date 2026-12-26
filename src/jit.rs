@@ -11,6 +11,7 @@ pub enum Profile {
     Builtin,
     Elf,
     Supervisor,
+    Linux,
 }
 
 #[derive(Debug, PartialEq)]
@@ -351,8 +352,8 @@ pub fn translate(mut pc: u32, words: &[u32], backend: Backend, profile: Profile)
         let rs1 = ((word >> 15) & 31) as u8;
         let rs2 = ((word >> 20) & 31) as u8;
         let insn = match (profile, word & 0x7f) {
-            (Profile::Supervisor, 0x73) => Some(Runtime),
-            (Profile::Elf | Profile::Supervisor, 0x2f) => Some(Runtime),
+            (Profile::Supervisor | Profile::Linux, 0x73) => Some(Runtime),
+            (_, 0x2f) if profile != Profile::Builtin => Some(Runtime),
             (_, 0x0f) if word >> 12 & 7 == 1 => Some(Runtime),
             _ => decode(word)
                 .filter(|i| profile == Profile::Builtin || !matches!(i, SfenceAll | ReadCsr(_))),

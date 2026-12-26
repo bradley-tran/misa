@@ -24,7 +24,7 @@ fn put64(mem: &mut [u8], at: usize, value: u64) {
     mem[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn setup_x64(mem: &mut [u8], backend: Backend) -> (u64, u64, u64, u64) {
+fn setup_x64(mem: &mut [u8], backend: Backend, linux: bool) -> (u64, u64, u64, u64) {
     mem[RUNTIME..RUNTIME + IMAGE.len()].copy_from_slice(IMAGE);
     let vectors = env!("MISA_VECTORS").parse::<usize>().unwrap();
     let [
@@ -35,6 +35,7 @@ fn setup_x64(mem: &mut [u8], backend: Backend) -> (u64, u64, u64, u64) {
         full_handler,
         clear_shadow,
         instruction,
+        linux_dispatch,
     ]: [u64; VECTOR_COUNT] = std::array::from_fn(|i| {
         let addr = vectors + i * 8;
         u64::from_le_bytes(IMAGE[addr..addr + 8].try_into().unwrap())
@@ -51,7 +52,7 @@ fn setup_x64(mem: &mut [u8], backend: Backend) -> (u64, u64, u64, u64) {
     }
     // 2 MiB pages directly map partition RAM above the RV32 window.
     put64(mem, 0x2000 + 4 * 8, 0x7003);
-    for i in 0..MEMORY_SIZE / (2 << 20) {
+    for i in 0..mem.len() / (2 << 20) {
         put64(mem, 0x7000 + 8 * i, ((i as u64) << 21) | 0x83);
     }
     put64(mem, GDT + 8, 0x00af_9b00_0000_ffff);
@@ -74,13 +75,18 @@ fn setup_x64(mem: &mut [u8], backend: Backend) -> (u64, u64, u64, u64) {
     } else {
         soft_refill
     };
-    (dispatch, trap, helper, instruction)
+    (
+        if linux { linux_dispatch } else { dispatch },
+        trap,
+        helper,
+        instruction,
+    )
 }
 
 fn ram(mem: &mut [u8]) -> &mut [u32] {
     // SAFETY: VirtualAlloc is page aligned, as are the offset and length.
-    let bytes = &mut mem[RAM..RAM + RAM_SIZE];
-    unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), RAM_SIZE / 4) }
+    let bytes = &mut mem[RAM..];
+    unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), bytes.len() / 4) }
 }
 
 fn cpu(mem: &mut [u8]) -> &mut Cpu {
@@ -125,6 +131,7 @@ pub struct Machine {
     flushes: usize,
     whp_returns: usize,
     pub translations: usize,
+    pub sv32_fetch: bool,
 }
 
 impl Machine {
@@ -132,7 +139,7 @@ impl Machine {
         if program.is_empty() || program.len() > VECTOR_OFFSET / 4 {
             return Err("program must fit before the code page's trap vector".into());
         }
-        Self::start(backend, jit::Profile::Builtin, |mem| {
+        Self::start(backend, jit::Profile::Builtin, RAM_SIZE, |mem| {
             setup_guest(mem, program)
         })
     }
@@ -143,19 +150,33 @@ impl Machine {
         } else {
             jit::Profile::Elf
         };
-        Self::start(backend, profile, |mem| {
+        Self::start(backend, profile, RAM_SIZE, |mem| {
             *cpu(mem) = image.initial_cpu();
             image.install(ram(mem));
+        })
+    }
+
+    pub fn linux(
+        backend: Backend,
+        initial: Cpu,
+        install: impl FnOnce(&mut [u8]),
+    ) -> Result<Self, String> {
+        assert_ne!(initial.linux_ram, 0);
+        Self::start(backend, jit::Profile::Linux, initial.ram_bytes(), |mem| {
+            *cpu(mem) = initial;
+            install(&mut mem[RAM..]);
         })
     }
 
     fn start(
         backend: Backend,
         profile: jit::Profile,
+        ram_bytes: usize,
         setup: impl FnOnce(&mut [u8]),
     ) -> Result<Self, String> {
-        let mut vm = Vm::new()?;
-        let (dispatch, trap, helper, instruction) = setup_x64(vm.memory(), backend);
+        let mut vm = Vm::new(ram_bytes)?;
+        let (dispatch, trap, helper, instruction) =
+            setup_x64(vm.memory(), backend, profile == jit::Profile::Linux);
         setup(vm.memory());
         cpu(vm.memory()).tlb_mask = backend.entries().saturating_sub(1) as u32;
         cpu(vm.memory()).full_shadow = u32::from(backend == Backend::ShadowFull);
@@ -171,6 +192,7 @@ impl Machine {
             flushes: 0,
             whp_returns: 0,
             translations: 0,
+            sv32_fetch: false,
         })
     }
 
@@ -231,10 +253,12 @@ impl Machine {
         let cpu = *self.cpu();
         let words = self.ram();
         let fetch = sv32::walk(words, &cpu, pc, Access::Fetch)?;
+        let remapped = cpu.satp & MODE != 0 && fetch.pa != pc as usize;
         let start = fetch.pa / 4;
         let remaining = (PAGE - fetch.pa % PAGE) / 4;
         let count = if step { 1 } else { remaining };
         let mut code = jit::translate(pc, &words[start..start + count], backend, profile);
+        self.sv32_fetch |= remapped;
         if clear_prefix {
             code.splice(..0, jit::clear_prefix(backend));
         }
@@ -267,10 +291,32 @@ impl Machine {
     pub fn enter(&mut self) -> Result<u8, String> {
         self.whp_returns += 1;
         match self.vm.run()? {
-            port @ (TRANSLATE | BREAK | BUDGET | TRAP | RESULT) => Ok(port),
+            port @ (TRANSLATE | BREAK | BUDGET | TRAP | RESULT | SBI | TIMER_ENABLED) => Ok(port),
             BUG => Err("unexpected fault or panic in Ring 0 runtime".into()),
             port => Err(format!("unknown runtime exit port {port:#x}")),
         }
+    }
+
+    pub fn translation_miss(&mut self, step: bool) -> Result<(), String> {
+        let pc = self.cpu().pc;
+        if let Err(cause) = self.compile(pc, false, step) {
+            let cpu = self.cpu();
+            // A fetch fault consumes one diagnostic step even if
+            // the trap vector itself can never be fetched.
+            cpu.blocks_left -= 1;
+            cpu.scause = cause;
+            cpu.stval = pc;
+            self.vm.redispatch(self.trap)
+        } else {
+            self.redispatch()
+        }
+    }
+
+    pub fn counters(&self) -> String {
+        format!(
+            "translations={} bytes={} flushes={} whp_returns={}",
+            self.translations, self.emitted, self.flushes, self.whp_returns
+        )
     }
 
     fn execute<const STEP: bool>(&mut self) -> Result<Option<Outcome>, String> {
@@ -280,20 +326,7 @@ impl Machine {
                 TRAP => return Ok(Some(Outcome::Trap)),
                 RESULT => return Ok(Some(Outcome::Result(self.cpu().x[10]))),
                 BUDGET => return Ok(None),
-                TRANSLATE => {
-                    let pc = self.cpu().pc;
-                    if let Err(cause) = self.compile(pc, false, STEP) {
-                        let cpu = self.cpu();
-                        // A fetch fault consumes one diagnostic step even if
-                        // the trap vector itself can never be fetched.
-                        cpu.blocks_left -= 1;
-                        cpu.scause = cause;
-                        cpu.stval = pc;
-                        self.vm.redispatch(self.trap)?;
-                    } else {
-                        self.redispatch()?;
-                    }
-                }
+                TRANSLATE => self.translation_miss(STEP)?,
                 _ => unreachable!(),
             }
         }

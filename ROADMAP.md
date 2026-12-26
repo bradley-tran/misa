@@ -65,18 +65,18 @@ Each backend reports `0x0000002b`. The [supervisor tests](src/reference/whp/supe
 also check executable remapping, permission revocation and nested traps
 against a Rust interpreter with an independent page walker.
 
-## v0.3.0 — Reach the Linux console
+## v0.3.0 — Reach the Linux console (complete)
 
-Pin a kernel revision, toolchain, ISA configuration and device tree. Start
-with direct S-mode entry and a small emulated SBI implementation. Follow the
-[Linux RISC-V boot requirements](https://docs.kernel.org/arch/riscv/boot.html)
-for register state, disabled paging and RV32 image alignment. Add configurable
-RAM, a serial console, [SBI timer support](https://docs.riscv.org/reference/sbi/ext-time.html)
-and interrupt delivery that also works during a cached loop.
+The [Linux runner](README.md#boot-linux) enters Linux 6.12.123 directly
+in S-mode. A generated device tree describes a single RV32IMA hart, Sv32,
+configurable RAM and a 10 MHz virtual timebase. Misa implements SBI BASE,
+TIME and DBCN for the early console and timer.
 
-**Done when** a scripted boot captures the kernel banner, survives enabling
-Sv32 and reaches timer initialization. Preserve the serial log and last guest
-PC on timeout.
+Run `.\linux\build.ps1` and `.\linux\smoke.ps1`. All four public backends
+printed the banner and reached timer initialization at PC `0xc0148164`
+with 128 MiB. The [timer tests](src/reference/whp/linux.rs) also check
+cached-loop delivery, rearming, masking and privilege transitions. Each boot
+preserves the console log and final CPU diagnostics under `target/misa-linux/`.
 
 ## v0.3.1 — Reach an interactive shell
 

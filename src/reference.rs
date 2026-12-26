@@ -8,6 +8,7 @@ use crate::{
 
 type Fault = (u32, u32); // cause, value
 
+#[derive(Clone)]
 struct Reference {
     cpu: Cpu,
     ram: Vec<u32>,
@@ -49,8 +50,9 @@ impl Reference {
             _ => unreachable!(),
         };
         let cpu = &self.cpu;
+        let bytes = self.ram.len() * 4;
         if cpu.satp >> 31 == 0 {
-            return ((va as usize) < RAM_SIZE)
+            return ((va as usize) < bytes)
                 .then_some(va as usize)
                 .ok_or(bad_address);
         }
@@ -88,7 +90,7 @@ impl Reference {
                 ppn += (va >> 12) & 1023;
             }
             let pa = ppn as usize * PAGE + (va as usize % PAGE);
-            if pa >= RAM_SIZE {
+            if pa >= bytes {
                 return Err(bad_address);
             }
             *slot |= if permission == W { 0xc0 } else { 0x40 };
@@ -120,24 +122,40 @@ impl Reference {
 
     fn step(&mut self) -> Option<Outcome> {
         self.instruction = None;
+        let c = &mut self.cpu;
+        if c.linux_ram != 0
+            && c.deadline != u64::MAX
+            && c.time >= c.deadline
+            && c.sie & 32 != 0
+            && (c.user == 1 || c.sstatus & 2 != 0)
+        {
+            c.scause = 0x8000_0005;
+            c.stval = 0;
+            if let Some(stop) = self.take_trap() {
+                return Some(stop);
+            }
+        }
         match self.execute() {
             Ok(result) => result,
             Err((cause, value)) => {
-                let c = &mut self.cpu;
-                c.sepc = c.pc;
-                c.scause = cause;
-                c.stval = value;
-                c.reservation = 0;
-                if c.vector_set == 0 {
-                    return Some(Outcome::Trap);
-                }
-                c.sstatus =
-                    (c.sstatus & (SUM | MXR)) | ((c.sstatus & SIE) << 4) | ((1 - c.user) << 8);
-                c.user = 0;
-                c.pc = c.stvec;
-                None
+                self.cpu.scause = cause;
+                self.cpu.stval = value;
+                self.take_trap()
             }
         }
+    }
+
+    fn take_trap(&mut self) -> Option<Outcome> {
+        let c = &mut self.cpu;
+        c.sepc = c.pc;
+        c.reservation = 0;
+        if c.vector_set == 0 {
+            return Some(Outcome::Trap);
+        }
+        c.sstatus = (c.sstatus & (SUM | MXR)) | ((c.sstatus & SIE) << 4) | ((1 - c.user) << 8);
+        c.user = 0;
+        c.pc = c.stvec;
+        None
     }
 
     fn atomic(&mut self, w: u32, address: u32, rhs: u32) -> Result<u32, Fault> {
@@ -184,6 +202,13 @@ impl Reference {
         let c = &mut self.cpu;
         let register = w >> 20;
         let old = match register {
+            0x104 if c.linux_ram != 0 => c.sie,
+            0x106 if c.linux_ram != 0 => c.scounteren,
+            0x144 if c.linux_ram != 0 => {
+                u32::from(c.deadline != u64::MAX && c.deadline <= c.time) << 5
+            }
+            0xc01 if c.linux_ram != 0 => c.time as u32,
+            0xc81 if c.linux_ram != 0 => (c.time >> 32) as u32,
             0x100 => c.sstatus,
             0x105 => c.stvec,
             0x140 => c.sscratch,
@@ -205,6 +230,10 @@ impl Reference {
             _ => return Err((2, w)),
         };
         match register {
+            0x104 => c.sie = value & 32,
+            0x106 => c.scounteren = value & 2,
+            0x144 => (),
+            0xc01 | 0xc81 => return Err((2, w)),
             0x100 => c.sstatus = value & 0x000c_0122,
             0x105 => {
                 c.stvec = value & !3;
@@ -229,6 +258,10 @@ impl Reference {
 
     fn execute(&mut self) -> Result<Option<Outcome>, Fault> {
         let w = self.read(self.cpu.pc, 4, true)?;
+        // Linux lockstep uses single-instruction blocks.
+        if self.cpu.linux_ram != 0 {
+            self.cpu.time = self.cpu.time.wrapping_add(1);
+        }
         self.instruction = Some(w);
         let op = w & 127;
         let rd = (w >> 7 & 31) as usize;
@@ -326,11 +359,26 @@ impl Reference {
             }
             0x0f if f <= 1 => None,
             _ if w == 0x73 && self.cpu.user == 1 => return Err((8, 0)),
+            _ if w == 0x73 && self.cpu.linux_ram != 0 => {
+                // Timer-only supervisor fixture, independent of the host SBI code.
+                assert_eq!(&self.cpu.x[16..18], &[0, 0x5449_4d45]);
+                self.cpu.deadline = u64::from(self.cpu.x[10]) | u64::from(self.cpu.x[11]) << 32;
+                self.cpu.x[10..12].fill(0);
+                self.cpu.reservation = 0;
+                None
+            }
             _ if w == 0x73 && self.cpu.x[17] == RESULT_CALL => {
                 return Ok(Some(Outcome::Result(self.cpu.x[10])));
             }
             _ if w == 0x73 => return Err((9, 0)),
             _ if w == 0x0010_0073 => return Err((3, self.cpu.pc)),
+            0x73 if self.cpu.linux_ram != 0
+                && self.cpu.user == 1
+                && self.cpu.scounteren & 2 != 0
+                && matches!(w >> 20, 0xc01 | 0xc81) =>
+            {
+                Some(self.csr(w, a)?)
+            }
             0x73 if self.supervisor && self.cpu.user == 0 => {
                 if w == 0x1020_0073 {
                     let c = &mut self.cpu;
@@ -339,7 +387,9 @@ impl Reference {
                     c.sstatus = (c.sstatus & (SUM | MXR)) | SPIE | ((c.sstatus & SPIE) >> 4);
                     c.reservation = 0;
                     None
-                } else if hi == 9 && f == 0 && rd == 0 {
+                } else if (hi == 9 && f == 0 && rd == 0)
+                    || (w == 0x1050_0073 && self.cpu.linux_ram != 0)
+                {
                     None
                 } else {
                     Some(self.csr(w, a)?)

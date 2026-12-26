@@ -4,7 +4,8 @@ Misa (Multiple ISA) is an experimental CPU emulator built around dynamic binary
 translation and Windows Hypervisor Platform (WHP). The long-term goal is to run
 non-native Linux distributions on Windows.
 
-Misa runs freestanding RV32IMA ELF programs on one emulated hart. Use
+Misa boots [RV32 Linux through timer initialization](#boot-linux) and
+runs freestanding RV32IMA ELF programs on one emulated hart. Use
 `misa run` for a fixed memory layout or [`misa run-s`](#run-a-supervisor-program)
 to manage page tables, run user code and handle exceptions in the guest.
 Misa translates RISC-V instructions to x64 and executes the generated code
@@ -15,11 +16,79 @@ The [v0.1.3 measurements](benchmarks/v0.1.3/report.md) compare selective
 shadow clearing with the original 8 MiB clear and three software TLB sizes.
 The [roadmap](ROADMAP.md) covers Linux bring-up and the ARMv5TE experiment.
 
-## Run a program with fixed mappings
+## Requirements
 
 Use x64 Windows with Windows Hypervisor Platform enabled, an active hypervisor,
 the Rust `x86_64-pc-windows-msvc` toolchain and MSVC build tools. Cargo builds
 and embeds the runtime using `rustc` and the toolchain's `rust-lld`.
+
+## Boot Linux
+
+Run these commands from the repository root in PowerShell. The image build
+requires Docker with Buildx for Linux x86-64 containers and network access.
+The [build script](linux/build.ps1) uses the Windows Docker CLI if available,
+otherwise it calls Docker inside the default WSL2 distribution. Only the
+image build uses Docker. Misa runs on Windows.
+
+```powershell
+.\linux\build.ps1
+.\linux\smoke.ps1
+```
+
+The [Dockerfile](linux/Dockerfile) verifies the Linux 6.12.123 and GCC 14.2.0
+RV32 archives by SHA-256. It builds the unmodified sources with a pinned
+Debian image, a dated package snapshot, fixed build metadata and the
+[Misa configuration](linux/misa.config). Find the raw `Image`, resolved
+`kernel.config`, `System.map` and `SHA256SUMS` in `target/misa-linux/`.
+These generated files stay outside Git.
+
+The [smoke test](linux/smoke.ps1) checks the image digest, boots a fresh
+partition on each public backend and verifies the kernel banner, SBI TIME
+and debug console detection, a non-identity Sv32 instruction fetch and
+RISC-V clocksource registration. Misa stops when Linux enables the supervisor
+timer interrupt after calling `set_timer(UINT64_MAX)`. A separate WHP test
+delivers two interrupts to an already cached loop and checks rearming and
+return from the handler. The kernel boot ends before userspace.
+
+To run the built image directly, use either command below.
+
+```powershell
+cargo run --release -- linux target/misa-linux/Image
+cargo run --release -- linux target/misa-linux/Image --ram 128 --backend all
+```
+
+The default is 128 MiB with `shadow`. Set `--ram` to 64 through 512 MiB in
+4 MiB increments. The backend choices are `shadow`, `tlb64`, `tlb256`,
+`tlb1024` and `all`. Linux runs check the same milestones independently.
+With the pinned image and 128 MiB, all four reached PC `0xc0148164` after
+1,742,002 blocks. These counts are observations and can change with the JIT.
+
+Each run streams the console to stdout and replaces `serial.log` and
+`status.txt` under `target/misa-linux/<backend>/`. Check the status file
+for the last guest PC, trap state, page table root, timer and execution
+counters. An unhandled trap, a missing milestone or a 120-second timeout
+per backend fails the command. The logs remain available after failure.
+
+### Linux platform
+
+- The [loader](src/linux.rs) accepts a little-endian, uncompressed RISC-V
+  Image with header version 0.2 and a 4 MiB load offset. The supported
+  kernel uses RV32IMA, ILP32, Zicsr and Zifencei with EFI and SMP disabled.
+- Hart 0 starts in Bare S-mode at `0x00400000`, with interrupts disabled,
+  `a0 = 0` and `a1` pointing to the generated device tree 2 MiB below the
+  end of RAM. The first 4 MiB are reserved. The tree describes Sv32, a
+  local interrupt controller and a 10 MHz timebase. Boot arguments are
+  `earlycon=sbi keep_bootcon loglevel=8`.
+- The [SBI implementation](src/linux/sbi.rs) provides v2.0 BASE, TIME and
+  DBCN through supervisor environment calls. The console accepts byte and
+  buffer writes. Reads return zero bytes. User environment calls still trap.
+- Virtual time advances one tick per executed block, including cache hits.
+  Translation misses and host exits add no ticks. Linux can read `time`
+  and `timeh`, grant user reads through `scounteren.TM`, and manage the
+  timer through `sie.STIE`, `sip.STIP` and absolute SBI deadlines.
+  The dispatcher checks interrupts between blocks. `WFI` resumes immediately.
+
+## Run a program with fixed mappings
 
 ```powershell
 cargo run --release -- run tests/fixtures/checksum.elf --backend all
@@ -218,8 +287,10 @@ Demos and external programs have a 100,000-block limit. Each failed fetch
 also consumes one block, bounding faults in the handler itself. Benchmarks
 derive a checked block budget from their loop counts.
 
-Compressed instructions, M-mode, interrupts, SBI, devices, Linux boot
-and multiple harts remain outside this release.
+Only the Linux profile enables SBI and supervisor timer interrupts.
+Compressed instructions, M-mode, external interrupts, serial input,
+storage devices, an interactive shell and multiple harts remain outside
+this release.
 
 ## Tests
 

@@ -37,6 +37,7 @@ pub fn interrupt(cpu: &mut Cpu) -> Effect {
     }
     cpu.scause = 0x8000_0005;
     cpu.stval = 0;
+    cpu.timer_interrupts += 1;
     trap(cpu)
 }
 
@@ -71,7 +72,15 @@ pub fn execute(cpu: &mut Cpu, ram: &mut [u32], word: u32) -> Result<Effect, Faul
             csr(cpu, word)?
         }
         0x73 if cpu.user != 0 => return Err(illegal),
-        0x73 if cpu.linux_ram != 0 && word == 0x1050_0073 => Effect::None, // WFI
+        0x73 if cpu.linux_ram != 0 && word == 0x1050_0073 => {
+            // WFI wakes for a locally enabled timer even when SIE is clear.
+            // Leave delivery to dispatch, with the PC already past WFI.
+            if cpu.sie & STIE != 0 && cpu.deadline != u64::MAX && cpu.deadline > cpu.time {
+                cpu.idle_ticks = cpu.idle_ticks.wrapping_add(cpu.deadline - cpu.time);
+                cpu.time = cpu.deadline;
+            }
+            Effect::None
+        }
         0x73 if word == 0x1020_0073 => {
             cpu.user = u32::from(cpu.sstatus & SPP == 0);
             let restored = if cpu.sstatus & SPIE != 0 { SIE } else { 0 };

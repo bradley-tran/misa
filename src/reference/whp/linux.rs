@@ -41,7 +41,10 @@ fn lockstep(initial: Reference, n: usize) -> Cpu {
                 match vm.enter().unwrap() {
                     TRANSLATE => vm.translation_miss(true).unwrap(),
                     SBI => {
-                        sbi::call(vm.cpu(), &[], &mut Vec::new()).unwrap();
+                        assert_eq!(
+                            sbi::call(vm.cpu(), &mut [], &mut sbi::Console::default()),
+                            sbi::Action::Resume
+                        );
                         vm.redispatch().unwrap();
                     }
                     TIMER_ENABLED => vm.redispatch().unwrap(),
@@ -50,6 +53,8 @@ fn lockstep(initial: Reference, n: usize) -> Cpu {
                 }
             }
             let cpu = *vm.cpu();
+            assert_eq!(cpu.idle_ticks, r.cpu.idle_ticks);
+            assert_eq!(cpu.timer_interrupts, r.cpu.timer_interrupts);
             compare(&r, &cpu, vm.ram())
                 .unwrap_or_else(|e| panic!("{} step {step}: {e}", backend.name()));
         }
@@ -110,12 +115,46 @@ fn timer_interrupts_in_cached_loop() {
             assert_eq!(vm.enter().unwrap(), port);
             assert_eq!(vm.cpu().time, tick);
             if port == SBI {
-                sbi::call(vm.cpu(), &[], &mut Vec::new()).unwrap();
+                assert_eq!(
+                    sbi::call(vm.cpu(), &mut [], &mut sbi::Console::default()),
+                    sbi::Action::Resume
+                );
             }
             vm.redispatch().unwrap();
         }
         assert_eq!(vm.cpu().guest_state(), expected.guest_state());
     }
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn wfi_skips_only_until_a_locally_enabled_timer() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    const WFI: u32 = 0x1050_0073;
+    let mut r = platform(&[WFI, 0x1001_6073, SPIN], &[ECALL, SRET]);
+    r.cpu.sie = STIE;
+    r.cpu.deadline = 100;
+    r.cpu.x[10..12].fill(u32::MAX);
+    r.cpu.x[17] = sbi::TIME;
+    // Global masking postpones the trap but still lets WFI wake.
+    let c = lockstep(r.clone(), 3);
+    assert_eq!((c.time, c.idle_ticks, c.timer_interrupts), (102, 99, 1));
+    assert_eq!((c.sepc, c.deadline), (CODE_VA + 8, u64::MAX));
+    r.cpu.sstatus = SIE;
+    let c = lockstep(r.clone(), 2);
+    assert_eq!((c.sepc, c.time, c.timer_interrupts), (CODE_VA + 4, 101, 1));
+
+    r.cpu.sstatus = 0;
+    for (enable, deadline) in [(0, 100), (STIE, u64::MAX), (STIE, 0)] {
+        r.cpu.sie = enable;
+        r.cpu.deadline = deadline;
+        let c = lockstep(r.clone(), 1);
+        assert_eq!((c.pc, c.time, c.idle_ticks), (CODE_VA + 4, 1, 0));
+    }
+    r.cpu.user = 1;
+    r.cpu.sie = 0;
+    let c = lockstep(r, 1);
+    assert_eq!((c.scause, c.stval, c.idle_ticks), (2, WFI, 0));
 }
 
 #[test]

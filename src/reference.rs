@@ -131,6 +131,7 @@ impl Reference {
         {
             c.scause = 0x8000_0005;
             c.stval = 0;
+            c.timer_interrupts += 1;
             if let Some(stop) = self.take_trap() {
                 return Some(stop);
             }
@@ -387,9 +388,15 @@ impl Reference {
                     c.sstatus = (c.sstatus & (SUM | MXR)) | SPIE | ((c.sstatus & SPIE) >> 4);
                     c.reservation = 0;
                     None
-                } else if (hi == 9 && f == 0 && rd == 0)
-                    || (w == 0x1050_0073 && self.cpu.linux_ram != 0)
-                {
+                } else if w == 0x1050_0073 && self.cpu.linux_ram != 0 {
+                    let c = &mut self.cpu;
+                    if c.sie & 32 != 0 && c.deadline < u64::MAX {
+                        let wait = c.deadline.saturating_sub(c.time);
+                        c.time += wait;
+                        c.idle_ticks = c.idle_ticks.wrapping_add(wait);
+                    }
+                    None
+                } else if hi == 9 && f == 0 && rd == 0 {
                     None
                 } else {
                     Some(self.csr(w, a)?)

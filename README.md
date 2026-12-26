@@ -1,10 +1,10 @@
 # Misa
 
-Misa (Multiple ISA) is an experimental CPU emulator built around dynamic binary
+Misa is an experimental CPU emulator built around dynamic binary
 translation and Windows Hypervisor Platform (WHP). The long-term goal is to run
 non-native Linux distributions on Windows.
 
-Misa boots [RV32 Linux through timer initialization](#boot-linux) and
+Misa boots [RV32 Linux into a BusyBox shell](#boot-linux) and
 runs freestanding RV32IMA ELF programs on one emulated hart. Use
 `misa run` for a fixed memory layout or [`misa run-s`](#run-a-supervisor-program)
 to manage page tables, run user code and handle exceptions in the guest.
@@ -25,49 +25,78 @@ and embeds the runtime using `rustc` and the toolchain's `rust-lld`.
 ## Boot Linux
 
 Run these commands from the repository root in PowerShell. The image build
-requires Docker with Buildx for Linux x86-64 containers and network access.
+requires `curl.exe`, Docker with Buildx for Linux x86-64 containers and network access.
 The [build script](linux/build.ps1) uses the Windows Docker CLI if available,
 otherwise it calls Docker inside the default WSL2 distribution. Only the
 image build uses Docker. Misa runs on Windows.
 
 ```powershell
 .\linux\build.ps1
-.\linux\smoke.ps1
+cargo run --locked --release -- linux target/misa-linux/Image --shell
 ```
 
-The [Dockerfile](linux/Dockerfile) verifies the Linux 6.12.123 and GCC 14.2.0
-RV32 archives by SHA-256. It builds the unmodified sources with a pinned
-Debian image, a dated package snapshot, fixed build metadata and the
-[Misa configuration](linux/misa.config). Find the raw `Image`, resolved
-`kernel.config`, `System.map` and `SHA256SUMS` in `target/misa-linux/`.
-These generated files stay outside Git.
+The first build compiles a cross toolchain and can take several minutes.
+At the `misa#` prompt, try `uname -a`, `ps` or `cat /proc/cpuinfo`. The shell
+runs as root in guest RAM. Files disappear on shutdown. Use the arrow keys
+and Backspace to edit a command, Ctrl+C to interrupt it, and `exit` or
+`poweroff` to shut down. Ctrl+] cancels the host session without waiting
+for guest shutdown. A live shell needs a Windows console and one backend.
 
-The [smoke test](linux/smoke.ps1) checks the image digest, boots a fresh
-partition on each public backend and verifies the kernel banner, SBI TIME
-and debug console detection, a non-identity Sv32 instruction fetch and
-RISC-V clocksource registration. Misa stops when Linux enables the supervisor
-timer interrupt after calling `set_timer(UINT64_MAX)`. A separate WHP test
-delivers two interrupts to an already cached loop and checks rearming and
-return from the handler. The kernel boot ends before userspace.
+### Boot checks
 
-To run the built image directly, use either command below.
+Omit the mode flag to stop at the first verified timer enable, as in
+v0.3.0. Use `--smoke` to drive the guest shell unattended.
 
 ```powershell
-cargo run --release -- linux target/misa-linux/Image
-cargo run --release -- linux target/misa-linux/Image --ram 128 --backend all
+cargo run --locked --release -- linux target/misa-linux/Image
+cargo run --locked --release -- linux target/misa-linux/Image --smoke --ram 128 --backend all
+.\linux\smoke.ps1
 ```
 
 The default is 128 MiB with `shadow`. Set `--ram` to 64 through 512 MiB in
 4 MiB increments. The backend choices are `shadow`, `tlb64`, `tlb256`,
-`tlb1024` and `all`. Linux runs check the same milestones independently.
-With the pinned image and 128 MiB, all four reached PC `0xc0148164` after
-1,742,002 blocks. These counts are observations and can change with the JIT.
+`tlb1024` and `all`. Each backend starts a fresh partition and verifies the
+kernel banner, SBI TIME and DBCN detection, a non-identity Sv32 fetch,
+clocksource registration and supervisor timer initialization.
+
+The [release smoke test](linux/smoke.ps1) checks the pinned image digest,
+runs the WHP timer tests and boots each backend twice with 128 MiB. After
+the console switches to `hvc0`, Misa waits for PID 1 and the shell prompt,
+starts a child shell and compares its PID with the parent's. It writes
+`abc` to `/tmp/misa-test`, verifies the SHA-256 output and runs `sleep 1`.
+At least 10 million guest ticks and one delivered timer interrupt must
+pass before the shell reports success. The final check is an SBI shutdown
+with reason zero. All commands travel through the same console as live input.
 
 Each run streams the console to stdout and replaces `serial.log` and
 `status.txt` under `target/misa-linux/<backend>/`. Check the status file
 for the last guest PC, trap state, page table root, timer and execution
-counters. An unhandled trap, a missing milestone or a 120-second timeout
-per backend fails the command. The logs remain available after failure.
+counters. The smoke script archives all eight pairs of files under
+`target/misa-linux/smoke/<run>/<round>/<backend>/`. The timer check has a
+120-second timeout per backend. The complete smoke session and live shell
+startup each have 300 seconds. After the live prompt appears there is no
+time limit. Failed checks, panics, timeouts and host cancellation return
+a failing status.
+
+### Rebuild the guest
+
+The [Dockerfile](linux/Dockerfile) checks Linux 6.12.123, the GCC 14.2.0
+kernel toolchain and Buildroot 2025.02.21 by SHA-256. The build uses a
+pinned Debian image, dated package snapshot and fixed build metadata.
+[Buildroot](linux/buildroot.config) compiles a separate RV32IMA ILP32
+musl toolchain and [static BusyBox](linux/busybox.config). The build
+checks the executable's ELF flags, ISA attributes and static linkage.
+The [kernel configuration](linux/misa.config) embeds the
+[initramfs](linux/initramfs.list) directly in the raw `Image`. Its
+[`/init`](linux/init) mounts devtmpfs, procfs, sysfs and a temporary
+filesystem for `/tmp`, then hands PID 1 to BusyBox init.
+
+Find the image, `System.map`, stripped BusyBox binary, ELF report,
+resolved configurations and `SHA256SUMS` in `target/misa-linux/`. Run
+`.\linux\build.ps1 -Rebuild` to recompile BusyBox and Linux from scratch
+with the cached toolchains. Compare the `Image` digests before and after.
+Generated artifacts and the Buildroot archive in `target/misa-sources/`
+stay outside Git.
 
 ### Linux platform
 
@@ -78,15 +107,19 @@ per backend fails the command. The logs remain available after failure.
   `a0 = 0` and `a1` pointing to the generated device tree 2 MiB below the
   end of RAM. The first 4 MiB are reserved. The tree describes Sv32, a
   local interrupt controller and a 10 MHz timebase. Boot arguments are
-  `earlycon=sbi keep_bootcon loglevel=8`.
+  `earlycon=sbi console=hvc0 loglevel=8 rdinit=/init`.
 - The [SBI implementation](src/linux/sbi.rs) provides v2.0 BASE, TIME and
-  DBCN through supervisor environment calls. The console accepts byte and
-  buffer writes. Reads return zero bytes. User environment calls still trap.
+  DBCN plus SRST shutdown through supervisor environment calls. The console
+  accepts byte and buffer writes. Nonblocking reads copy available input
+  into checked physical buffers. User environment calls still trap.
 - Virtual time advances one tick per executed block, including cache hits.
   Translation misses and host exits add no ticks. Linux can read `time`
   and `timeh`, grant user reads through `scounteren.TM`, and manage the
   timer through `sie.STIE`, `sip.STIP` and absolute SBI deadlines.
-  The dispatcher checks interrupts between blocks. `WFI` resumes immediately.
+  The dispatcher checks interrupts between blocks. A supervisor `WFI`
+  advances to the next finite future deadline when STIE is set. Global
+  masking still defers trap delivery. Diagnostics count skipped idle ticks
+  separately from executed blocks.
 
 ## Run a program with fixed mappings
 
@@ -288,9 +321,8 @@ also consumes one block, bounding faults in the handler itself. Benchmarks
 derive a checked block budget from their loop counts.
 
 Only the Linux profile enables SBI and supervisor timer interrupts.
-Compressed instructions, M-mode, external interrupts, serial input,
-storage devices, an interactive shell and multiple harts remain outside
-this release.
+Compressed instructions, M-mode, external interrupts, storage devices,
+networking and multiple harts remain outside this release.
 
 ## Tests
 

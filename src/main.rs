@@ -19,18 +19,15 @@ mod whp;
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 fn run() -> Result<(), String> {
-    use abi::Backend;
     const USAGE: &str =
         "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa run|run-s <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]
-       misa linux <Image> [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
+       misa linux <Image> [--shell|--smoke] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa bench [--quick]";
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let mut args: Vec<_> = args.iter().map(String::as_str).collect();
-    if matches!(args.as_slice(), ["linux", _, "--backend", _, "--ram", _]) {
-        args[2..].rotate_left(2);
-    }
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
     let (command, selection) = match args.as_slice() {
+        ["linux", options @ ..] => return linux::run(linux::Options::parse(options)?),
         ["bench"] => return bench::run(false),
         ["bench", "--quick"] => return bench::run(true),
         ["-h" | "--help"] => {
@@ -40,16 +37,7 @@ fn run() -> Result<(), String> {
         [cmd @ .., "--backend", b] => (cmd, *b),
         cmd => (cmd, "shadow"),
     };
-    let backends = if selection == "all" {
-        &Backend::ALL[..]
-    } else {
-        std::slice::from_ref(
-            Backend::ALL
-                .iter()
-                .find(|b| b.name() == selection)
-                .ok_or(USAGE)?,
-        )
-    };
+    let backends = backends(selection)?;
     match command {
         [] | ["all"] => {
             for name in demo::NAMES {
@@ -59,16 +47,22 @@ fn run() -> Result<(), String> {
         }
         ["run", path] => run_elf(path, backends, false),
         ["run-s", path] => run_elf(path, backends, true),
-        ["linux", path] => linux::run(path, 128, backends),
-        ["linux", path, "--ram", mib] => linux::run(
-            path,
-            mib.parse().map_err(|_| "invalid RAM size in MiB")?,
-            backends,
-        ),
-        ["run" | "run-s" | "linux"] => Err(USAGE.into()),
+        ["run" | "run-s"] => Err(USAGE.into()),
         [name] => demo::run(name, backends),
         _ => Err(USAGE.into()),
     }
+}
+
+fn backends(name: &str) -> Result<&'static [abi::Backend], String> {
+    use abi::Backend;
+    if name == "all" {
+        return Ok(&Backend::ALL);
+    }
+    Backend::ALL
+        .iter()
+        .find(|b| b.name() == name)
+        .map(std::slice::from_ref)
+        .ok_or_else(|| format!("unknown backend {name}"))
 }
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]

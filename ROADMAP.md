@@ -2,8 +2,8 @@
 
 **Current roadmap for Misa.** The [latest measurements](benchmarks/v0.1.3/report.md)
 show how the cost of global fences changes with the number of populated shadow tables.
-The first Linux target is a reproducible, single-hart RV32 system that reaches
-an interactive shell. Version numbers indicate proposed order.
+Misa now boots a single-hart RV32 Linux system into an interactive shell.
+The next Linux milestone is persistent storage.
 
 ## v0.1.0 — Working baseline
 
@@ -72,19 +72,24 @@ in S-mode. A generated device tree describes a single RV32IMA hart, Sv32,
 configurable RAM and a 10 MHz virtual timebase. Misa implements SBI BASE,
 TIME and DBCN for the early console and timer.
 
-Run `.\linux\build.ps1` and `.\linux\smoke.ps1`. All four public backends
+With the v0.3.0 image, all four public backends
 printed the banner and reached timer initialization at PC `0xc0148164`
 with 128 MiB. The [timer tests](src/reference/whp/linux.rs) also check
 cached-loop delivery, rearming, masking and privilege transitions. Each boot
 preserves the console log and final CPU diagnostics under `target/misa-linux/`.
 
-## v0.3.1 — Reach an interactive shell
+## v0.3.1 — Reach an interactive shell (complete)
 
-Build a matching BusyBox initramfs. Boot to `/init`, run a child process,
-verify a file checksum, sleep and wake on a timer, then shut down cleanly.
+The [image build](linux/build.ps1) embeds a static RV32IMA BusyBox
+[initramfs](linux/initramfs.list). [`/init`](linux/init) sets up the guest
+filesystems and starts BusyBox init as PID 1. Use [`--shell`](README.md#boot-linux)
+to interact with ash over the SBI console. Use `exit` to power off.
 
-**Done when** the complete serial session passes unattended on repeated boots
-from a clean checkout using documented image build steps.
+The [smoke test](linux/smoke.ps1) boots each backend twice with 128 MiB.
+Each session starts a child process, verifies a file's SHA-256 digest,
+checks that `sleep 1` spans at least 10 million guest ticks and a timer
+interrupt, then shuts down through SBI SRST. Rebuilding Linux and BusyBox
+with the cached toolchains reproduced the same image byte for byte.
 
 ## v0.4.0 — Boot a persistent Linux system
 

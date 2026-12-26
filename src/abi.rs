@@ -184,6 +184,8 @@ pub struct Cpu {
     pub scounteren: u32,
     pub time: u64,
     pub deadline: u64,
+    pub idle_ticks: u64,
+    pub timer_interrupts: u64,
 }
 
 impl Cpu {

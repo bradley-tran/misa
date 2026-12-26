@@ -1,5 +1,9 @@
-//! Bounded boot of the pinned kernel. Keep serial output separate from diagnostics.
+//! Keep serial output separate from diagnostics across all Linux run modes.
 use super::*;
+use super::{
+    session::{Session, Stage},
+    terminal::Terminal,
+};
 use crate::machine::Machine;
 use std::{
     fs::{self, File},
@@ -9,6 +13,7 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(120);
+const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
 const MARKERS: [&str; 4] = [
     "Linux version 6.12.123 ",
     "SBI TIME extension detected",
@@ -22,6 +27,7 @@ struct Progress {
     tail: Vec<u8>,
     stopped: bool,
     enabled: bool,
+    session: Session,
 }
 
 impl Progress {
@@ -43,11 +49,25 @@ fn boot(
     vm: &mut Machine,
     progress: &mut Progress,
     log: &mut impl Write,
+    mode: Mode,
     timeout: Duration,
 ) -> Result<(), String> {
+    let mut terminal = if mode == Mode::Shell {
+        Some(Terminal::open()?)
+    } else {
+        None
+    };
     let start = Instant::now();
-    let mut bytes = Vec::new();
-    while start.elapsed() < timeout {
+    let mut console = sbi::Console::default();
+    let mut stdout = io::stdout().lock();
+    let mut poll = start;
+    while progress.session.stage == Stage::Interactive || start.elapsed() < timeout {
+        if let Some(input) = &mut terminal
+            && poll.elapsed() >= Duration::from_millis(5)
+        {
+            input.poll(&mut console)?;
+            poll = Instant::now();
+        }
         match vm.enter()? {
             TRANSLATE => {
                 vm.translation_miss(false)?;
@@ -56,29 +76,49 @@ fn boot(
             SBI => {
                 let mut cpu = *vm.cpu();
                 let timer = cpu.x[17] == sbi::TIME && cpu.x[16] == 0;
-                bytes.clear();
-                sbi::call(&mut cpu, object::pod::bytes_of_slice(vm.ram()), &mut bytes)
-                    .map_err(|e| e.to_string())?;
+                let action = sbi::call(
+                    &mut cpu,
+                    object::pod::bytes_of_slice_mut(vm.ram()),
+                    &mut console,
+                );
                 *vm.cpu() = cpu;
-                if !bytes.is_empty() {
-                    log.write_all(&bytes)
+                match action {
+                    sbi::Action::Shutdown => return progress.session.shutdown(),
+                    sbi::Action::SystemFailure => {
+                        return Err("SBI shutdown due to system failure".into());
+                    }
+                    sbi::Action::Resume => {}
+                }
+                if !console.output.is_empty() {
+                    log.write_all(&console.output)
                         .map_err(|e| format!("serial log: {e}"))?;
-                    io::stdout().write_all(&bytes).map_err(|e| e.to_string())?;
-                    progress.observe(&bytes);
+                    stdout
+                        .write_all(&console.output)
+                        .and_then(|_| stdout.flush())
+                        .map_err(|e| e.to_string())?;
+                    if !progress.enabled {
+                        progress.observe(&console.output);
+                    }
+                    progress.session.observe(mode, &mut console, &cpu)?;
+                    if !progress.enabled && progress.session.stage != Stage::Boot {
+                        return Err("init started before timer initialization".into());
+                    }
                 }
                 if timer && cpu.deadline == u64::MAX {
                     progress.stopped = true;
                 }
             }
-            TIMER_ENABLED if progress.stopped => {
-                progress.enabled = true;
-                if progress.seen.iter().all(|v| *v)
-                    && vm.sv32_fetch
-                    && vm.cpu().satp & crate::sv32::MODE != 0
+            TIMER_ENABLED if progress.stopped && !progress.enabled => {
+                if !progress.seen.iter().all(|v| *v)
+                    || !vm.sv32_fetch
+                    || vm.cpu().satp & crate::sv32::MODE == 0
                 {
+                    return Err("timer enabled before required Linux boot milestones".into());
+                }
+                progress.enabled = true;
+                if mode == Mode::Timer {
                     return Ok(());
                 }
-                return Err("timer enabled before required Linux boot milestones".into());
             }
             TIMER_ENABLED => {}
             BUDGET => vm.cpu().blocks_left = BLOCK_LIMIT,
@@ -87,10 +127,13 @@ fn boot(
         }
         vm.redispatch()?;
     }
-    Err(format!("Linux boot timed out after {timeout:?}"))
+    Err(format!(
+        "Linux timed out after {timeout:?} at {:?}",
+        progress.session.stage
+    ))
 }
 
-fn run_one(image: &Image, backend: Backend, dir: &Path) -> Result<(), String> {
+fn run_one(image: &Image, backend: Backend, dir: &Path, mode: Mode) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut log = File::create(dir.join("serial.log")).map_err(|e| e.to_string())?;
     let mut info = File::create(dir.join("status.txt")).map_err(|e| e.to_string())?;
@@ -101,13 +144,22 @@ fn run_one(image: &Image, backend: Backend, dir: &Path) -> Result<(), String> {
         backend.name(),
         image.cpu.linux_ram >> 20
     );
-    let result = boot(&mut vm, &mut progress, &mut log, TIMEOUT);
+    let timeout = if mode == Mode::Timer {
+        TIMEOUT
+    } else {
+        SESSION_TIMEOUT
+    };
+    let result = boot(&mut vm, &mut progress, &mut log, mode, timeout);
     let c = *vm.cpu();
+    let blocks = c.time.wrapping_sub(c.idle_ticks);
+    let session = progress.session;
     let [banner, time, dbcn, clocksource] = progress.seen;
     let status = format!(
         "{}\nbanner={banner} sv32={} time={time} dbcn={dbcn} clocksource={clocksource} timer_stopped={} timer_enabled={}\n\
          pc={:#010x} satp={:#010x} stvec={:#010x} sepc={:#010x} scause={:#010x} stval={:#010x}\n\
          sstatus={:#x} sie={:#x} sip={:#x} ticks={} deadline={}\n\
+         blocks={blocks} idle_ticks={} timer_interrupts={}\n\
+         mode={mode:?} stage={:?} shell_pid={} child_pid={} sleep_ticks={} sleep_irqs={}\n\
          {} refills={} faults={} invalidations={}\n",
         result.as_ref().err().map_or("PASS", String::as_str),
         vm.sv32_fetch,
@@ -124,6 +176,13 @@ fn run_one(image: &Image, backend: Backend, dir: &Path) -> Result<(), String> {
         c.sip(),
         c.time,
         c.deadline,
+        c.idle_ticks,
+        c.timer_interrupts,
+        session.stage,
+        session.shell.unwrap_or_default(),
+        session.child.unwrap_or_default(),
+        session.sleep_ticks,
+        session.sleep_irqs,
         vm.counters(),
         c.refills,
         c.faults,
@@ -134,25 +193,26 @@ fn run_one(image: &Image, backend: Backend, dir: &Path) -> Result<(), String> {
     println!(
         "{}: {} at PC {:#010x}, {} blocks ({})",
         backend.name(),
-        if result.is_ok() {
-            "Linux timer initialized"
-        } else {
-            "boot failed"
+        match (&result, mode) {
+            (Err(message), _) => message.as_str(),
+            (_, Mode::Timer) => "Linux timer initialized",
+            _ => "Linux shut down",
         },
         c.pc,
-        c.time,
+        blocks,
         dir.display()
     );
     result
 }
 
-pub fn run(path: &str, mib: u32, backends: &[Backend]) -> Result<(), String> {
+pub fn run(options: Options<'_>) -> Result<(), String> {
+    let path = options.path;
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let image = Image::load(&bytes, mib)?;
+    let image = Image::load(&bytes, options.mib)?;
     let mut errors = Vec::new();
-    for &backend in backends {
+    for &backend in options.backends {
         let dir = Path::new("target/misa-linux").join(backend.name());
-        if let Err(e) = run_one(&image, backend, &dir) {
+        if let Err(e) = run_one(&image, backend, &dir, options.mode) {
             errors.push(format!("{}: {e}", backend.name()));
         }
     }
@@ -203,6 +263,7 @@ mod tests {
             &mut vm,
             &mut Progress::default(),
             &mut log,
+            Mode::Timer,
             Duration::from_millis(100),
         )
         .unwrap_err();

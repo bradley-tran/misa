@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+export PATH=/bin:/sbin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /tmp
+echo "MISA init pid=$$"
+export PS1='misa# '
+exec /sbin/init

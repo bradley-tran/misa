@@ -4,21 +4,67 @@ RUN rm /etc/apt/sources.list.d/debian.sources && \
     apt-get update && apt-get install -y --no-install-recommends \
     bc bison build-essential flex libelf-dev libssl-dev xz-utils
 
+FROM builder AS sources
 ADD --checksum=sha256:0e22e6982e42f40039ea32c2de45a49fb58800db2dc83f7838591f2c7fc8bea9 https://cdn.kernel.org/pub/tools/crosstool/files/bin/x86_64/14.2.0/x86_64-gcc-14.2.0-nolibc-riscv32-linux.tar.xz /toolchain.tar.xz
 RUN tar xf /toolchain.tar.xz -C /opt
 ADD --checksum=sha256:392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.123.tar.xz /linux.tar.xz
+
+FROM builder AS userspace
+RUN apt-get install -y --no-install-recommends \
+    ca-certificates cpio file gawk gzip patch python3 rsync unzip wget zip bzip2
+COPY --from=archives /buildroot-2025.02.21.tar.xz /buildroot.tar.xz
+WORKDIR /buildroot
+RUN echo '858c945fd98894e68c0ee92ed70fe3f083eff32776da25c42605394993ac0a07  /buildroot.tar.xz' | sha256sum -c - && \
+    tar xf /buildroot.tar.xz --strip-components=1
+COPY --from=sources /linux.tar.xz /src/linux-6.12.123.tar.xz
+COPY buildroot.config /buildroot.config
+ENV FORCE_UNSAFE_CONFIGURE=1
+RUN sed -i 's/\r$//' /buildroot.config && make BR2_DEFCONFIG=/buildroot.config defconfig
+RUN --mount=type=cache,target=/buildroot/dl make source
+RUN --mount=type=cache,target=/buildroot/dl make toolchain
+
+FROM userspace AS busybox
+ENV SOURCE_DATE_EPOCH=1751328000
+# A clean stage may receive an empty download cache even though the
+# toolchain layer contains the download stamp left by "make source".
+RUN --mount=type=cache,target=/buildroot/dl make busybox-dirclean && make busybox-patch && \
+    make -C output/build/busybox-1.37.0 allnoconfig
+COPY busybox.config /misa-busybox.config
+RUN --mount=type=cache,target=/buildroot/dl set -eu; \
+    sed -i 's/\r$//' /misa-busybox.config; \
+    bb=output/build/busybox-1.37.0; \
+    support/kconfig/merge_config.sh -m -O "$bb" "$bb/.config" /misa-busybox.config; \
+    cp "$bb/.config" /busybox.config; make busybox; \
+    while read -r option; do grep -Fxq "$option" "$bb/.config" || { echo "Missing $option"; exit 1; }; done </misa-busybox.config; \
+    mkdir /guest; cp .config /guest/buildroot.config; cp "$bb/.config" /guest/busybox.config; \
+    cross=output/host/bin/riscv32-buildroot-linux-musl-; \
+    "$cross"strip -o /guest/busybox output/target/bin/busybox; \
+    "$cross"readelf -hlA /guest/busybox > /guest/busybox.elf.txt
+# Binutils also lists the multiply and atomic subsets implied by M and A.
+RUN cd /guest && cat busybox.elf.txt && \
+    grep -Eq 'Class: +ELF32' busybox.elf.txt && \
+    grep -Eq 'Data: .*little endian' busybox.elf.txt && \
+    grep -Eq 'Type: +EXEC ' busybox.elf.txt && \
+    grep -Eq 'Machine: +RISC-V' busybox.elf.txt && \
+    grep -Eq 'Flags: +0x0$' busybox.elf.txt && \
+    grep -Fq 'Tag_RISCV_arch: "rv32i2p1_m2p0_a2p1_zicsr2p0_zifencei2p0_zmmul1p0_zaamo1p0_zalrsc1p0"' busybox.elf.txt && \
+    ! grep -Eq 'INTERP|DYNAMIC' busybox.elf.txt
+
+FROM sources AS kernel
 WORKDIR /linux
 RUN tar xf /linux.tar.xz --strip-components=1
 ENV ARCH=riscv CROSS_COMPILE=/opt/gcc-14.2.0-nolibc/riscv32-linux/bin/riscv32-linux- \
     KBUILD_BUILD_VERSION=1 KBUILD_BUILD_USER=misa KBUILD_BUILD_HOST=builder \
     KBUILD_BUILD_TIMESTAMP="2025-07-01 00:00:00 UTC" SOURCE_DATE_EPOCH=1751328000
-COPY misa.config /misa.config
-RUN sed -i 's/\r$//' /misa.config && make KCONFIG_ALLCONFIG=/misa.config allnoconfig && \
+COPY misa.config init inittab initramfs.list /
+RUN sed -i 's/\r$//' /misa.config /init /inittab /initramfs.list && make KCONFIG_ALLCONFIG=/misa.config allnoconfig && \
     for option in $(grep '=y$' /misa.config); do grep -qx "$option" .config || { echo "Missing $option"; exit 1; }; done && \
     for name in $(sed -n 's/=n$//p' /misa.config); do if grep -qx "$name=y" .config; then echo "Unexpected $name"; exit 1; fi; done && \
-    make -j"$(nproc)" Image && mkdir /out && \
+    grep -Fxq 'CONFIG_INITRAMFS_SOURCE="/initramfs.list"' .config
+COPY --from=busybox /guest/ /out/
+RUN cp /out/busybox /busybox && make -j"$(nproc)" Image && \
     cp arch/riscv/boot/Image System.map /out/ && cp .config /out/kernel.config && \
-    cd /out && sha256sum Image System.map kernel.config > SHA256SUMS
+    cd /out && sha256sum Image System.map kernel.config buildroot.config busybox.config busybox busybox.elf.txt > SHA256SUMS
 
 FROM scratch
-COPY --from=builder /out/ /
+COPY --from=kernel /out/ /

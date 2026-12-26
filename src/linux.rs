@@ -5,12 +5,73 @@ use vm_fdt::{FdtWriter, FdtWriterResult};
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod boot;
 pub mod sbi;
+mod session;
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+mod terminal;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 pub use boot::run;
 
 const ENTRY: u32 = 4 << 20;
 const TIMEBASE: u32 = 10_000_000;
 const DTB_SPACE: u32 = 2 << 20;
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Mode {
+    Timer,
+    Shell,
+    Smoke,
+}
+
+pub struct Options<'a> {
+    path: &'a str,
+    mode: Mode,
+    mib: u32,
+    backends: &'static [Backend],
+}
+
+impl<'a> Options<'a> {
+    pub fn parse(mut args: &[&'a str]) -> Result<Self, String> {
+        let mut path = None;
+        let mut mode = Mode::Timer;
+        let mut mib = None;
+        let mut selection = None;
+        while !args.is_empty() {
+            match args {
+                ["--ram", size, rest @ ..] if mib.is_none() => {
+                    mib = Some(size.parse().map_err(|_| "invalid RAM size in MiB")?);
+                    args = rest;
+                }
+                ["--backend", name, rest @ ..] if selection.is_none() => {
+                    selection = Some(crate::backends(name)?);
+                    args = rest;
+                }
+                [flag @ ("--shell" | "--smoke"), rest @ ..] if mode == Mode::Timer => {
+                    mode = if *flag == "--shell" {
+                        Mode::Shell
+                    } else {
+                        Mode::Smoke
+                    };
+                    args = rest;
+                }
+                [image, rest @ ..] if path.is_none() && !image.starts_with("--") => {
+                    path = Some(*image);
+                    args = rest;
+                }
+                _ => return Err(format!("invalid or repeated Linux argument: {}", args[0])),
+            }
+        }
+        let backends = selection.unwrap_or(&[Backend::Shadow]);
+        if mode == Mode::Shell && backends.len() != 1 {
+            return Err("--shell requires a single backend".into());
+        }
+        Ok(Self {
+            path: path.ok_or("linux requires a kernel Image")?,
+            mode,
+            mib: mib.unwrap_or(128),
+            backends,
+        })
+    }
+}
 
 pub struct Image<'a> {
     kernel: &'a [u8],
@@ -74,7 +135,10 @@ fn device_tree(bytes: u32) -> FdtWriterResult<Vec<u8>> {
     f.property_u32("#address-cells", 1)?;
     f.property_u32("#size-cells", 1)?;
     let chosen = f.begin_node("chosen")?;
-    f.property_string("bootargs", "earlycon=sbi keep_bootcon loglevel=8")?;
+    f.property_string(
+        "bootargs",
+        "earlycon=sbi console=hvc0 loglevel=8 rdinit=/init",
+    )?;
     f.end_node(chosen)?;
     let mem = f.begin_node("memory@0")?;
     f.property_string("device_type", "memory")?;
@@ -131,6 +195,40 @@ mod tests {
     }
 
     #[test]
+    fn linux_modes_and_option_order() {
+        let defaults = Options::parse(&["Image"]).unwrap();
+        assert_eq!((defaults.mode, defaults.mib), (Mode::Timer, 128));
+        assert_eq!(defaults.backends, &[Backend::Shadow]);
+        for args in [
+            ["Image", "--backend", "all", "--smoke", "--ram", "64"],
+            ["--ram", "64", "--backend", "all", "--smoke", "Image"],
+        ] {
+            let options = Options::parse(&args).unwrap();
+            assert_eq!(options.path, "Image");
+            assert_eq!((options.mode, options.mib), (Mode::Smoke, 64));
+            assert_eq!(options.backends, Backend::ALL);
+        }
+        assert_eq!(
+            Options::parse(&["--shell", "Image"]).unwrap().mode,
+            Mode::Shell
+        );
+        for args in [
+            &["Image", "--shell", "--backend", "all"][..],
+            &["Image", "--shell", "--smoke"],
+            &["Image", "--ram"],
+            &["Image", "--ram", "64", "--ram", "128"],
+            &["Image", "--backend", "unknown"],
+            &["Image", "--backend", "shadow", "--backend", "all"],
+            &["Image", "--smoke", "--smoke"],
+            &["Image", "Image"],
+            &["--shell"],
+            &[],
+        ] {
+            assert!(Options::parse(args).is_err());
+        }
+    }
+
+    #[test]
     fn reject_wrong_image_type_size_and_layout() {
         let h = kernel();
         assert!(Image::load(&h[..63], 128).is_err());
@@ -164,7 +262,7 @@ mod tests {
             for value in [
                 b"riscv,cpu-intc\0".as_slice(),
                 b"riscv,sv32\0",
-                b"earlycon=sbi ",
+                b"earlycon=sbi console=hvc0 loglevel=8 rdinit=/init\0",
                 b"i\0m\0a\0zicsr\0zifencei\0",
                 &10_000_000u32.to_be_bytes(),
                 &((mib as u64) << 20).to_be_bytes(),

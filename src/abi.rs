@@ -140,6 +140,11 @@ pub const BUDGET: u8 = 0xe4;
 pub const RESULT: u8 = 0xe5;
 pub const SBI: u8 = 0xe6;
 pub const TIMER_ENABLED: u8 = 0xe7;
+pub const MMIO: u8 = 0xe8;
+pub const PLIC: u32 = 0x3000_0000;
+pub const PLIC_SIZE: u32 = 0x20_1000;
+pub const VIRTIO: u32 = 0x3040_0000;
+pub const SEIE: u32 = 1 << 9;
 pub const STIE: u32 = 1 << 5;
 pub const TM: u32 = 1 << 1;
 pub const RESULT_CALL: u32 = 0x4d49_5341;
@@ -186,6 +191,11 @@ pub struct Cpu {
     pub deadline: u64,
     pub idle_ticks: u64,
     pub timer_interrupts: u64,
+    pub external_interrupts: u64,
+    pub external_pending: u32,
+    pub devices: u32,
+    pub mmio_pa: u32,
+    pub mmio_word: u32,
 }
 
 impl Cpu {
@@ -198,15 +208,16 @@ impl Cpu {
     }
 
     pub fn sip(&self) -> u32 {
-        if self.deadline != u64::MAX && self.time >= self.deadline {
-            STIE
-        } else {
-            0
-        }
+        self.external_pending
+            | if self.deadline != u64::MAX && self.time >= self.deadline {
+                STIE
+            } else {
+                0
+            }
     }
 
     // Exclude backend metadata, execution budgets and diagnostic counters.
-    pub fn guest_state(&self) -> ([u32; 32], [u32; 13], u64, u64) {
+    pub fn guest_state(&self) -> ([u32; 32], [u32; 14], u64, u64) {
         (
             self.x,
             [
@@ -223,6 +234,7 @@ impl Cpu {
                 self.reservation,
                 self.sie,
                 self.scounteren,
+                self.external_pending,
             ],
             self.time,
             self.deadline,

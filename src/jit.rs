@@ -363,6 +363,13 @@ pub fn translate(mut pc: u32, words: &[u32], backend: Backend, profile: Profile)
             block.trap(pc, 2, word);
             return block.finish();
         };
+        // Pass the original instruction in R8D to both refill helpers
+        // (Win64 argument 3). The shadow #PF entry preserves it. Never
+        // re-fetch potentially modified code when completing MMIO.
+        if profile == Profile::Linux && matches!(insn, Load { .. } | Store { .. }) {
+            block.emit(&[0x41, 0xb8]);
+            block.imm(word);
+        }
         match insn {
             Runtime => {
                 block.put(PC, pc);

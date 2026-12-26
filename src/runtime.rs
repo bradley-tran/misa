@@ -11,7 +11,7 @@ mod sv32;
 use abi::*;
 use core::arch::{asm, global_asm};
 use guest::Effect;
-use sv32::{Access, walk};
+use sv32::Access;
 
 global_asm!(
     r#"
@@ -21,6 +21,10 @@ vectors:
     .quad dispatch, page_fault, trap, soft_refill, page_fault_full, clear_shadow, instruction, linux_dispatch
 trap:
     // Reached from the JIT, a redirected #PF, or a host fetch failure.
+    // A data miss can instead request host MMIO. In both cases unwind
+    // the fault frame / refill call before leaving the partition.
+    cmp dword ptr [r15 + {event}], {mmio}
+    je event_exit
     sub rsp, 32
     call deliver_trap
     add rsp, 32
@@ -57,11 +61,14 @@ linux_dispatch:
     jne event_exit
     cmp dword ptr [r15 + {left}], 0
     je exhausted
+    cmp dword ptr [r15 + {external}], 0
+    jne 2f
     mov rax, [r15 + {time}]
     cmp rax, [r15 + {deadline}]
     jb 1f
+2:
     sub rsp, 32
-    call poll_timer
+    call poll_interrupts
     add rsp, 32
 1:
     lookup 1
@@ -118,6 +125,8 @@ page_fault_full:
     table = const HIGH + DISPATCH_TABLE,
     left = const LEFT,
     event = const core::mem::offset_of!(Cpu, host_event),
+    mmio = const MMIO,
+    external = const core::mem::offset_of!(Cpu, external_pending),
     time = const core::mem::offset_of!(Cpu, time),
     deadline = const core::mem::offset_of!(Cpu, deadline),
     translate = const TRANSLATE,
@@ -175,7 +184,7 @@ extern "C" fn deliver_trap() {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn poll_timer() {
+extern "C" fn poll_interrupts() {
     // SAFETY: the VP has sole access to the aligned CPU state.
     let cpu = unsafe { &mut *((HIGH + STATE) as *mut Cpu) };
     let effect = guest::interrupt(cpu);
@@ -197,7 +206,7 @@ extern "C" fn instruction(word: u32) {
     invalidate(cpu, effect);
 }
 
-fn resolve(va: u32, access: Access, shadow: bool) -> Option<(sv32::Mapping, u32)> {
+fn resolve(va: u32, access: Access, shadow: bool, word: u32) -> Option<(sv32::Mapping, u32)> {
     // SAFETY: the high direct map covers disjoint, aligned state and RAM.
     // One VP runs and the host does not access these bytes until an exit.
     let cpu = unsafe { &mut *((HIGH + STATE) as *mut Cpu) };
@@ -207,7 +216,14 @@ fn resolve(va: u32, access: Access, shadow: bool) -> Option<(sv32::Mapping, u32)
         stop::<BUG>();
     }
     cpu.faults += shadow as u32;
-    match walk(ram, cpu, va, access) {
+    let word_io = word >> 12 & 7 == 2;
+    match sv32::translate(ram, cpu, va, access, word_io) {
+        Ok(mapping) if mapping.pa >= cpu.ram_bytes() => {
+            cpu.mmio_pa = mapping.pa as u32;
+            cpu.mmio_word = word;
+            cpu.host_event = MMIO.into();
+            None
+        }
         Ok(mapping) => {
             cpu.refills += 1;
             Some((mapping, cpu.tlb_mask))
@@ -221,16 +237,16 @@ fn resolve(va: u32, access: Access, shadow: bool) -> Option<(sv32::Mapping, u32)
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn refill(address: u64, error: u64) -> u32 {
-    shadow_refill::<true>(address, error)
+extern "C" fn refill(address: u64, error: u64, word: u32) -> u32 {
+    shadow_refill::<true>(address, error, word)
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn refill_full(address: u64, error: u64) -> u32 {
-    shadow_refill::<false>(address, error)
+extern "C" fn refill_full(address: u64, error: u64, word: u32) -> u32 {
+    shadow_refill::<false>(address, error, word)
 }
 
-fn shadow_refill<const TRACK: bool>(address: u64, error: u64) -> u32 {
+fn shadow_refill<const TRACK: bool>(address: u64, error: u64, word: u32) -> u32 {
     // Only supervisor data accesses in the low 4 GiB belong to the guest.
     if address > u32::MAX as u64 || error & !3 != 0 || error == 1 {
         stop::<BUG>();
@@ -241,7 +257,7 @@ fn shadow_refill<const TRACK: bool>(address: u64, error: u64) -> u32 {
     } else {
         Access::Store
     };
-    let Some((mapping, _)) = resolve(va, access, true) else {
+    let Some((mapping, _)) = resolve(va, access, true, word) else {
         return 1;
     };
     let target = RAM + (mapping.pa & !(PAGE - 1));
@@ -281,15 +297,15 @@ extern "C" fn clear_shadow() {
     });
 }
 
-// The generated caller expects the translated address, or zero on a trap.
+// Return zero to unwind to the shared trap / MMIO entry on a non-RAM access.
 #[unsafe(no_mangle)]
-extern "C" fn soft_refill(va: u32, store: u32) -> u64 {
+extern "C" fn soft_refill(va: u32, store: u32, word: u32) -> u64 {
     let access = if store == 0 {
         Access::Load
     } else {
         Access::Store
     };
-    let Some((mapping, mask)) = resolve(va, access, false) else {
+    let Some((mapping, mask)) = resolve(va, access, false, word) else {
         return 0;
     };
     let index = ((va >> 12) & mask) as usize;

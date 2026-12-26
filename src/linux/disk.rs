@@ -1,0 +1,134 @@
+//! The build seed is immutable. Test files are private and deleted by
+//! Windows on close, including if the hosting process terminates.
+use super::devices::DISK_BYTES;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom},
+    os::windows::fs::OpenOptionsExt,
+    path::Path,
+};
+
+fn validate(file: &mut File) -> io::Result<()> {
+    let mut sb = [0u8; 104];
+    file.seek(SeekFrom::Start(1024))?;
+    file.read_exact(&mut sb)?;
+    let field = |offset| u32::from_le_bytes(sb[offset..offset + 4].try_into().unwrap());
+    if file.metadata()?.len() != DISK_BYTES
+        || sb[56..58] != [0x53, 0xef]
+        || field(24) != 2
+        || field(4) != (DISK_BYTES / 4096) as u32
+        || field(92) & 4 != 0
+        || field(96) & !2 != 0
+        || field(100) & !7 != 0
+    {
+        return Err(io::Error::other(
+            "incompatible disk, expected Misa 32 MiB ext2",
+        ));
+    }
+    if sb[58..60] != [1, 0] {
+        return Err(io::Error::other(
+            "unclean ext2 disk, back up and run e2fsck before retrying",
+        ));
+    }
+    Ok(())
+}
+
+pub fn finish(file: &mut File) -> Result<(), String> {
+    file.sync_all()
+        .and_then(|_| validate(file))
+        .map_err(|e| format!("disk shutdown: {e}"))
+}
+
+fn open(seed: &Path, path: &Path, temporary: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).share_mode(0);
+    if temporary {
+        const DELETE_ON_CLOSE: u32 = 0x04000000;
+        options.custom_flags(DELETE_ON_CLOSE);
+    } else {
+        match options.open(path) {
+            Ok(mut file) => {
+                validate(&mut file)?;
+                return Ok(file);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut source = File::open(seed)
+        .map_err(|e| io::Error::new(e.kind(), format!("seed {}: {e}", seed.display())))?;
+    validate(&mut source)?;
+    source.rewind()?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    // CREATE_NEW never truncates another session's disk, even if two
+    // instances both observed a missing file above.
+    let mut file = options.create_new(true).open(path)?;
+    io::copy(&mut source, &mut file)?;
+    file.sync_all()?;
+    validate(&mut file)?;
+    Ok(file)
+}
+
+pub fn acquire(seed: &Path, dir: &Path, temporary: bool) -> Result<File, String> {
+    let path = if temporary {
+        dir.join(format!("trial-{}.ext2", std::process::id()))
+    } else {
+        Path::new(".misa").join("rootfs.ext2")
+    };
+    open(seed, &path, temporary).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn exclusive_disks_preserve_writes_and_reject_unclean_images() {
+        let dir = std::env::temp_dir().join(format!("misa-disk-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let seed = dir.join("seed");
+        let live = dir.join("live");
+        let trial = dir.join("trial");
+        let mut file = File::create_new(&seed).unwrap();
+        let mut sb = [0u8; 104];
+        sb[4..8].copy_from_slice(&8192u32.to_le_bytes());
+        sb[24] = 2;
+        sb[56..60].copy_from_slice(&[0x53, 0xef, 1, 0]);
+        file.seek(SeekFrom::Start(1024)).unwrap();
+        file.write_all(&sb).unwrap();
+        file.set_len(DISK_BYTES).unwrap();
+        drop(file);
+        let mut first = open(&seed, &live, false).unwrap();
+        assert!(open(&seed, &live, false).is_err());
+        first.rewind().unwrap();
+        first.write_all(b"persist").unwrap();
+        finish(&mut first).unwrap();
+        drop(first);
+        let mut copy = open(&seed, &trial, true).unwrap();
+        copy.rewind().unwrap();
+        let mut buf = [0xff; 7];
+        copy.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [0; 7]);
+        drop(copy);
+        assert!(!trial.exists());
+        fs::remove_file(&seed).unwrap();
+        let mut second = open(&seed, &live, false).unwrap();
+        second.rewind().unwrap();
+        second.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"persist");
+        second.seek(SeekFrom::Start(1024 + 58)).unwrap();
+        second.write_all(&[0]).unwrap();
+        assert!(finish(&mut second).is_err());
+        drop(second);
+        assert!(
+            open(&seed, &live, false)
+                .unwrap_err()
+                .to_string()
+                .contains("unclean")
+        );
+        assert_eq!(live.metadata().unwrap().len(), DISK_BYTES);
+        fs::remove_file(live).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+}

@@ -22,7 +22,8 @@ fn run() -> Result<(), String> {
     const USAGE: &str =
         "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa run|run-s <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]
-       misa linux <Image> [--shell|--smoke] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
+       misa linux <Image> [--shell|--timer|--smoke] [--ram-only] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
+       misa linux <Image> --bench [--quick]
        misa bench [--quick]";
     let args: Vec<_> = std::env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();

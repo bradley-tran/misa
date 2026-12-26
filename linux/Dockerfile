@@ -66,5 +66,20 @@ RUN cp /out/busybox /busybox && make -j"$(nproc)" Image && \
     cp arch/riscv/boot/Image System.map /out/ && cp .config /out/kernel.config && \
     cd /out && sha256sum Image System.map kernel.config buildroot.config busybox.config busybox busybox.elf.txt > SHA256SUMS
 
+FROM busybox AS disk
+RUN apt-get install -y --no-install-recommends genext2fs e2fsprogs
+COPY workload.c initramfs.list init inittab rootfs.sh /
+RUN set -eu; sed -i 's/\r$//' /init /initramfs.list /inittab /rootfs.sh; \
+    cross=output/host/bin/riscv32-buildroot-linux-musl-; \
+    "$cross"gcc -O2 -static -s -Wall -Werror /workload.c -o /workload; \
+    mkdir /out; "$cross"readelf -hlA /workload > /out/workload.elf.txt; \
+    grep -F "$(grep Tag_RISCV_arch /guest/busybox.elf.txt)" /out/workload.elf.txt; \
+    grep -Eq 'Flags: +0x0$' /out/workload.elf.txt; \
+    cp /guest/busybox /busybox; sh /rootfs.sh
+
+FROM kernel AS artifacts
+COPY --from=disk /out/ /out/
+RUN cd /out && sha256sum rootfs.ext2 workload.elf.txt >> SHA256SUMS
+
 FROM scratch
-COPY --from=kernel /out/ /
+COPY --from=artifacts /out/ /

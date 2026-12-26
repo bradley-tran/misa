@@ -5,14 +5,14 @@ use super::{
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Quartiles {
-    low: f64,
-    median: f64,
-    high: f64,
+pub(crate) struct Quartiles {
+    pub(crate) low: f64,
+    pub(crate) median: f64,
+    pub(crate) high: f64,
 }
 
 // Linear interpolation at (n - 1) * p, including for the three-round smoke run.
-fn quartiles(xs: impl Iterator<Item = f64>) -> Quartiles {
+pub(crate) fn quartiles(xs: impl Iterator<Item = f64>) -> Quartiles {
     let mut xs: Vec<_> = xs.collect();
     xs.sort_by(f64::total_cmp);
     let quantile = |q: usize| {

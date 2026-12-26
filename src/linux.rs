@@ -1,9 +1,15 @@
-//! The single-hart SBI platform. Physical addresses are offsets in guest RAM.
+//! The single-hart SBI platform, with optional PLIC and virtio block MMIO.
 use crate::abi::*;
 use vm_fdt::{FdtWriter, FdtWriterResult};
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod boot;
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+pub(crate) mod devices;
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+mod disk;
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+mod measure;
 pub mod sbi;
 mod session;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
@@ -20,19 +26,24 @@ pub enum Mode {
     Timer,
     Shell,
     Smoke,
+    Bench,
 }
 
 pub struct Options<'a> {
     path: &'a str,
     mode: Mode,
     mib: u32,
+    disk: bool,
+    quick: bool,
     backends: &'static [Backend],
 }
 
 impl<'a> Options<'a> {
     pub fn parse(mut args: &[&'a str]) -> Result<Self, String> {
         let mut path = None;
-        let mut mode = Mode::Timer;
+        let mut mode = None;
+        let mut ram_only = false;
+        let mut quick = false;
         let mut mib = None;
         let mut selection = None;
         while !args.is_empty() {
@@ -45,12 +56,24 @@ impl<'a> Options<'a> {
                     selection = Some(crate::backends(name)?);
                     args = rest;
                 }
-                [flag @ ("--shell" | "--smoke"), rest @ ..] if mode == Mode::Timer => {
-                    mode = if *flag == "--shell" {
-                        Mode::Shell
-                    } else {
-                        Mode::Smoke
-                    };
+                ["--ram-only", rest @ ..] if !ram_only => {
+                    ram_only = true;
+                    args = rest;
+                }
+                ["--quick", rest @ ..] if !quick => {
+                    quick = true;
+                    args = rest;
+                }
+                [
+                    flag @ ("--timer" | "--shell" | "--smoke" | "--bench"),
+                    rest @ ..,
+                ] if mode.is_none() => {
+                    mode = Some(match *flag {
+                        "--timer" => Mode::Timer,
+                        "--shell" => Mode::Shell,
+                        "--smoke" => Mode::Smoke,
+                        _ => Mode::Bench,
+                    });
                     args = rest;
                 }
                 [image, rest @ ..] if path.is_none() && !image.starts_with("--") => {
@@ -60,7 +83,22 @@ impl<'a> Options<'a> {
                 _ => return Err(format!("invalid or repeated Linux argument: {}", args[0])),
             }
         }
-        let backends = selection.unwrap_or(&[Backend::Shadow]);
+        let mode = mode.unwrap_or(Mode::Shell);
+        if quick && mode != Mode::Bench {
+            return Err("--quick requires --bench".into());
+        }
+        if mode == Mode::Bench
+            && (ram_only
+                || mib.unwrap_or(128) != 128
+                || selection.is_some_and(|b| b != Backend::ALL))
+        {
+            return Err("--bench requires a disk, 128 MiB and all backends".into());
+        }
+        let backends = selection.unwrap_or(if mode == Mode::Bench {
+            &Backend::ALL
+        } else {
+            &[Backend::Shadow]
+        });
         if mode == Mode::Shell && backends.len() != 1 {
             return Err("--shell requires a single backend".into());
         }
@@ -68,6 +106,8 @@ impl<'a> Options<'a> {
             path: path.ok_or("linux requires a kernel Image")?,
             mode,
             mib: mib.unwrap_or(128),
+            disk: !ram_only && mode != Mode::Timer,
+            quick,
             backends,
         })
     }
@@ -80,7 +120,7 @@ pub struct Image<'a> {
 }
 
 impl<'a> Image<'a> {
-    pub fn load(kernel: &'a [u8], mib: u32) -> Result<Self, String> {
+    pub fn load(kernel: &'a [u8], mib: u32, disk: bool) -> Result<Self, String> {
         if !(64..=512).contains(&mib) || !mib.is_multiple_of(4) {
             return Err("Linux RAM must be 64..512 MiB in 4 MiB increments".into());
         }
@@ -104,13 +144,14 @@ impl<'a> Image<'a> {
         if size < kernel.len() as u64 || size > (dtb_pa - ENTRY) as u64 {
             return Err("invalid Linux Image size or overlap with device tree".into());
         }
-        let dtb = device_tree(bytes).map_err(|e| format!("device tree: {e}"))?;
+        let dtb = device_tree(bytes, disk).map_err(|e| format!("device tree: {e}"))?;
         if dtb.len() > DTB_SPACE as usize {
             return Err("device tree exceeds reserved space".into());
         }
         let mut cpu = Cpu {
             pc: ENTRY,
             linux_ram: bytes,
+            devices: disk.into(),
             deadline: u64::MAX,
             blocks_left: BLOCK_LIMIT,
             ..Cpu::default()
@@ -127,7 +168,7 @@ impl<'a> Image<'a> {
     }
 }
 
-fn device_tree(bytes: u32) -> FdtWriterResult<Vec<u8>> {
+fn device_tree(bytes: u32, disk: bool) -> FdtWriterResult<Vec<u8>> {
     let mut f = FdtWriter::new()?;
     let root = f.begin_node("")?;
     f.property_string("compatible", "misa,rv32")?;
@@ -137,7 +178,11 @@ fn device_tree(bytes: u32) -> FdtWriterResult<Vec<u8>> {
     let chosen = f.begin_node("chosen")?;
     f.property_string(
         "bootargs",
-        "earlycon=sbi console=hvc0 loglevel=8 rdinit=/init",
+        if disk {
+            "earlycon=sbi console=hvc0 loglevel=8 root=/dev/vda rootfstype=ext2 rw rootwait init=/init"
+        } else {
+            "earlycon=sbi console=hvc0 loglevel=8 rdinit=/ram-init"
+        },
     )?;
     f.end_node(chosen)?;
     let mem = f.begin_node("memory@0")?;
@@ -177,6 +222,25 @@ fn device_tree(bytes: u32) -> FdtWriterResult<Vec<u8>> {
     f.end_node(intc)?;
     f.end_node(hart)?;
     f.end_node(cpus)?;
+    if disk {
+        let plic = f.begin_node(&format!("interrupt-controller@{PLIC:x}"))?;
+        f.property_string("compatible", "sifive,plic-1.0.0")?;
+        f.property_array_u32("reg", &[PLIC, PLIC_SIZE])?;
+        f.property_null("interrupt-controller")?;
+        f.property_u32("#address-cells", 0)?;
+        f.property_u32("#interrupt-cells", 1)?;
+        f.property_u32("riscv,ndev", 1)?;
+        f.property_array_u32("interrupts-extended", &[1, 9])?;
+        f.property_phandle(2)?;
+        f.end_node(plic)?;
+        let block = f.begin_node(&format!("virtio@{VIRTIO:x}"))?;
+        f.property_string("compatible", "virtio,mmio")?;
+        f.property_array_u32("reg", &[VIRTIO, PAGE as u32])?;
+        f.property_u32("interrupt-parent", 2)?;
+        f.property_u32("interrupts", 1)?;
+        f.property_null("dma-coherent")?;
+        f.end_node(block)?;
+    }
     f.end_node(root)?;
     f.finish()
 }
@@ -197,8 +261,16 @@ mod tests {
     #[test]
     fn linux_modes_and_option_order() {
         let defaults = Options::parse(&["Image"]).unwrap();
-        assert_eq!((defaults.mode, defaults.mib), (Mode::Timer, 128));
+        assert_eq!((defaults.mode, defaults.mib), (Mode::Shell, 128));
         assert_eq!(defaults.backends, &[Backend::Shadow]);
+        assert!(defaults.disk);
+        assert!(!Options::parse(&["Image", "--ram-only"]).unwrap().disk);
+        let timer = Options::parse(&["Image", "--timer"]).unwrap();
+        assert_eq!(timer.mode, Mode::Timer);
+        assert!(!timer.disk);
+        let bench = Options::parse(&["--quick", "Image", "--bench"]).unwrap();
+        assert!(bench.quick && bench.disk);
+        assert_eq!(bench.backends, Backend::ALL);
         for args in [
             ["Image", "--backend", "all", "--smoke", "--ram", "64"],
             ["--ram", "64", "--backend", "all", "--smoke", "Image"],
@@ -215,6 +287,11 @@ mod tests {
         for args in [
             &["Image", "--shell", "--backend", "all"][..],
             &["Image", "--shell", "--smoke"],
+            &["Image", "--timer", "--smoke"],
+            &["Image", "--bench", "--ram-only"],
+            &["Image", "--bench", "--backend", "shadow"],
+            &["Image", "--ram-only", "--ram-only"],
+            &["Image", "--quick"],
             &["Image", "--ram"],
             &["Image", "--ram", "64", "--ram", "128"],
             &["Image", "--backend", "unknown"],
@@ -231,19 +308,37 @@ mod tests {
     #[test]
     fn reject_wrong_image_type_size_and_layout() {
         let h = kernel();
-        assert!(Image::load(&h[..63], 128).is_err());
+        assert!(Image::load(&h[..63], 128, false).is_err());
         for index in [8, 24, 32, 56, 60] {
             let mut bad = h;
             bad[index] ^= 1;
-            assert!(Image::load(&bad, 128).is_err());
+            assert!(Image::load(&bad, 128, false).is_err());
         }
         for size in [0u64, 63, (58 << 20) + 1, u64::MAX] {
             let mut bad = h;
             bad[16..24].copy_from_slice(&size.to_le_bytes());
-            assert!(Image::load(&bad, 64).is_err());
+            assert!(Image::load(&bad, 64, false).is_err());
         }
         for mib in [0, 60, 65, 514, u32::MAX] {
-            assert!(Image::load(&h, mib).is_err());
+            assert!(Image::load(&h, mib, false).is_err());
+        }
+    }
+
+    #[test]
+    fn disk_tree_describes_the_same_mmio_apertures_as_the_walker() {
+        let h = kernel();
+        let disk = Image::load(&h, 512, true).unwrap();
+        let ram = Image::load(&h, 512, false).unwrap();
+        assert_eq!((ram.cpu.devices, disk.cpu.devices), (0, 1));
+        for bytes in [
+            b"virtio,mmio\0".as_slice(),
+            b"sifive,plic-1.0.0\0",
+            b"root=/dev/vda rootfstype=ext2 rw rootwait init=/init\0",
+            &[PLIC.to_be_bytes(), PLIC_SIZE.to_be_bytes()].concat(),
+            &[VIRTIO.to_be_bytes(), (PAGE as u32).to_be_bytes()].concat(),
+        ] {
+            assert!(disk.dtb.windows(bytes.len()).any(|v| v == bytes));
+            assert!(!ram.dtb.windows(bytes.len()).any(|v| v == bytes));
         }
     }
 
@@ -251,7 +346,7 @@ mod tests {
     fn boot_registers_and_device_tree_track_ram_size() {
         let h = kernel();
         for mib in [64, 128, 252, 512] {
-            let image = Image::load(&h, mib).unwrap();
+            let image = Image::load(&h, mib, false).unwrap();
             let c = image.cpu;
             assert_eq!((c.pc, c.satp, c.user, c.x[10]), (0x0040_0000, 0, 0, 0));
             assert_eq!(c.x[11], (mib - 2) << 20);
@@ -262,7 +357,7 @@ mod tests {
             for value in [
                 b"riscv,cpu-intc\0".as_slice(),
                 b"riscv,sv32\0",
-                b"earlycon=sbi console=hvc0 loglevel=8 rdinit=/init\0",
+                b"earlycon=sbi console=hvc0 loglevel=8 rdinit=/ram-init\0",
                 b"i\0m\0a\0zicsr\0zifencei\0",
                 &10_000_000u32.to_be_bytes(),
                 &((mib as u64) << 20).to_be_bytes(),

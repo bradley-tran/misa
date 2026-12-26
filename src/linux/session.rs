@@ -18,6 +18,10 @@ pub enum Stage {
     Child,
     Checksum,
     Sleep,
+    Persist,
+    Verify,
+    Workload,
+    Reboot,
     Poweroff,
     Shutdown,
 }
@@ -25,6 +29,12 @@ pub enum Stage {
 #[derive(Default)]
 pub struct Session {
     pub stage: Stage,
+    pub disk: bool,
+    pub second: bool,
+    pub token: String,
+    pub file_hash: Option<String>,
+    pub benchmark_step: usize,
+    root: bool,
     pub shell: Option<u32>,
     pub child: Option<u32>,
     pub sleep_ticks: u64,
@@ -62,7 +72,11 @@ impl Session {
         match self.stage {
             Stage::Boot => {
                 self.hvc |= line.contains("console [hvc0] enabled");
+                self.root |= line == "MISA root vda ext2 rw";
                 if line == "MISA init pid=1" {
+                    if self.root != self.disk {
+                        return Err("unexpected Linux root filesystem".into());
+                    }
                     if !self.hvc {
                         return Err("init started without hvc0 console".into());
                     }
@@ -82,6 +96,37 @@ impl Session {
             Stage::Checksum => {
                 self.digest |= line == DIGEST;
                 self.passed |= line == "hash-ok" && self.digest;
+            }
+            Stage::Persist | Stage::Verify => {
+                if let Some(hash) = line.strip_suffix("  /misa-persist")
+                    && hash.len() == 64
+                    && hash.bytes().all(|c| c.is_ascii_hexdigit())
+                {
+                    if self.second && self.file_hash.as_deref() != Some(hash) {
+                        return Err("file digest changed across reboot".into());
+                    }
+                    self.file_hash = Some(hash.to_owned());
+                    self.digest = true;
+                }
+                self.passed |= self.digest && line == "persist-ok";
+            }
+            Stage::Workload => {
+                let lines: &[&str] = if self.second {
+                    &["MISA read begin", "MISA read end", "MISA workload ok"]
+                } else {
+                    &[
+                        "MISA memory begin",
+                        "MISA memory end",
+                        "MISA memory ba250d9a",
+                        "MISA write begin",
+                        "MISA write end",
+                        "MISA workload ok",
+                    ]
+                };
+                if lines.get(self.benchmark_step) == Some(&line) {
+                    self.benchmark_step += 1;
+                    self.passed = self.benchmark_step == lines.len();
+                }
             }
             Stage::Sleep if line == "sleeping" => {
                 self.sleeping = Some((cpu.time, cpu.timer_interrupts));
@@ -106,11 +151,35 @@ impl Session {
                 self.stage = Stage::Interactive;
                 return Ok(());
             }
+            Stage::Prompt if mode == Mode::Bench => (
+                Stage::Workload,
+                if self.second {
+                    b"misa-workload read\r".as_slice()
+                } else {
+                    b"misa-workload write\r".as_slice()
+                },
+            ),
+            Stage::Prompt if self.second => {
+                self.stage = Stage::Verify;
+                return console.enqueue(format!("[ ! -e /tmp/misa-test ] && [ \"$(cat /misa-persist)\" = {} ] && sha256sum /misa-persist && echo persist-ok\r", self.token).as_bytes());
+            }
             Stage::Prompt => (Stage::Child, CHILD),
             Stage::Child if self.passed => (Stage::Checksum, HASH),
             Stage::Checksum if self.passed => (Stage::Sleep, SLEEP),
-            Stage::Sleep if self.passed => (Stage::Poweroff, b"exec poweroff\r".as_slice()),
-            Stage::Interactive => return Ok(()),
+            Stage::Sleep if self.passed && self.disk => {
+                self.stage = Stage::Persist;
+                self.passed = false;
+                self.digest = false;
+                return console.enqueue(format!("printf {} >/misa-persist && sync && sha256sum /misa-persist && echo persist-ok\r", self.token).as_bytes());
+            }
+            Stage::Persist | Stage::Workload if self.passed && !self.second => {
+                (Stage::Reboot, b"reboot\r".as_slice())
+            }
+            Stage::Sleep | Stage::Verify | Stage::Workload if self.passed => {
+                (Stage::Poweroff, b"exec poweroff\r".as_slice())
+            }
+            // BusyBox reboot signals PID 1 and can return before shutdown starts.
+            Stage::Interactive | Stage::Reboot => return Ok(()),
             _ => {
                 return Err(format!(
                     "unexpected prompt or failed check at {:?}",
@@ -212,6 +281,61 @@ mod tests {
             cpu.timer_interrupts = irqs;
             assert!(send(&mut s, Mode::Smoke, "awake\nmisa# ", &cpu).is_err());
         }
+    }
+
+    #[test]
+    fn disk_requires_mount_evidence_and_matching_hash_after_reboot() {
+        let cpu = Cpu::default();
+        let mut s = Session {
+            disk: true,
+            ..Session::default()
+        };
+        assert!(send(&mut s, Mode::Smoke, START, &cpu).is_err());
+        let start = START.replace("MISA init", "MISA root vda ext2 rw\nMISA init");
+        let verify = || Session {
+            disk: true,
+            second: true,
+            token: "abc".into(),
+            file_hash: Some(DIGEST[..64].into()),
+            ..Session::default()
+        };
+        let mut s = verify();
+        send(&mut s, Mode::Smoke, &start, &cpu).unwrap();
+        assert_eq!(s.stage, Stage::Verify);
+        assert!(
+            send(
+                &mut s,
+                Mode::Smoke,
+                "echo persist-ok\npersist-ok\nmisa# ",
+                &cpu
+            )
+            .is_err()
+        );
+        let mut s = verify();
+        assert!(
+            send(
+                &mut s,
+                Mode::Smoke,
+                &format!(
+                    "{start}sha256sum /misa-persist\r\n{}  /misa-persist\n",
+                    "0".repeat(64)
+                ),
+                &cpu
+            )
+            .is_err()
+        );
+        let mut s = verify();
+        send(
+            &mut s,
+            Mode::Smoke,
+            &format!(
+                "{start}sha256sum /misa-persist\r\n{}  /misa-persist\npersist-ok\nmisa# ",
+                &DIGEST[..64]
+            ),
+            &cpu,
+        )
+        .unwrap();
+        s.shutdown().unwrap();
     }
 
     #[test]

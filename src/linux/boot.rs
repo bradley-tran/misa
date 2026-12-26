@@ -28,6 +28,9 @@ struct Progress {
     stopped: bool,
     enabled: bool,
     session: Session,
+    devices: devices::Devices,
+    reboot: bool,
+    meter: measure::Meter,
 }
 
 impl Progress {
@@ -51,6 +54,7 @@ fn boot(
     log: &mut impl Write,
     mode: Mode,
     timeout: Duration,
+    mut disk: Option<&mut File>,
 ) -> Result<(), String> {
     let mut terminal = if mode == Mode::Shell {
         Some(Terminal::open()?)
@@ -61,6 +65,9 @@ fn boot(
     let mut console = sbi::Console::default();
     let mut stdout = io::stdout().lock();
     let mut poll = start;
+    if mode == Mode::Bench && !progress.session.second {
+        progress.meter.start(vm, progress.devices.counts);
+    }
     while progress.session.stage == Stage::Interactive || start.elapsed() < timeout {
         if let Some(input) = &mut terminal
             && poll.elapsed() >= Duration::from_millis(5)
@@ -73,6 +80,15 @@ fn boot(
                 vm.translation_miss(false)?;
                 continue;
             }
+            MMIO => {
+                let mut cpu = *vm.cpu();
+                progress.devices.complete(
+                    &mut cpu,
+                    object::pod::bytes_of_slice_mut(vm.ram()),
+                    disk.as_deref_mut().ok_or("MMIO without disk")?,
+                )?;
+                *vm.cpu() = cpu;
+            }
             SBI => {
                 let mut cpu = *vm.cpu();
                 let timer = cpu.x[17] == sbi::TIME && cpu.x[16] == 0;
@@ -84,6 +100,16 @@ fn boot(
                 *vm.cpu() = cpu;
                 match action {
                     sbi::Action::Shutdown => return progress.session.shutdown(),
+                    sbi::Action::Reboot => {
+                        if !matches!(progress.session.stage, Stage::Interactive | Stage::Reboot) {
+                            return Err(format!(
+                                "premature reboot at {:?}",
+                                progress.session.stage
+                            ));
+                        }
+                        progress.reboot = true;
+                        return Ok(());
+                    }
                     sbi::Action::SystemFailure => {
                         return Err("SBI shutdown due to system failure".into());
                     }
@@ -92,14 +118,24 @@ fn boot(
                 if !console.output.is_empty() {
                     log.write_all(&console.output)
                         .map_err(|e| format!("serial log: {e}"))?;
-                    stdout
-                        .write_all(&console.output)
-                        .and_then(|_| stdout.flush())
-                        .map_err(|e| e.to_string())?;
+                    if mode != Mode::Bench {
+                        stdout
+                            .write_all(&console.output)
+                            .and_then(|_| stdout.flush())
+                            .map_err(|e| e.to_string())?;
+                    }
                     if !progress.enabled {
                         progress.observe(&console.output);
                     }
+                    let step = progress.session.benchmark_step;
+                    let workload = progress.session.stage == Stage::Workload;
                     progress.session.observe(mode, &mut console, &cpu)?;
+                    if mode == Mode::Bench && (!workload || step != progress.session.benchmark_step)
+                    {
+                        progress
+                            .meter
+                            .observe(&progress.session, vm, progress.devices.counts)?;
+                    }
                     if !progress.enabled && progress.session.stage != Stage::Boot {
                         return Err("init started before timer initialization".into());
                     }
@@ -133,12 +169,18 @@ fn boot(
     ))
 }
 
-fn run_one(image: &Image, backend: Backend, dir: &Path, mode: Mode) -> Result<(), String> {
+fn run_one(
+    image: &Image,
+    backend: Backend,
+    dir: &Path,
+    mode: Mode,
+    mut disk: Option<&mut File>,
+    progress: &mut Progress,
+) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut log = File::create(dir.join("serial.log")).map_err(|e| e.to_string())?;
     let mut info = File::create(dir.join("status.txt")).map_err(|e| e.to_string())?;
     let mut vm = Machine::linux(backend, image.cpu, |ram| image.install(ram))?;
-    let mut progress = Progress::default();
     println!(
         "--- {} ({} MiB) ---",
         backend.name(),
@@ -149,17 +191,36 @@ fn run_one(image: &Image, backend: Backend, dir: &Path, mode: Mode) -> Result<()
     } else {
         SESSION_TIMEOUT
     };
-    let result = boot(&mut vm, &mut progress, &mut log, mode, timeout);
+    let result = boot(
+        &mut vm,
+        progress,
+        &mut log,
+        mode,
+        timeout,
+        disk.as_deref_mut(),
+    )
+    .and_then(|()| {
+        if let Some(file) = disk {
+            disk::finish(file)?;
+            let counts = progress.devices.counts;
+            if counts.errors != 0 || counts.reads == 0 || vm.cpu().external_interrupts == 0 {
+                return Err(format!("disk or interrupt checks failed: {counts:?}"));
+            }
+        }
+        Ok(())
+    });
     let c = *vm.cpu();
     let blocks = c.time.wrapping_sub(c.idle_ticks);
-    let session = progress.session;
+    let session = &progress.session;
     let [banner, time, dbcn, clocksource] = progress.seen;
+    let io = progress.devices.counts;
     let status = format!(
         "{}\nbanner={banner} sv32={} time={time} dbcn={dbcn} clocksource={clocksource} timer_stopped={} timer_enabled={}\n\
          pc={:#010x} satp={:#010x} stvec={:#010x} sepc={:#010x} scause={:#010x} stval={:#010x}\n\
          sstatus={:#x} sie={:#x} sip={:#x} ticks={} deadline={}\n\
          blocks={blocks} idle_ticks={} timer_interrupts={}\n\
          mode={mode:?} stage={:?} shell_pid={} child_pid={} sleep_ticks={} sleep_irqs={}\n\
+         disk={} reboot={} mmio={} external_interrupts={} reads={} writes={} read_bytes={} written_bytes={} flush_requests={} io_errors={}\n\
          {} refills={} faults={} invalidations={}\n",
         result.as_ref().err().map_or("PASS", String::as_str),
         vm.sv32_fetch,
@@ -183,6 +244,16 @@ fn run_one(image: &Image, backend: Backend, dir: &Path, mode: Mode) -> Result<()
         session.child.unwrap_or_default(),
         session.sleep_ticks,
         session.sleep_irqs,
+        session.disk,
+        progress.reboot,
+        io.mmio,
+        c.external_interrupts,
+        io.reads,
+        io.writes,
+        io.read_bytes,
+        io.written_bytes,
+        io.flushes,
+        io.errors,
         vm.counters(),
         c.refills,
         c.faults,
@@ -196,6 +267,7 @@ fn run_one(image: &Image, backend: Backend, dir: &Path, mode: Mode) -> Result<()
         match (&result, mode) {
             (Err(message), _) => message.as_str(),
             (_, Mode::Timer) => "Linux timer initialized",
+            _ if progress.reboot => "Linux reboot",
             _ => "Linux shut down",
         },
         c.pc,
@@ -205,14 +277,67 @@ fn run_one(image: &Image, backend: Backend, dir: &Path, mode: Mode) -> Result<()
     result
 }
 
+pub(super) fn trial(
+    image: &Image,
+    backend: Backend,
+    dir: &Path,
+    mode: Mode,
+    seed: &Path,
+) -> Result<Vec<measure::Sample>, String> {
+    let mut samples = Vec::new();
+    let mut file = if image.cpu.devices != 0 {
+        Some(disk::acquire(seed, dir, mode != Mode::Shell)?)
+    } else {
+        None
+    };
+    let mut hash = None;
+    let token = format!(
+        "{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    for i in 1.. {
+        let boot_dir = if i == 1 {
+            dir.to_owned()
+        } else {
+            dir.join(format!("boot-{i}"))
+        };
+        let mut progress = Progress::default();
+        progress.session.disk = file.is_some();
+        progress.session.second = i > 1 && mode != Mode::Shell;
+        progress.session.token = token.clone();
+        progress.session.file_hash = hash.take();
+        run_one(
+            image,
+            backend,
+            &boot_dir,
+            mode,
+            file.as_mut(),
+            &mut progress,
+        )?;
+        samples.extend(progress.meter.samples);
+        if !progress.reboot {
+            return Ok(samples);
+        }
+        hash = progress.session.file_hash;
+    }
+    unreachable!()
+}
+
 pub fn run(options: Options<'_>) -> Result<(), String> {
     let path = options.path;
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let image = Image::load(&bytes, options.mib)?;
+    let image = Image::load(&bytes, options.mib, options.disk)?;
+    let seed = Path::new(path).with_file_name("rootfs.ext2");
+    if options.mode == Mode::Bench {
+        return measure::run(&image, &seed, options.quick);
+    }
     let mut errors = Vec::new();
     for &backend in options.backends {
         let dir = Path::new("target/misa-linux").join(backend.name());
-        if let Err(e) = run_one(&image, backend, &dir, options.mode) {
+        if let Err(e) = trial(&image, backend, &dir, options.mode, &seed) {
             errors.push(format!("{}: {e}", backend.name()));
         }
     }
@@ -265,6 +390,7 @@ mod tests {
             &mut log,
             Mode::Timer,
             Duration::from_millis(100),
+            None,
         )
         .unwrap_err();
         assert!(error.contains("timed out"));

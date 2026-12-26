@@ -55,6 +55,7 @@ fn lockstep(initial: Reference, n: usize) -> Cpu {
             let cpu = *vm.cpu();
             assert_eq!(cpu.idle_ticks, r.cpu.idle_ticks);
             assert_eq!(cpu.timer_interrupts, r.cpu.timer_interrupts);
+            assert_eq!(cpu.external_interrupts, r.cpu.external_interrupts);
             compare(&r, &cpu, vm.ram())
                 .unwrap_or_else(|e| panic!("{} step {step}: {e}", backend.name()));
         }
@@ -204,4 +205,137 @@ fn timer_masks_rollover_and_user_return() {
         (c.sepc, c.pc, c.scause),
         (CODE_VA + 4, VECTOR + 4, 0x8000_0005)
     );
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn external_priority_masking_and_wfi() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    const WFI: u32 = 0x1050_0073;
+    let mut r = platform(
+        &[WFI, 0x1001_6073, SPIN],
+        &[0x1420_2373, 0x1440_23f3, 0x1042_b073, SRET],
+    );
+    r.cpu.external_pending = SEIE;
+    r.cpu.sie = STIE | SEIE;
+    r.cpu.x[5] = SEIE;
+    r.cpu.deadline = 100;
+    let c = lockstep(r.clone(), 4);
+    // The pending external source wakes WFI despite global masking, without
+    // skipping to the timer deadline. Enabling SIE delivers it immediately.
+    assert_eq!((c.time, c.idle_ticks, c.sepc), (4, 0, CODE_VA + 8));
+    assert_eq!((c.x[6], c.x[7]), (0x8000_0009, SEIE));
+
+    r.cpu.sie = STIE;
+    let c = lockstep(r.clone(), 1);
+    assert_eq!((c.time, c.idle_ticks), (100, 99));
+    r.cpu.sie |= SEIE;
+    r.cpu.sstatus = SIE;
+    r.cpu.deadline = 0;
+    let c = lockstep(r.clone(), 2);
+    assert_eq!((c.x[6], c.x[7]), (0x8000_0009, SEIE | STIE));
+    let c = lockstep(r.clone(), 5);
+    assert_eq!(
+        (c.external_interrupts, c.timer_interrupts, c.x[6]),
+        (1, 1, 0x8000_0005)
+    );
+    r.cpu.user = 1;
+    r.cpu.sstatus = 0;
+    let c = lockstep(r, 1);
+    assert_eq!((c.user, c.sepc, c.x[6]), (0, CODE_VA, 0x8000_0009));
+}
+
+fn run_mmio(r: &Reference, backend: Backend) -> (Cpu, u64) {
+    use crate::linux::devices::{Devices, scratch};
+    let mut devices = Devices::default();
+    let mut disk = scratch();
+    let mut vm = machine(r, backend);
+    loop {
+        match vm.enter().unwrap() {
+            TRANSLATE => vm.translation_miss(false).unwrap(),
+            MMIO => {
+                let mut cpu = *vm.cpu();
+                devices
+                    .complete(
+                        &mut cpu,
+                        object::pod::bytes_of_slice_mut(vm.ram()),
+                        &mut disk,
+                    )
+                    .unwrap();
+                *vm.cpu() = cpu;
+                vm.redispatch().unwrap();
+            }
+            SBI => return (*vm.cpu(), devices.counts.mmio),
+            port => panic!("unexpected exit {port:#x}"),
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn mmio_restarts_once_on_cached_paths_and_remaps_to_ram() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    for paging in [false, true] {
+        let mut r = platform(
+            &[
+                0x0011_8193, // addi x3,x3,1
+                0x0020_a023, // sw x2,0(x1) -> PLIC priority
+                0x0000_a003, // lw x0,0(x1), still a device transaction
+                0x0000_a303, // lw x6,0(x1)
+                0xfe81_98e3, // bne x3,x8,-16
+                0x0052_2023, // sw x5,0(x4), remap device VA to RAM
+                0x1200_0073, // sfence.vma
+                0x0000_a383, // lw x7,0(x1)
+                ECALL,
+            ],
+            &[ECALL],
+        );
+        r.cpu.devices = 1;
+        r.cpu.x[1] = PLIC + 4;
+        r.cpu.x[2] = 7;
+        r.cpu.x[4] = 0x3400;
+        r.cpu.x[5] = 7;
+        r.cpu.x[8] = 3;
+        r.ram[1] = 42;
+        r.cpu.blocks_left = 100;
+        if paging {
+            r.cpu.satp = 0x8000_0003;
+            r.ram[0x3000 / 4] = 15;
+            r.ram[0x3400 / 4] = (PLIC >> 2) | 7;
+            r.cpu.x[1] = 0x4000_0004;
+        }
+        for backend in Backend::ALL {
+            let (c, transactions) = run_mmio(&r, backend);
+            assert_eq!(transactions, if paging { 9 } else { 10 });
+            assert_eq!(
+                (c.x[0], c.x[3], c.x[6], c.x[7]),
+                (0, 3, 7, if paging { 42 } else { 7 })
+            );
+            assert_eq!(c.pc, CODE_VA + 36);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn mmio_permission_alignment_width_and_atomic_faults() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    for (word, address, cause) in [
+        (0x0020_a023, 0x4000_0000, 15), // store through read-only mapping
+        (0x0000_a303, 0x4000_0002, 4),  // misaligned LW
+        (0x0000_c303, 0x4000_0000, 5),  // LBU on a word register
+        (0x1000_a32f, 0x4000_0000, 5),  // LR.W
+    ] {
+        let mut r = platform(&[word], &[ECALL]);
+        r.cpu.devices = 1;
+        r.cpu.satp = 0x8000_0003;
+        r.cpu.blocks_left = 8;
+        r.cpu.x[1] = address;
+        r.ram[0x3000 / 4] = 15;
+        r.ram[0x3400 / 4] = (VIRTIO >> 2) | 3;
+        for backend in Backend::ALL {
+            let (c, n) = run_mmio(&r, backend);
+            assert_eq!((n, c.sepc, c.scause, c.stval), (0, CODE_VA, cause, address));
+        }
+    }
 }

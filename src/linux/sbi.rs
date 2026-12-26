@@ -29,6 +29,7 @@ impl Console {
 pub enum Action {
     Resume,
     Shutdown,
+    Reboot,
     SystemFailure,
 }
 
@@ -38,7 +39,7 @@ pub fn call(cpu: &mut Cpu, ram: &mut [u8], console: &mut Console) -> Action {
     let (error, value) = match (eid, fid) {
         (BASE, 0) => (0, 2 << 24),
         (BASE, 1) => (0, 0x4d49_5341), // private implementation ID
-        (BASE, 2) => (0, 0x0000_0301),
+        (BASE, 2) => (0, 0x0000_0400),
         (BASE, 3) => (0, u32::from(matches!(a0, BASE | TIME | DBCN | SRST))),
         (BASE, 4..=6) => (0, 0),
         (TIME, 0) => {
@@ -70,8 +71,8 @@ pub fn call(cpu: &mut Cpu, ram: &mut [u8], console: &mut Console) -> Action {
         }
         (SRST, 0) => match (a0, a1) {
             (0, 0) => return Action::Shutdown,
-            (0, 1) => return Action::SystemFailure,
-            (1 | 2, 0 | 1) => (NOT_SUPPORTED, 0),
+            (1 | 2, 0) => return Action::Reboot,
+            (0..=2, 1) => return Action::SystemFailure,
             _ => (INVALID_PARAM, 0),
         },
         _ => (NOT_SUPPORTED, 0),
@@ -135,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_is_terminal_only_for_shutdown() {
+    fn reset_distinguishes_shutdown_reboot_and_failure() {
         let mut c = Cpu::default();
         c.x[17] = SRST;
         for (reason, action) in [(0, Action::Shutdown), (1, Action::SystemFailure)] {
@@ -143,7 +144,17 @@ mod tests {
             assert_eq!(call(&mut c, &mut [], &mut Console::default()), action);
         }
         for kind in [1, 2] {
-            assert_eq!(invoke(SRST, 0, [kind, 0, 0]).0, NOT_SUPPORTED);
+            c.x[10] = kind;
+            c.x[11] = 0;
+            assert_eq!(
+                call(&mut c, &mut [], &mut Console::default()),
+                Action::Reboot
+            );
+            c.x[11] = 1;
+            assert_eq!(
+                call(&mut c, &mut [], &mut Console::default()),
+                Action::SystemFailure
+            );
         }
         for args in [[0, 2, 0], [3, 0, 0]] {
             assert_eq!(invoke(SRST, 0, args).0, INVALID_PARAM);

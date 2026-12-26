@@ -1,9 +1,8 @@
 # Misa roadmap
 
-**Current roadmap for Misa.** The [latest measurements](benchmarks/v0.1.3/report.md)
-show how the cost of global fences changes with the number of populated shadow tables.
-Misa now boots a single-hart RV32 Linux system into an interactive shell.
-The next Linux milestone is persistent storage.
+Misa boots a single-hart RV32 Linux system from a writable ext2 disk.
+The [latest measurements](benchmarks/v0.4.0/report.md) compare shadow paging
+and three software TLB sizes during Linux boot, memory access and disk I/O.
 
 ## v0.1.0 — Working baseline
 
@@ -91,14 +90,24 @@ checks that `sleep 1` spans at least 10 million guest ticks and a timer
 interrupt, then shuts down through SBI SRST. Rebuilding Linux and BusyBox
 with the cached toolchains reproduced the same image byte for byte.
 
-## v0.4.0 — Boot a persistent Linux system
+## v0.4.0 — Boot a persistent Linux system (complete)
 
-Choose a compatible RV32 root filesystem and document its ISA and ABI
-requirements. Add a block device and the interrupt support its driver uses.
-Repeat the MMU comparison with kernel boot and a userspace workload.
+The [Linux runner](README.md#boot-linux) boots a static RV32IMA ILP32
+BusyBox system from a 32 MiB ext2 disk. A [virtio-mmio block device](src/linux/devices/block.rs)
+raises supervisor external interrupts through a [PLIC](src/linux/devices.rs).
+Guest `reboot` starts a fresh WHP partition with the same disk.
+Use `--ram-only` for the disposable shell or `--timer` for the early boot check.
 
-**Done when** a guest writes a file, reboots, verifies its contents and
-reports timings for both memory backends.
+The [release checks](linux/smoke.ps1) verified eight distinct file digests
+across guest reboots, two per backend. Each reboot also cleared the
+temporary file in RAM. Rebuilding the kernel and pristine disk produced
+byte-identical images.
+
+The [Linux comparison](benchmarks/v0.4.0/report.md) covers 11 measured
+rounds with 128 MiB. Shadow paging reached the shell in a median 7.30 s
+and completed the shuffled 8 MiB workload in 62.1 ms. The three software
+TLBs took 7.65–7.68 s and 83.7–83.9 ms on the same host. The report also
+compares writing and syncing a 1 MiB file and reading it after reboot.
 
 ## Independent experiment — ARMv5TE register mapping
 

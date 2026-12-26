@@ -14,7 +14,7 @@ try {
     $arguments = @('buildx', 'build', '--platform', 'linux/amd64',
         '--build-context', "archives=$cache",
         '--output', 'type=local,dest=target/misa-linux')
-    if ($Rebuild) { $arguments += @('--no-cache-filter', 'busybox,kernel') }
+    if ($Rebuild) { $arguments += @('--no-cache-filter', 'busybox,kernel,disk') }
     $arguments += 'linux'
     if (Get-Command docker -ErrorAction SilentlyContinue) {
         docker @arguments

@@ -1,6 +1,6 @@
-//! Single-hart Bare and Sv32 translation. Guest physical addresses
-//! are offsets into RAM, never addresses of the partition's own structures.
-use crate::abi::{Cpu, MXR, PAGE, SUM};
+//! Single-hart Bare and Sv32 translation. Guest physical addresses name
+//! RAM or device registers, never the partition's own structures.
+use crate::abi::{Cpu, MXR, PAGE, PLIC, PLIC_SIZE, SUM, VIRTIO};
 
 pub const V: u32 = 1;
 pub const R: u32 = 2;
@@ -31,6 +31,18 @@ pub struct Mapping {
 // Error values are RISC-V scause codes. A PTE outside RAM is an access
 // fault. A malformed or permission-denied translation is a page fault.
 pub fn walk(ram: &mut [u32], cpu: &Cpu, va: u32, access: Access) -> Result<Mapping, u32> {
+    translate(ram, cpu, va, access, false)
+}
+
+// Only the Linux data refill path can opt in to word MMIO. Instruction
+// fetches, page table reads, LR/SC and AMOs always require ordinary RAM.
+pub fn translate(
+    ram: &mut [u32],
+    cpu: &Cpu,
+    va: u32,
+    access: Access,
+    mmio: bool,
+) -> Result<Mapping, u32> {
     let access_fault = match access {
         Access::Fetch => 1u32,
         Access::Load => 5,
@@ -42,9 +54,18 @@ pub fn walk(ram: &mut [u32], cpu: &Cpu, va: u32, access: Access) -> Result<Mappi
         Access::Store => 15,
     };
     let bytes = core::mem::size_of_val(ram);
+    let valid = |pa: usize| {
+        pa < bytes
+            || (mmio
+                && cpu.devices != 0
+                && access != Access::Fetch
+                && pa & 3 == 0
+                && ((PLIC as usize..(PLIC + PLIC_SIZE) as usize).contains(&pa)
+                    || (VIRTIO as usize..VIRTIO as usize + PAGE).contains(&pa)))
+    };
     if cpu.satp & MODE == 0 {
         let pa = va as usize;
-        if (pa & !(PAGE - 1)) + PAGE > bytes {
+        if !valid(pa) {
             return Err(access_fault);
         }
         return Ok(Mapping { pa, writable: true });
@@ -81,7 +102,7 @@ pub fn walk(ram: &mut [u32], cpu: &Cpu, va: u32, access: Access) -> Result<Mappi
             return Err(page_fault);
         }
         let pa = base | (va as usize & mask);
-        if (pa & !(PAGE - 1)) + PAGE > bytes {
+        if !valid(pa) {
             return Err(access_fault);
         }
         // No other hart or DMA can modify a PTE during this walk.
@@ -185,6 +206,44 @@ mod tests {
         ram[0] = (1 << 10) | V;
         ram[LEAF] = 0xffff_fc03;
         assert_eq!(walk(&mut ram, &supervisor(MODE), 0, Access::Load), Err(5));
+    }
+
+    #[test]
+    fn mmio_requires_linux_word_data_access_and_full_physical_address() {
+        let mut cpu = supervisor(0);
+        let mut ram = tables(R | W);
+        assert_eq!(
+            translate(&mut ram, &cpu, VIRTIO, Access::Load, true),
+            Err(5)
+        );
+        cpu.devices = 1;
+        for pa in [PLIC, PLIC + PLIC_SIZE - 4, VIRTIO, VIRTIO + PAGE as u32 - 4] {
+            assert_eq!(
+                translate(&mut ram, &cpu, pa, Access::Load, true)
+                    .unwrap()
+                    .pa,
+                pa as usize
+            );
+            assert_eq!(translate(&mut ram, &cpu, pa, Access::Fetch, true), Err(1));
+            assert_eq!(walk(&mut ram, &cpu, pa, Access::Store), Err(7));
+        }
+        for pa in [PLIC - 4, PLIC + PLIC_SIZE, VIRTIO + PAGE as u32, VIRTIO + 1] {
+            assert_eq!(translate(&mut ram, &cpu, pa, Access::Store, true), Err(7));
+        }
+        cpu.satp = MODE;
+        // A valid physical address one 4 GiB window above virtio must not
+        // alias the MMIO device when the 34-bit PPN product is narrowed.
+        ram[LEAF] = (VIRTIO >> 2) | (1 << 30) | V | R | W;
+        assert_eq!(translate(&mut ram, &cpu, 0, Access::Load, true), Err(5));
+        assert_eq!(ram[LEAF] & (A | D), 0);
+        ram[LEAF] &= !(1 << 30);
+        assert_eq!(
+            translate(&mut ram, &cpu, 0, Access::Store, true)
+                .unwrap()
+                .pa,
+            VIRTIO as usize
+        );
+        assert_eq!(ram[LEAF] & (A | D), A | D);
     }
 
     #[test]

@@ -5,6 +5,18 @@ mount -t devtmpfs devtmpfs /dev
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t tmpfs tmpfs /tmp
+if [ "$0" = /init ]; then
+    # Linux may label the root mount /dev/root. Check the device number.
+    read -r vda </sys/block/vda/dev
+    root_ok=no
+    while read -r id parent dev root path opts rest; do
+        case "$dev $path $opts $rest" in
+            "$vda / rw,"*" - ext2 "*) root_ok=yes ;;
+        esac
+    done </proc/self/mountinfo
+    [ "$root_ok" = yes ] || exit 1
+    echo "MISA root vda ext2 rw"
+fi
 echo "MISA init pid=$$"
 export PS1='misa# '
 exec /sbin/init

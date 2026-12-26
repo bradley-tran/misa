@@ -1,6 +1,6 @@
 //! Each trial owns a fresh partition. Only the synchronous run to EBREAK
 //! is timed for each execution phase. All checks and reporting happen outside.
-mod stats;
+pub(crate) mod stats;
 mod workload;
 
 use crate::{
@@ -156,6 +156,21 @@ fn trial(program: &Program, backend: Backend) -> Result<Trial, String> {
 }
 
 fn metadata(rounds: usize, quick: bool) -> Result<Vec<u8>, String> {
+    let details = format!(
+        "seed = '0x{:08X}'
+            warm_min_steps = {}
+            remaps = {}
+            sweep_passes = {}
+            sweep_stride_bytes = {SHADOW_SPAN}",
+        workload::SEED,
+        workload::WARM_STEPS,
+        workload::REMAPS,
+        workload::SWEEP_PASSES
+    );
+    host_info(rounds, quick, &details)
+}
+
+pub(crate) fn host_info(rounds: usize, quick: bool, details: &str) -> Result<Vec<u8>, String> {
     // Query the local Windows registry once, before any measured work.
     let script = format!(
         r#"
@@ -170,11 +185,7 @@ fn metadata(rounds: usize, quick: bool) -> Result<Vec<u8>, String> {
             windows_build = "$($os.CurrentBuildNumber).$($os.UBR)"
             rustc = '{}'
             profile = '{}'
-            seed = '0x{:08X}'
-            warm_min_steps = {}
-            remaps = {}
-            sweep_passes = {}
-            sweep_stride_bytes = {SHADOW_SPAN}
+            {details}
             warmup_rounds = 1
             measured_rounds = {rounds}
             quick = ${quick}
@@ -183,10 +194,6 @@ fn metadata(rounds: usize, quick: bool) -> Result<Vec<u8>, String> {
         env!("CARGO_PKG_VERSION"),
         env!("MISA_RUSTC"),
         env!("MISA_PROFILE"),
-        workload::SEED,
-        workload::WARM_STEPS,
-        workload::REMAPS,
-        workload::SWEEP_PASSES
     );
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])

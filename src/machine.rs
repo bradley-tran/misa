@@ -291,7 +291,9 @@ impl Machine {
     pub fn enter(&mut self) -> Result<u8, String> {
         self.whp_returns += 1;
         match self.vm.run()? {
-            port @ (TRANSLATE | BREAK | BUDGET | TRAP | RESULT | SBI | TIMER_ENABLED) => Ok(port),
+            port @ (TRANSLATE | BREAK | BUDGET | TRAP | RESULT | SBI | TIMER_ENABLED | MMIO) => {
+                Ok(port)
+            }
             BUG => Err("unexpected fault or panic in Ring 0 runtime".into()),
             port => Err(format!("unknown runtime exit port {port:#x}")),
         }
@@ -310,6 +312,10 @@ impl Machine {
         } else {
             self.redispatch()
         }
+    }
+
+    pub fn whp_returns(&self) -> usize {
+        self.whp_returns
     }
 
     pub fn counters(&self) -> String {

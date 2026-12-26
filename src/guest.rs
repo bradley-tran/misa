@@ -35,9 +35,14 @@ pub fn interrupt(cpu: &mut Cpu) -> Effect {
     if cpu.sie & cpu.sip() == 0 || (cpu.user == 0 && cpu.sstatus & SIE == 0) {
         return Effect::None;
     }
-    cpu.scause = 0x8000_0005;
+    if cpu.sie & cpu.external_pending != 0 {
+        cpu.scause = 0x8000_0009;
+        cpu.external_interrupts += 1;
+    } else {
+        cpu.scause = 0x8000_0005;
+        cpu.timer_interrupts += 1;
+    }
     cpu.stval = 0;
-    cpu.timer_interrupts += 1;
     trap(cpu)
 }
 
@@ -73,9 +78,13 @@ pub fn execute(cpu: &mut Cpu, ram: &mut [u32], word: u32) -> Result<Effect, Faul
         }
         0x73 if cpu.user != 0 => return Err(illegal),
         0x73 if cpu.linux_ram != 0 && word == 0x1050_0073 => {
-            // WFI wakes for a locally enabled timer even when SIE is clear.
+            // WFI wakes for any locally enabled interrupt even when SIE is clear.
             // Leave delivery to dispatch, with the PC already past WFI.
-            if cpu.sie & STIE != 0 && cpu.deadline != u64::MAX && cpu.deadline > cpu.time {
+            if cpu.sie & cpu.external_pending == 0
+                && cpu.sie & STIE != 0
+                && cpu.deadline != u64::MAX
+                && cpu.deadline > cpu.time
+            {
                 cpu.idle_ticks = cpu.idle_ticks.wrapping_add(cpu.deadline - cpu.time);
                 cpu.time = cpu.deadline;
             }
@@ -114,7 +123,7 @@ fn csr(cpu: &mut Cpu, word: u32) -> Result<Effect, Fault> {
     let number = word >> 20;
     let illegal = (2, word);
     let linux = cpu.linux_ram != 0;
-    // STIP is read-only within a writable CSR. The time CSRs reject writes.
+    // STIP and SEIP are read-only within a writable CSR. The time CSRs reject writes.
     let mut snapshot = match number {
         0x144 => cpu.sip(),
         0xc01 => cpu.time as u32,
@@ -160,7 +169,7 @@ fn csr(cpu: &mut Cpu, word: u32) -> Result<Effect, Fault> {
                 if value & !old & STIE != 0 {
                     cpu.host_event = TIMER_ENABLED.into();
                 }
-                value & STIE
+                value & (STIE | SEIE)
             }
             0x106 => value & TM,
             0x144 => old,

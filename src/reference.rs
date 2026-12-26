@@ -123,15 +123,17 @@ impl Reference {
     fn step(&mut self) -> Option<Outcome> {
         self.instruction = None;
         let c = &mut self.cpu;
-        if c.linux_ram != 0
-            && c.deadline != u64::MAX
-            && c.time >= c.deadline
-            && c.sie & 32 != 0
-            && (c.user == 1 || c.sstatus & 2 != 0)
-        {
-            c.scause = 0x8000_0005;
+        let external = c.external_pending & c.sie & 512 != 0;
+        let timer = c.deadline != u64::MAX && c.time >= c.deadline && c.sie & 32 != 0;
+        if c.linux_ram != 0 && (external || timer) && (c.user == 1 || c.sstatus & 2 != 0) {
             c.stval = 0;
-            c.timer_interrupts += 1;
+            if external {
+                c.scause = 0x8000_0009;
+                c.external_interrupts += 1;
+            } else {
+                c.scause = 0x8000_0005;
+                c.timer_interrupts += 1;
+            }
             if let Some(stop) = self.take_trap() {
                 return Some(stop);
             }
@@ -206,7 +208,7 @@ impl Reference {
             0x104 if c.linux_ram != 0 => c.sie,
             0x106 if c.linux_ram != 0 => c.scounteren,
             0x144 if c.linux_ram != 0 => {
-                u32::from(c.deadline != u64::MAX && c.deadline <= c.time) << 5
+                c.external_pending | u32::from(c.deadline != u64::MAX && c.deadline <= c.time) << 5
             }
             0xc01 if c.linux_ram != 0 => c.time as u32,
             0xc81 if c.linux_ram != 0 => (c.time >> 32) as u32,
@@ -231,7 +233,7 @@ impl Reference {
             _ => return Err((2, w)),
         };
         match register {
-            0x104 => c.sie = value & 32,
+            0x104 => c.sie = value & 544,
             0x106 => c.scounteren = value & 2,
             0x144 => (),
             0xc01 | 0xc81 => return Err((2, w)),
@@ -390,7 +392,7 @@ impl Reference {
                     None
                 } else if w == 0x1050_0073 && self.cpu.linux_ram != 0 {
                     let c = &mut self.cpu;
-                    if c.sie & 32 != 0 && c.deadline < u64::MAX {
+                    if c.sie & c.external_pending == 0 && c.sie & 32 != 0 && c.deadline < u64::MAX {
                         let wait = c.deadline.saturating_sub(c.time);
                         c.time += wait;
                         c.idle_ticks = c.idle_ticks.wrapping_add(wait);

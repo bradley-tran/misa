@@ -12,8 +12,10 @@ Misa translates RISC-V instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
 whether the x64 MMU can accelerate RISC-V Sv32 data accesses.
 
-The [Linux measurements](benchmarks/v0.4.0/report.md) compare boot,
-userspace memory access and disk I/O on all four public backends.
+The [v0.4.1 measurements](benchmarks/v0.4.1/report.md) compare Linux
+with and without translated block reuse on all four public backends.
+The [v0.4.0 report](benchmarks/v0.4.0/report.md) compares shadow paging and
+software TLBs during boot, userspace memory access and disk I/O.
 The [v0.1.3 measurements](benchmarks/v0.1.3/report.md) compare selective
 shadow clearing with the original 8 MiB clear and three software TLB sizes.
 The [roadmap](ROADMAP.md) covers Linux bring-up and the ARMv5TE experiment.
@@ -39,7 +41,8 @@ cargo run --locked --release -- linux target/misa-linux/Image
 
 The first build compiles a cross toolchain and can take several minutes.
 **Rebuild the image when upgrading from v0.3.1.** The v0.4 kernel supports
-both the writable disk and the RAM-only shell.
+both the writable disk and the RAM-only shell. When upgrading from v0.4.0,
+keep the existing kernel, disk seed and managed disk.
 
 At the `misa#` prompt, try the following commands.
 
@@ -80,13 +83,16 @@ An interrupted session may lose data.
 | `--smoke` | Test a guest reboot using a private disk copy. |
 | `--smoke --ram-only` | Run the original RAM shell checks. |
 | `--bench` | Measure boot, memory, writes and reads on all four backends. |
+| `--bench --compare-cache` | Compare the original dispatcher and Linux block reuse on each backend. |
 
 The default RAM size is 128 MiB. Set `--ram` to 64 through 512 MiB in
 4 MiB increments. The default backend is `shadow`. Select `tlb64`,
 `tlb256`, `tlb1024` or, for unattended runs, `all`. The Linux benchmark
 uses all four backends and 128 MiB. Each trial starts with a fresh
 partition and its own temporary disk. Tests and measurements leave both
-the managed disk and the build seed unchanged.
+the managed disk and the build seed unchanged. Linux block reuse reserves
+an extra 8 MiB per partition outside guest RAM. Reboot starts with empty
+translation caches.
 
 ### Boot checks
 
@@ -114,10 +120,12 @@ after each shutdown or reboot.
 Each run writes `serial.log` and `status.txt` to
 `target/misa-linux/<backend>/`. Subsequent boots use `boot-2/`, `boot-3/`
 and so on. Diagnostics include the PC, CSRs, execution counters, MMIO
-exits, interrupts, block requests and transferred bytes. The script
-archives the logs under `target/misa-linux/smoke/<run>/`. Timer checks
-have a 120-second timeout. Each automated boot and live shell startup
-has 300 seconds. After the live prompt appears there is no time limit.
+exits, interrupts, block requests and transferred bytes. The `cache` line
+counts second-level probes, hits, source mismatches and rejected fetches.
+The script archives the logs under `target/misa-linux/smoke/<run>/`.
+Timer checks have a 120-second timeout. Each automated boot and live
+shell startup has 300 seconds. After the live prompt appears there is
+no time limit.
 
 ### Reproduce the Linux comparison
 
@@ -138,6 +146,26 @@ Find `host.json`, `samples.csv`, `summary.csv` and per-boot logs in
 `target/misa-bench/linux/` or its `quick/` subdirectory. The
 [reference report](benchmarks/v0.4.0/report.md) explains the timing
 boundaries, checks and paired differences.
+
+### Measure Linux block reuse
+
+```powershell
+cargo run --locked --release -- linux target/misa-linux/Image --bench --compare-cache
+```
+
+This [paired benchmark](benchmarks/v0.4.1/report.md) runs two trials per
+backend in each round. The `classic` trial uses the v0.4.0 dispatcher and
+1 MiB code cache. The `reuse` trial uses the default Linux configuration.
+The order within each pair reverses every round. Each trial boots a private
+disk, runs the same workload, reboots, verifies the file and powers off.
+Misa compares guest registers, trap state, virtual time, block counts,
+interrupts and device counters at the measured boundaries.
+
+Results go to `target/misa-bench/linux/compare-cache/`. Add `--quick`
+for three measured rounds under `quick/`. The summary reports quartiles
+for each variant and for same-round differences (reuse minus classic).
+The percentage reduction compares the two medians. In `samples.csv`,
+`code_flushes` counts cache evictions and `flushes` counts virtio flushes.
 
 ### Rebuild the guest
 
@@ -350,11 +378,11 @@ for timing boundaries, units, noise handling and interpretation.
    addresses. A separate mapping above 4 GiB gives the runtime access to the
    state, stack, code cache, page tables and guest RAM.
 2. The [dispatcher](src/runtime.rs) checks a 4,096-entry direct-mapped
-   table tagged with full guest PCs. On a miss the host checks the current
-   fetch permissions and [translates](src/jit.rs) up to 64 instructions within one
-   page. Control transfers end the block. On a hit the dispatcher jumps
-   directly to cached code. When a new block would overflow the 1 MiB code
-   cache the host clears the dispatch table before reusing the space.
+   table tagged with full guest PCs. A hit jumps straight to cached code.
+   Linux also checks a [second level](#linux-translation-cache) on a miss.
+   If neither level can supply a block, the host checks fetch permissions
+   and [translates](src/jit.rs) up to 64 instructions within one page.
+   Control transfers end the block.
 3. Shadow loads and stores use x64 address-size overrides. On a missing
    shadow mapping, the partition's vector 14 handler calls the shared
    [Sv32 walker](src/sv32.rs), marks the corresponding shadow leaf table,
@@ -368,10 +396,32 @@ for timing boundaries, units, noise handling and interpretation.
 5. Fetch faults, denied data accesses and instruction exceptions use the
    same [trap logic](src/guest.rs). For supervisor guests, privilege changes,
    `satp` writes and every form of `SFENCE.VMA` invalidate all data mappings
-   and dispatch entries. Changes to SUM or MXR clear just the data mappings.
-   `FENCE.I` clears just the dispatch entries. Each of these operations
+   and first-level entries. Changes to SUM or MXR clear just the data mappings.
+   `FENCE.I` clears just the first-level entries. Each of these operations
    ends the block so the next instruction sees the updated context.
    The reported code cache flush count tracks capacity evictions.
+
+### Linux translation cache
+
+After a first-level (L1) miss, the runtime probes a 65,536-entry table
+(L2) indexed by a hash of the guest PC. A matching PC identifies a
+candidate. The runtime performs a fresh instruction fetch through the
+Sv32 walker, including execute and privilege checks and the accessed-bit
+update. It then compares every instruction in the block with the saved
+words. If they match, it restores the L1 entry and executes the block
+without leaving WHP. A denied fetch returns to the host for normal trap
+delivery. Changed code goes back through the translator.
+
+This check allows L2 entries to survive address-space changes and fences.
+The virtual PC and instruction words determine the generated code for a
+fixed backend and execution profile, even when the physical page changes.
+An L2 hit advances virtual time and consumes the same budget as an L1 hit.
+
+The [partition](src/whp.rs) maps the 1 MiB index and 1 MiB instruction
+snapshots read-only, and 6 MiB of x64 code read-only and executable.
+The host clears both levels before recycling either storage area.
+The classic benchmark control, demos, ELF runners and single-step tests
+use the original single-level dispatcher and 1 MiB of code storage.
 
 ## Scope
 
@@ -417,3 +467,6 @@ page table updates. A mismatch identifies the backend, guest PC, instruction
 and differing value. The tests repeat the programs with normal blocks,
 compare final RAM and registers, and exercise dispatch collisions, cache
 eviction, traps, selective invalidation and the demo and benchmark counters.
+The [Linux dispatcher tests](src/reference/whp/linux.rs) also exercise
+cache hits across remaps and fences, execute permission changes, patches
+to the final word of a block, MMIO and timer delivery.

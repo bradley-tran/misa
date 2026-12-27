@@ -18,7 +18,7 @@ global_asm!(
     .text
     .globl vectors
 vectors:
-    .quad dispatch, page_fault, trap, soft_refill, page_fault_full, clear_shadow, instruction, linux_dispatch
+    .quad dispatch, page_fault, trap, soft_refill, page_fault_full, clear_shadow, instruction, linux_dispatch, reuse_dispatch
 trap:
     // Reached from the JIT, a redirected #PF, or a host fetch failure.
     // A data miss can instead request host MMIO. In both cases unwind
@@ -30,7 +30,7 @@ trap:
     add rsp, 32
     jmp r14
 
-    .macro lookup tick
+    .macro lookup tick, slow
     // R15 points to Cpu and R14 to this dispatcher for every JIT block.
     mov eax, [r15 + {pc}]
     test al, 3
@@ -41,10 +41,10 @@ trap:
     // (PC / 4 % slots) * 16. Entries are scoped to the current context.
     lea rdx, [rdx + rcx*4]
     cmp [rdx], eax
-    jne miss
+    jne \slow
     mov rdx, [rdx + 8]
     test rdx, rdx
-    jz miss
+    jz \slow
     dec dword ptr [r15 + {left}]
     .if \tick
     inc qword ptr [r15 + {time}]
@@ -54,8 +54,8 @@ trap:
 dispatch:
     cmp dword ptr [r15 + {left}], 0
     je exhausted
-    lookup 0
-linux_dispatch:
+    lookup 0, miss
+    .macro linux_poll
     // Resumable exits must happen here, after all helper frames have unwound.
     cmp dword ptr [r15 + {event}], 0
     jne event_exit
@@ -71,7 +71,23 @@ linux_dispatch:
     call poll_interrupts
     add rsp, 32
 1:
-    lookup 1
+    .endm
+linux_dispatch:
+    linux_poll
+    lookup 1, miss
+reuse_dispatch:
+    linux_poll
+retry_lookup:
+    lookup 1, probe
+probe:
+    sub rsp, 32
+    call reuse_block
+    add rsp, 32
+    test eax, eax
+    // Rejoin after interrupt polling. Only a successful lookup charges
+    // one block and advances virtual time.
+    jnz retry_lookup
+    jmp miss
 event_exit:
     mov edx, [r15 + {event}]
     mov dword ptr [r15 + {event}], 0
@@ -138,6 +154,51 @@ fn stop<const PORT: u8>() -> ! {
     unsafe { asm!("out {port}, al", "ud2", port = const PORT, options(noreturn)) }
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn reuse_block() -> u32 {
+    // SAFETY: only the reuse dispatcher calls this helper. The host appends
+    // a page-aligned, read-only index and snapshots after guest RAM. State,
+    // RAM, cache, and L1 are disjoint and the single VP has exclusive access.
+    let cpu = unsafe { &mut *((HIGH + STATE) as *mut Cpu) };
+    let pc = cpu.pc;
+    let index = HIGH + RAM + cpu.ram_bytes();
+    cpu.reuse.probes += 1;
+    // SAFETY: slot() always yields a 16-bit index into 65,536 entries.
+    let block = unsafe { *(index as *const CachedBlock).add(CachedBlock::slot(pc)) };
+    if !block.matches(pc) {
+        return 0;
+    }
+    // SAFETY: the host maps precisely this much RAM before the index.
+    let ram =
+        unsafe { core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u32, cpu.ram_bytes() / 4) };
+    let Ok(fetch) = sv32::walk(ram, cpu, pc, Access::Fetch) else {
+        // The original host fetch-fault path owns trap delivery and budget.
+        cpu.reuse.denied += 1;
+        return 0;
+    };
+    cpu.sv32_fetch |= u32::from(fetch.pa != pc as usize);
+    // Translation depends only on the virtual PC and words within this
+    // machine's fixed backend/profile. A new physical page is fine if equal.
+    let saved = (index + L2_INDEX + block.source as usize) as *const u32;
+    let start = fetch.pa / 4;
+    let Some(words) = ram.get(start..start + block.words as usize) else {
+        stop::<BUG>();
+    };
+    for (i, &word) in words.iter().enumerate() {
+        // SAFETY: matches() bounds the aligned snapshot and its guest page.
+        if word != unsafe { *saved.add(i) } {
+            cpu.reuse.changed += 1;
+            return 0;
+        }
+    }
+    let target = index + L2_INDEX + L2_SOURCE + block.code as usize;
+    let slot = HIGH + DISPATCH_TABLE + (pc as usize / 4 % DISPATCH_SLOTS) * SLOT_SIZE;
+    // SAFETY: the L1 mapping contains DISPATCH_SLOTS aligned pairs of qwords.
+    unsafe { (slot as *mut [u64; 2]).write([pc as u64, target as u64]) };
+    cpu.reuse.hits += 1;
+    1
+}
+
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     stop::<BUG>()
@@ -149,8 +210,8 @@ fn invalidate(cpu: &mut Cpu, effect: Effect) {
         Effect::Result => stop::<RESULT>(),
         _ => {}
     }
-    // The current block ends at the helper call. No blocks link to each
-    // other, so dropping all entry points suffices until normal eviction.
+    // Every direct entry point is in L1. L2 candidates always require a
+    // fresh instruction fetch and exact word comparison, even after FENCE.I.
     if matches!(effect, Effect::All | Effect::Code) {
         // SAFETY: dispatch slots reside in their own writable high mapping.
         unsafe { clear(HIGH + DISPATCH_TABLE, DISPATCH_SLOTS * SLOT_SIZE) };

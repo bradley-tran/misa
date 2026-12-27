@@ -35,6 +35,7 @@ pub struct Options<'a> {
     mib: u32,
     disk: bool,
     quick: bool,
+    compare_cache: bool,
     backends: &'static [Backend],
 }
 
@@ -44,6 +45,7 @@ impl<'a> Options<'a> {
         let mut mode = None;
         let mut ram_only = false;
         let mut quick = false;
+        let mut compare_cache = false;
         let mut mib = None;
         let mut selection = None;
         while !args.is_empty() {
@@ -62,6 +64,10 @@ impl<'a> Options<'a> {
                 }
                 ["--quick", rest @ ..] if !quick => {
                     quick = true;
+                    args = rest;
+                }
+                ["--compare-cache", rest @ ..] if !compare_cache => {
+                    compare_cache = true;
                     args = rest;
                 }
                 [
@@ -84,6 +90,9 @@ impl<'a> Options<'a> {
             }
         }
         let mode = mode.unwrap_or(Mode::Shell);
+        if compare_cache && mode != Mode::Bench {
+            return Err("--compare-cache requires --bench".into());
+        }
         if quick && mode != Mode::Bench {
             return Err("--quick requires --bench".into());
         }
@@ -108,6 +117,7 @@ impl<'a> Options<'a> {
             mib: mib.unwrap_or(128),
             disk: !ram_only && mode != Mode::Timer,
             quick,
+            compare_cache,
             backends,
         })
     }
@@ -270,6 +280,10 @@ mod tests {
         assert!(!timer.disk);
         let bench = Options::parse(&["--quick", "Image", "--bench"]).unwrap();
         assert!(bench.quick && bench.disk);
+        assert!(!bench.compare_cache);
+        let paired = Options::parse(&["--compare-cache", "--quick", "Image", "--bench"]).unwrap();
+        assert!(paired.quick && paired.compare_cache && paired.disk);
+        assert_eq!(paired.backends, Backend::ALL);
         assert_eq!(bench.backends, Backend::ALL);
         for args in [
             ["Image", "--backend", "all", "--smoke", "--ram", "64"],
@@ -292,6 +306,9 @@ mod tests {
             &["Image", "--bench", "--backend", "shadow"],
             &["Image", "--ram-only", "--ram-only"],
             &["Image", "--quick"],
+            &["Image", "--compare-cache"],
+            &["Image", "--bench", "--compare-cache", "--compare-cache"],
+            &["Image", "--compare-cache", "--smoke"],
             &["Image", "--ram"],
             &["Image", "--ram", "64", "--ram", "128"],
             &["Image", "--backend", "unknown"],

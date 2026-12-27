@@ -20,10 +20,152 @@ fn platform(main: &[u32], handler: &[u32]) -> Reference {
 }
 
 fn machine(r: &Reference, backend: Backend) -> Machine {
-    Machine::linux(backend, r.cpu, |ram| {
+    with_cache(r, backend, CacheMode::Reuse)
+}
+
+fn with_cache(r: &Reference, backend: Backend, cache: CacheMode) -> Machine {
+    Machine::linux(backend, r.cpu, cache, |ram| {
         ram.copy_from_slice(object::pod::bytes_of_slice(&r.ram))
     })
     .unwrap()
+}
+
+// Run whole blocks without a diagnostic exit between instructions. In
+// particular, hits must not leave WHP or consume an extra timer tick.
+fn run_budget(vm: &mut Machine) -> Cpu {
+    loop {
+        match vm.enter().unwrap() {
+            TRANSLATE => vm.translation_miss(false).unwrap(),
+            BUDGET => return *vm.cpu(),
+            port => panic!("unexpected port {port:#x}"),
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn reuse_survives_l1_collisions_and_delivers_interrupts_on_time() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    let alias = CODE_VA + 0x4000;
+    let mut initial = platform(&[0x0002_8067], &[0x1420_23f3, SPIN]); // jr x5
+    initial.ram[alias as usize / 4] = 0x0003_0067; // jr x6
+    initial.cpu.x[5] = alias;
+    initial.cpu.x[6] = CODE_VA;
+    initial.cpu.sie = STIE;
+    initial.cpu.sstatus = SIE;
+    initial.cpu.deadline = 5;
+    initial.cpu.blocks_left = 8;
+    let mut expected = initial.clone();
+    for _ in 0..8 {
+        assert_eq!(expected.step(), None);
+    }
+    for backend in Backend::ALL {
+        let mut vm = machine(&initial, backend);
+        for pc in [CODE_VA, alias, VECTOR, VECTOR + 4] {
+            vm.translate(pc, false).unwrap();
+        }
+        let c = run_budget(&mut vm);
+        assert_eq!((vm.whp_returns(), c.reuse.probes, c.reuse.hits), (1, 5, 5));
+        assert_eq!((c.time, c.timer_interrupts, c.sepc), (8, 1, alias));
+        compare(&expected, &c, vm.ram()).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn satp_switch_rechecks_bytes_accessed_bit_and_fetch_faults() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    let csrr = 0x1400_2373; // csrr x6,sscratch
+    for (pte, word, cause) in [
+        (0x200b, csrr, 0),        // new PA, identical code
+        (0x200b, 0x1400_23f3, 0), // new PA, different rd
+        (0x2003, csrr, 12),       // execute revoked
+        (0x10000b, csrr, 1),      // first byte beyond guest RAM
+    ] {
+        let mut initial = platform(&[0x1802_9073, csrr], &[SPIN]); // csrw satp,x5
+        initial.cpu.satp = 0x8000_0003;
+        initial.cpu.x[5] = 0x8000_0006;
+        initial.cpu.sscratch = 42;
+        initial.cpu.blocks_left = 2;
+        initial.ram[0x3000 / 4] = 0x1001;
+        initial.ram[0x4004 / 4] = 0x40b; // original identity mapping
+        initial.ram[0x6000 / 4] = 0x1c01;
+        initial.ram[0x7004 / 4] = pte;
+        initial.ram[0x8004 / 4] = word;
+        let mut expected = initial.clone();
+        assert_eq!(expected.step(), None);
+        assert_eq!(expected.step(), None);
+        for backend in Backend::ALL {
+            let mut vm = machine(&initial, backend);
+            assert_eq!(vm.ram().len() * 4, RAM_SIZE);
+            vm.translate(CODE_VA + 4, false).unwrap();
+            vm.translate(CODE_VA, false).unwrap();
+            let c = run_budget(&mut vm);
+            compare(&expected, &c, vm.ram()).unwrap();
+            assert_eq!((c.scause, c.blocks_left), (cause, 0));
+            assert_eq!(c.reuse.denied, u64::from(cause != 0));
+            assert_eq!(c.reuse.changed, u64::from(word != csrr));
+            assert_eq!(c.reuse.hits, u64::from(cause == 0 && word == csrr));
+            assert_eq!(c.sv32_fetch, u32::from(cause == 0));
+            assert_eq!(vm.whp_returns(), if c.reuse.hits == 1 { 1 } else { 2 });
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn sret_cannot_reuse_supervisor_code_as_user() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    let mut initial = platform(&[SRET, SPIN], &[SPIN]);
+    initial.cpu.satp = 0x8000_0003;
+    initial.ram[0x3000 / 4] = 15; // supervisor-only megapage
+    initial.cpu.sepc = CODE_VA + 4;
+    initial.cpu.blocks_left = 2;
+    let mut expected = initial.clone();
+    assert_eq!(expected.step(), None);
+    assert_eq!(expected.step(), None);
+    for backend in Backend::ALL {
+        let mut vm = machine(&initial, backend);
+        vm.translate(CODE_VA + 4, false).unwrap();
+        let c = run_budget(&mut vm);
+        compare(&expected, &c, vm.ram()).unwrap();
+        assert_eq!((c.reuse.denied, c.scause, c.time), (1, 12, 1));
+    }
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn fences_revalidate_the_last_word_but_ignore_the_next_block() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    for fence in [0x0000_100f, 0x1200_0073] {
+        for changed in [true, false] {
+            let mut main = [0x13; 2 + BLOCK_WORDS + 1];
+            main[0] = 0x0072_a023; // sw x7,0(x5)
+            main[1] = fence;
+            main[1 + BLOCK_WORDS] = 0x0010_0493; // addi x9,zero,1
+            let mut initial = platform(&main, &[SPIN]);
+            let target = CODE_VA + 8;
+            initial.cpu.x[5] = target + 4 * (BLOCK_WORDS as u32 - u32::from(changed));
+            initial.cpu.x[7] = 0x0020_0493; // addi x9,zero,2
+            initial.cpu.blocks_left = 2;
+            for backend in Backend::ALL {
+                let run = |cache| {
+                    let mut vm = with_cache(&initial, backend, cache);
+                    vm.translate(target, false).unwrap();
+                    vm.translate(CODE_VA, false).unwrap();
+                    (run_budget(&mut vm), vm.ram().to_vec(), vm.translations)
+                };
+                let (a, classic, _) = run(CacheMode::Classic);
+                let (b, reuse, translations) = run(CacheMode::Reuse);
+                assert_eq!(a.guest_state(), b.guest_state());
+                assert!(classic == reuse);
+                assert_eq!((b.time, b.x[9]), (2, 1 + u32::from(changed)));
+                assert_eq!(b.reuse.hits, u64::from(!changed));
+                assert_eq!(b.reuse.changed, u64::from(changed));
+                assert_eq!(translations, 2 + usize::from(changed));
+            }
+        }
+    }
 }
 
 // Every instruction in these tests ends a block. Compare both the
@@ -32,7 +174,7 @@ fn lockstep(initial: Reference, n: usize) -> Cpu {
     let mut result = initial.cpu;
     for backend in Backend::ALL {
         let mut r = initial.clone();
-        let mut vm = machine(&r, backend);
+        let mut vm = with_cache(&r, backend, CacheMode::Classic);
         for step in 0..n {
             assert_eq!(r.step(), None);
             vm.cpu().blocks_left = 1;
@@ -250,6 +392,9 @@ fn run_mmio(r: &Reference, backend: Backend) -> (Cpu, u64) {
     let mut devices = Devices::default();
     let mut disk = scratch();
     let mut vm = machine(r, backend);
+    // Force the first device instruction through a validated L2 hit.
+    vm.translate(CODE_VA, false).unwrap();
+    vm.translate(CODE_VA + 0x4000, false).unwrap();
     loop {
         match vm.enter().unwrap() {
             TRANSLATE => vm.translation_miss(false).unwrap(),
@@ -265,7 +410,10 @@ fn run_mmio(r: &Reference, backend: Backend) -> (Cpu, u64) {
                 *vm.cpu() = cpu;
                 vm.redispatch().unwrap();
             }
-            SBI => return (*vm.cpu(), devices.counts.mmio),
+            SBI => {
+                assert!(vm.cpu().reuse.hits > 0);
+                return (*vm.cpu(), devices.counts.mmio);
+            }
             port => panic!("unexpected exit {port:#x}"),
         }
     }

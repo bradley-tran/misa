@@ -146,7 +146,7 @@ fn boot(
             }
             TIMER_ENABLED if progress.stopped && !progress.enabled => {
                 if !progress.seen.iter().all(|v| *v)
-                    || !vm.sv32_fetch
+                    || vm.cpu().sv32_fetch == 0
                     || vm.cpu().satp & crate::sv32::MODE == 0
                 {
                     return Err("timer enabled before required Linux boot milestones".into());
@@ -174,15 +174,16 @@ fn run_one(
     backend: Backend,
     dir: &Path,
     mode: Mode,
+    cache: CacheMode,
     mut disk: Option<&mut File>,
     progress: &mut Progress,
 ) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut log = File::create(dir.join("serial.log")).map_err(|e| e.to_string())?;
     let mut info = File::create(dir.join("status.txt")).map_err(|e| e.to_string())?;
-    let mut vm = Machine::linux(backend, image.cpu, |ram| image.install(ram))?;
+    let mut vm = Machine::linux(backend, image.cpu, cache, |ram| image.install(ram))?;
     println!(
-        "--- {} ({} MiB) ---",
+        "--- {} ({} MiB, {cache:?}) ---",
         backend.name(),
         image.cpu.linux_ram >> 20
     );
@@ -221,9 +222,10 @@ fn run_one(
          blocks={blocks} idle_ticks={} timer_interrupts={}\n\
          mode={mode:?} stage={:?} shell_pid={} child_pid={} sleep_ticks={} sleep_irqs={}\n\
          disk={} reboot={} mmio={} external_interrupts={} reads={} writes={} read_bytes={} written_bytes={} flush_requests={} io_errors={}\n\
-         {} refills={} faults={} invalidations={}\n",
+         {} refills={} faults={} invalidations={}\n\
+         cache={cache:?} l2_probes={} l2_hits={} l2_source_mismatches={} l2_fetch_rejections={}\n",
         result.as_ref().err().map_or("PASS", String::as_str),
-        vm.sv32_fetch,
+        c.sv32_fetch != 0,
         progress.stopped,
         progress.enabled,
         c.pc,
@@ -257,7 +259,11 @@ fn run_one(
         vm.counters(),
         c.refills,
         c.faults,
-        c.invalidations
+        c.invalidations,
+        c.reuse.probes,
+        c.reuse.hits,
+        c.reuse.changed,
+        c.reuse.denied
     );
     info.write_all(status.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -283,6 +289,7 @@ pub(super) fn trial(
     dir: &Path,
     mode: Mode,
     seed: &Path,
+    cache: CacheMode,
 ) -> Result<Vec<measure::Sample>, String> {
     let mut samples = Vec::new();
     let mut file = if image.cpu.devices != 0 {
@@ -314,6 +321,7 @@ pub(super) fn trial(
             backend,
             &boot_dir,
             mode,
+            cache,
             file.as_mut(),
             &mut progress,
         )?;
@@ -332,12 +340,12 @@ pub fn run(options: Options<'_>) -> Result<(), String> {
     let image = Image::load(&bytes, options.mib, options.disk)?;
     let seed = Path::new(path).with_file_name("rootfs.ext2");
     if options.mode == Mode::Bench {
-        return measure::run(&image, &seed, options.quick);
+        return measure::run(&image, &seed, options.quick, options.compare_cache);
     }
     let mut errors = Vec::new();
     for &backend in options.backends {
         let dir = Path::new("target/misa-linux").join(backend.name());
-        if let Err(e) = trial(&image, backend, &dir, options.mode, &seed) {
+        if let Err(e) = trial(&image, backend, &dir, options.mode, &seed, CacheMode::Reuse) {
             errors.push(format!("{}: {e}", backend.name()));
         }
     }
@@ -379,7 +387,7 @@ mod tests {
         cpu.x[10] = b'.' as u32;
         cpu.x[16] = 2;
         cpu.x[17] = sbi::DBCN;
-        let mut vm = Machine::linux(Backend::Shadow, cpu, |ram| {
+        let mut vm = Machine::linux(Backend::Shadow, cpu, CacheMode::Reuse, |ram| {
             ram[..8].copy_from_slice(&[0x73, 0, 0, 0, 0x6f, 0, 0, 0]);
         })
         .unwrap();

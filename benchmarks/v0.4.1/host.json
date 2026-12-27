@@ -1,0 +1,18 @@
+{
+    "misa":  "0.4.1",
+    "started_utc":  "2026-12-27T00:35:08.8447037Z",
+    "cpu":  "AMD Ryzen 7 4800H with Radeon Graphics",
+    "windows_build":  "26300.10251",
+    "rustc":  "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "profile":  "release",
+    "ram_mib":  128,
+    "disk_mib":  32,
+    "memory_pages":  2048,
+    "memory_passes":  256,
+    "file_bytes":  1048576,
+    "compare_cache":  true,
+    "reuse_extra_bytes":  8388608,
+    "warmup_rounds":  1,
+    "measured_rounds":  11,
+    "quick":  false
+}

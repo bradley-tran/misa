@@ -1,8 +1,9 @@
 # Misa roadmap
 
 Misa boots a single-hart RV32 Linux system from a writable ext2 disk.
-The [latest measurements](benchmarks/v0.4.0/report.md) compare shadow paging
-and three software TLB sizes during Linux boot, memory access and disk I/O.
+The [latest measurements](benchmarks/v0.4.1/report.md) compare Linux boot,
+memory access and disk I/O with and without translated block reuse on
+shadow paging and three software TLB sizes.
 
 ## v0.1.0 — Working baseline
 
@@ -108,6 +109,20 @@ rounds with 128 MiB. Shadow paging reached the shell in a median 7.30 s
 and completed the shuffled 8 MiB workload in 62.1 ms. The three software
 TLBs took 7.65–7.68 s and 83.7–83.9 ms on the same host. The report also
 compares writing and syncing a 1 MiB file and reading it after reboot.
+
+## v0.4.1 — Faster Linux boot (complete)
+
+The [Linux dispatcher](src/runtime.rs) can recover a translated block inside
+WHP after a first-level miss. It checks fetch permissions in the current
+address space and compares every instruction with the saved words before
+executing the block. The [second-level cache](README.md#linux-translation-cache)
+uses 8 MiB outside guest RAM. Existing v0.4.0 images and disks work unchanged.
+
+The [paired benchmark](benchmarks/v0.4.1/report.md) measured a 92.1–92.8%
+reduction in median time to the BusyBox prompt across all four backends,
+exceeding the 20% target. Shadow went from 7.38 s to 582 ms. All 192
+boots passed, with matching guest state, block counts and device activity
+between configurations.
 
 ## Independent experiment — ARMv5TE register mapping
 

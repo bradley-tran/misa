@@ -21,7 +21,56 @@ pub const SHADOW_TABLES: usize = SHADOW_SIZE / PAGE;
 pub const SHADOW_SPAN: usize = PAGE / size_of::<u64>() * PAGE;
 pub const RAM: usize = SHADOW + SHADOW_SIZE;
 pub const RAM_SIZE: usize = 4 << 20;
-pub const VECTOR_COUNT: usize = 8;
+pub const VECTOR_COUNT: usize = 9;
+pub const BLOCK_WORDS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheMode {
+    Classic,
+    Reuse,
+}
+
+// Only the reuse configuration appends this region after guest RAM.
+// Offsets in the index are relative to their respective arenas, in bytes.
+pub const L2_SLOTS: usize = 1 << 16;
+pub const L2_INDEX: usize = L2_SLOTS * size_of::<CachedBlock>();
+pub const L2_SOURCE: usize = 1 << 20;
+pub const L2_CODE: usize = 6 << 20;
+pub const L2_SIZE: usize = L2_INDEX + L2_SOURCE + L2_CODE;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CachedBlock {
+    pub pc: u32,
+    pub code: u32,
+    pub source: u32,
+    pub words: u32, // zero is vacant, including at PC zero
+}
+
+impl CachedBlock {
+    pub fn slot(pc: u32) -> usize {
+        ((pc >> 2).wrapping_mul(0x9e37_79b9) >> 16) as usize
+    }
+
+    pub fn matches(&self, pc: u32) -> bool {
+        self.pc == pc
+            && pc & 3 == 0
+            && (1..=BLOCK_WORDS).contains(&(self.words as usize))
+            && pc as usize % PAGE + self.words as usize * 4 <= PAGE
+            && self.source & 3 == 0
+            && self.source as usize + self.words as usize * 4 <= L2_SOURCE
+            && (self.code as usize) < L2_CODE
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReuseCounts {
+    pub probes: u64,
+    pub hits: u64,
+    pub changed: u64,
+    pub denied: u64,
+}
 
 // One bit per x64 leaf table. The summary lets sparse and empty fences
 // skip whole groups of 64 tables. This state lives as long as the mappings.
@@ -119,6 +168,8 @@ impl Entry {
 }
 
 const _: () = {
+    assert!(size_of::<CachedBlock>() == 16);
+    assert!(L2_SIZE == 8 << 20);
     assert!(size_of::<Entry>() == 16);
     assert!(SLOT_SIZE == 16); // dispatch uses a scale of four on a byte PC
     assert!(DISPATCH_SLOTS.is_power_of_two());
@@ -196,6 +247,8 @@ pub struct Cpu {
     pub devices: u32,
     pub mmio_pa: u32,
     pub mmio_word: u32,
+    pub sv32_fetch: u32,
+    pub reuse: ReuseCounts,
 }
 
 impl Cpu {
@@ -249,6 +302,50 @@ pub const LEFT: usize = core::mem::offset_of!(Cpu, blocks_left);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_blocks_require_the_full_pc_and_bounded_offsets() {
+        assert!(!CachedBlock::default().matches(0));
+        let first = CachedBlock {
+            words: 1,
+            ..CachedBlock::default()
+        };
+        assert!(first.matches(0));
+        // A 16 KiB stride collides in L1 but need not collide in L2.
+        assert_ne!(CachedBlock::slot(0), CachedBlock::slot(0x4000));
+        let alias = (1..=1_000_000)
+            .map(|i| i * 4)
+            .find(|&pc| CachedBlock::slot(pc) == CachedBlock::slot(0))
+            .unwrap();
+        assert!(!first.matches(alias));
+        let last = CachedBlock {
+            pc: 0xffff_fffc,
+            code: L2_CODE as u32 - 1,
+            source: L2_SOURCE as u32 - 4,
+            words: 1,
+        };
+        assert!(last.matches(last.pc));
+        for invalid in [
+            CachedBlock { pc: 2, ..first },
+            CachedBlock { words: 65, ..first },
+            CachedBlock {
+                pc: 4092,
+                words: 2,
+                ..first
+            },
+            CachedBlock { source: 3, ..first },
+            CachedBlock {
+                source: L2_SOURCE as u32,
+                ..first
+            },
+            CachedBlock {
+                code: L2_CODE as u32,
+                ..first
+            },
+        ] {
+            assert!(!invalid.matches(invalid.pc));
+        }
+    }
 
     #[test]
     fn sparse_shadow_tables_are_drained_once() {

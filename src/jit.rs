@@ -128,6 +128,7 @@ fn decode(word: u32) -> Option<Instruction> {
 struct Block {
     bytes: Vec<u8>,
     misses: Vec<(usize, usize, bool)>,
+    words: usize,
 }
 
 impl Block {
@@ -277,7 +278,7 @@ impl Block {
         });
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    fn finish(mut self) -> (Vec<u8>, usize) {
         for (patch, resume, store) in std::mem::take(&mut self.misses) {
             let displacement = (self.bytes.len() - patch - 4) as u32;
             self.bytes[patch..patch + 4].copy_from_slice(&displacement.to_le_bytes());
@@ -288,7 +289,7 @@ impl Block {
             self.emit(&[0x48, 0x89, 0xc1, 0xe9]); // mov rcx,rax; jmp resume
             self.imm((resume as i32 - self.bytes.len() as i32 - 4) as u32);
         }
-        self.bytes
+        (self.bytes, self.words)
     }
 
     fn jump(&mut self) {
@@ -344,10 +345,17 @@ pub fn clear_prefix(backend: Backend) -> Vec<u8> {
     block.bytes
 }
 
-pub fn translate(mut pc: u32, words: &[u32], backend: Backend, profile: Profile) -> Vec<u8> {
+// Include the terminating word (even an illegal instruction) in the snapshot.
+pub fn translate(
+    mut pc: u32,
+    words: &[u32],
+    backend: Backend,
+    profile: Profile,
+) -> (Vec<u8>, usize) {
     use Instruction::*;
     let mut block = Block::default();
-    for &word in words.iter().take(64) {
+    for &word in words.iter().take(BLOCK_WORDS) {
+        block.words += 1;
         let rd = ((word >> 7) & 31) as u8;
         let rs1 = ((word >> 15) & 31) as u8;
         let rs2 = ((word >> 20) & 31) as u8;
@@ -532,10 +540,23 @@ mod tests {
         let reload = [0x0f, 0x20, 0xd8, 0x0f, 0x22, 0xd8];
         for backend in [Backend::Shadow, Backend::ShadowFull] {
             let prefix = clear_prefix(backend);
-            let code = translate(CODE_VA, &[0x1200_0073], backend, Profile::Builtin);
+            let (code, _) = translate(CODE_VA, &[0x1200_0073], backend, Profile::Builtin);
             assert!(code.starts_with(&prefix));
             assert!(code[prefix.len()..].starts_with(&reload));
             assert!(!prefix.windows(reload.len()).any(|w| w == reload));
+        }
+    }
+
+    #[test]
+    fn snapshot_includes_exactly_the_translated_words() {
+        let nop = 0x13;
+        for backend in Backend::ALL {
+            let count = |words: &[u32]| translate(CODE_VA, words, backend, Profile::Linux).1;
+            assert_eq!(count(&[nop; 70]), 64);
+            assert_eq!(count(&[nop; 3]), 3);
+            for end in [0x63, 0x6f, 0x67, 0x73, 0x100f, 0xffff_ffff] {
+                assert_eq!(count(&[nop, 0x0000_2003, end, nop]), 3);
+            }
         }
     }
 

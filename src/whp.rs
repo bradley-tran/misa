@@ -19,8 +19,14 @@ pub struct Vm {
 }
 
 impl Vm {
-    pub fn new(ram_bytes: usize) -> Result<Self, String> {
-        let size = RAM + ram_bytes;
+    pub fn new(ram_bytes: usize, cache: CacheMode) -> Result<Self, String> {
+        let end = RAM + ram_bytes;
+        let size = end
+            + if cache == CacheMode::Reuse {
+                L2_SIZE
+            } else {
+                0
+            };
         // One x64 page directory backs the runtime's direct mapping.
         assert!(size.is_multiple_of(2 << 20) && size <= 1 << 30);
         let mut present = 0u32;
@@ -69,13 +75,19 @@ impl Vm {
             }
             let rx = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagExecute;
             let rw = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite;
-            for (start, end, flags) in [
+            let mut ranges = vec![
                 (0, RUNTIME, rw),
                 (RUNTIME, DISPATCH_TABLE, rx),
                 (DISPATCH_TABLE, CODE_CACHE, rw),
                 (CODE_CACHE, SHADOW, rx),
-                (SHADOW, size, rw),
-            ] {
+                (SHADOW, end, rw),
+            ];
+            if cache == CacheMode::Reuse {
+                // Only the stopped VP's host can publish snapshots and code.
+                let code = end + L2_INDEX + L2_SOURCE;
+                ranges.extend([(end, code, WHvMapGpaRangeFlagRead), (code, size, rx)]);
+            }
+            for (start, end, flags) in ranges {
                 check(
                     "WHvMapGpaRange",
                     WHvMapGpaRange(

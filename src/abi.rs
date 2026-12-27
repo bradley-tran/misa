@@ -10,7 +10,10 @@ pub const STACK_TOP: usize = 0x1_0000;
 pub const RUNTIME: usize = STACK_TOP;
 pub const DISPATCH_TABLE: usize = 0x8_0000;
 pub const DISPATCH_SLOTS: usize = 4096;
-pub const SLOT_SIZE: usize = 16; // PC tag, padding, x64 entry address (zero if vacant)
+pub const SLOT_SIZE: usize = 16; // u64 key, x64 entry address (zero if vacant)
+pub fn dispatch_slot(key: u64) -> usize {
+    DISPATCH_TABLE + (key as usize / 4 % DISPATCH_SLOTS) * SLOT_SIZE
+}
 pub const TLB: usize = 0x9_0000;
 pub const TRACKER: usize = 0x9_4000;
 pub const CODE_CACHE: usize = 0x10_0000;
@@ -21,7 +24,47 @@ pub const SHADOW_TABLES: usize = SHADOW_SIZE / PAGE;
 pub const SHADOW_SPAN: usize = PAGE / size_of::<u64>() * PAGE;
 pub const RAM: usize = SHADOW + SHADOW_SIZE;
 pub const RAM_SIZE: usize = 4 << 20;
-pub const VECTOR_COUNT: usize = 9;
+// In the order exported by the freestanding runtime's vector table.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Vectors {
+    pub dispatch: u64,
+    pub handler: u64,
+    pub trap: u64,
+    pub soft_refill: u64,
+    pub full_handler: u64,
+    pub clear_shadow: u64,
+    pub instruction: u64,
+    pub linux_dispatch: u64,
+    pub reuse_dispatch: u64,
+    pub legacy_dispatch: u64,
+    pub native_dispatch: u64,
+    pub legacy_fault: u64,
+    pub native_fault: u64,
+    pub flat_refill: u64,
+    pub exit_trap: u64,
+}
+
+// Common prefix of an execution context. Guest registers and flags follow
+// at guest-defined offsets. The key includes any instruction-set mode bits.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Execution {
+    pub key: u64,
+    pub left: u32,
+    pub tlb_mask: u32,
+    pub refills: u32,
+    pub faults: u32,
+    pub fault_va: u32,
+    pub fault_kind: u32,
+    pub trap: u64,
+    pub refill: u64,
+    pub leave: u64,
+}
+
+pub const READ_FAULT: u32 = 1;
+pub const WRITE_FAULT: u32 = 2;
+pub const ALIGN_FAULT: u32 = 3;
 pub const BLOCK_WORDS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

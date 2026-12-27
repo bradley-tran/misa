@@ -4,10 +4,9 @@ use crate::{
     elf::Image,
     jit,
     sv32::{self, *},
-    whp::Vm,
+    whp::{self, Vm},
 };
 
-const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.exe"));
 pub const ROOT: usize = PAGE;
 pub const CODE_PT: usize = 2 * PAGE;
 pub const DATA_PT: usize = 3 * PAGE;
@@ -20,79 +19,32 @@ pub const DATA_VA: usize = 0x4000_0000;
 const HANDLER: [u32; 4] = [0x1410_22f3, 0x1420_2373, 0x1430_23f3, 0x0010_0073];
 const VECTOR_OFFSET: usize = PAGE - size_of_val(&HANDLER);
 
-fn put64(mem: &mut [u8], at: usize, value: u64) {
-    mem[at..at + 8].copy_from_slice(&value.to_le_bytes());
-}
-
 fn setup_x64(
     mem: &mut [u8],
     backend: Backend,
     linux: bool,
     cache: CacheMode,
 ) -> (u64, u64, u64, u64) {
-    mem[RUNTIME..RUNTIME + IMAGE.len()].copy_from_slice(IMAGE);
-    let vectors = env!("MISA_VECTORS").parse::<usize>().unwrap();
-    let [
-        dispatch,
-        handler,
-        trap,
-        soft_refill,
-        full_handler,
-        clear_shadow,
-        instruction,
-        linux_dispatch,
-        reuse_dispatch,
-    ]: [u64; VECTOR_COUNT] = std::array::from_fn(|i| {
-        let addr = vectors + i * 8;
-        u64::from_le_bytes(IMAGE[addr..addr + 8].try_into().unwrap())
-    });
-
-    // One PML4 entry. The first four PDPT entries cover 4 GiB of 4 KiB
-    // shadow pages. All leaves are absent until the first access.
-    put64(mem, 0x1000, 0x2003);
-    for i in 0..4 {
-        put64(mem, 0x2000 + 8 * i, (0x3000 + i * PAGE) as u64 | 3);
-    }
-    for i in 0..SHADOW_TABLES {
-        put64(mem, 0x3000 + 8 * i, (SHADOW + i * PAGE) as u64 | 3);
-    }
-    // 2 MiB pages directly map partition RAM above the RV32 window.
-    put64(mem, 0x2000 + 4 * 8, 0x7003);
-    for i in 0..mem.len() / (2 << 20) {
-        put64(mem, 0x7000 + 8 * i, ((i as u64) << 21) | 0x83);
-    }
-    put64(mem, GDT + 8, 0x00af_9b00_0000_ffff);
-    put64(mem, GDT + 16, 0x00cf_9300_0000_ffff);
-    // IDT vector 14, present 64-bit interrupt gate using CS=8.
+    let v = whp::vectors();
     let handler = if backend == Backend::ShadowFull {
-        full_handler
+        v.full_handler
     } else {
-        handler
+        v.handler
     };
-    let gate = IDT + 14 * 16;
-    put64(
-        mem,
-        gate,
-        (handler & 0xffff) | 0x8e00_0008_0000 | ((handler & 0xffff_0000) << 32),
-    );
-    put64(mem, gate + 8, handler >> 32);
+    whp::install_x64(mem, handler);
     let helper = if backend == Backend::Shadow {
-        clear_shadow
+        v.clear_shadow
     } else {
-        soft_refill
+        v.soft_refill
     };
-    (
-        if cache == CacheMode::Reuse {
-            reuse_dispatch
-        } else if linux {
-            linux_dispatch
-        } else {
-            dispatch
-        },
-        trap,
-        helper,
-        instruction,
-    )
+    let dispatch = if cache == CacheMode::Reuse {
+        v.reuse_dispatch
+    } else if linux {
+        v.linux_dispatch
+    } else {
+        v.dispatch
+    };
+    (dispatch, v.trap, helper, v.instruction)
 }
 
 fn ram(mem: &mut [u8]) -> &mut [u32] {
@@ -190,9 +142,7 @@ impl CodeCache {
             };
             self.source += bytes;
         }
-        let slot = DISPATCH_TABLE + ((pc as usize / 4) % DISPATCH_SLOTS) * SLOT_SIZE;
-        put64(mem, slot, pc as u64);
-        put64(mem, slot + 8, (HIGH + entry) as u64);
+        whp::publish(mem, pc.into(), (HIGH + entry) as u64);
         self.next += code.len();
     }
 }

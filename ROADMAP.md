@@ -1,7 +1,9 @@
 # Misa roadmap
 
-Misa boots a single-hart RV32 Linux system from a writable ext2 disk.
-The [latest measurements](benchmarks/v0.4.1/report.md) compare Linux boot,
+Misa boots a single-hart RV32 Linux system from a writable ext2 disk
+and runs built-in ARM-state traces. The [ARMv5TE plan](#armv5te-guest-support)
+starts with a freestanding ELF and works toward a persistent Linux shell.
+The [RV32 measurements](benchmarks/v0.4.1/report.md) compare Linux boot,
 memory access and disk I/O with and without translated block reuse on
 shadow paging and three software TLB sizes.
 
@@ -124,14 +126,89 @@ exceeding the 20% target. Shadow went from 7.38 s to 582 ms. All 192
 boots passed, with matching guest state, block counts and device activity
 between configurations.
 
-## Independent experiment — ARMv5TE register mapping
+## v0.5.0 — Independent experiment - ARMv5TE register mapping (complete)
 
-Use the v0.1.1 measurement harness to compare fixed ARM-to-x64
-register assignments with memory-backed guest registers on identical ARM
-instruction traces. Start with arithmetic, conditional execution and
-loads/stores. Account for the guest PC, flags and x64 registers reserved by
-the runtime.
+Run `cargo run --locked --release -- bench arm` to compare two memory-backed
+controls with four, six or eight pinned guest registers. The experimental
+[x64 backend](src/execution.rs) accepts 32-bit and 64-bit state fields
+and preserves bindings across dispatch. The [ARM frontend](src/arm.rs)
+owns instruction semantics, PC behavior and NZCV.
 
-**Done when** both strategies produce identical guest state and a report
-compares spills, generated code size and execution time. This experiment
-can proceed independently of Linux bring-up.
+The [report](benchmarks/arm-registers/report.md) compares generated code,
+spills and execution time. All 2,200 measured batches matched the reference
+interpreter. On shadow paging, four pinned registers reduced the dependent
+r0/r1 loop from 18.27 to 6.42 ns per iteration. Moving the same arithmetic
+to r4/r5 required the six-register plan to recover that gain. These results
+cover built-in ARM-state traces on flat RAM.
+
+## ARMv5TE guest support
+
+The milestones below are proposed. Keep register placement, helper calls,
+dispatch and state synchronization in the [x64 backend](src/execution.rs).
+Keep ARM instruction semantics, exception state and address translation in
+the guest implementation. Retain the tests for 64-bit keys and register
+values so a future AArch64 frontend can reuse the backend. The current
+32-bit memory window remains a separate constraint.
+
+### Next — Run a freestanding ARM ELF
+
+Load a static, little-endian [ARM ELF32 executable](https://github.com/ARM-software/abi-aa/blob/main/aaelf32/aaelf32.rst)
+with an ARM-state entry, immutable code and a guarded stack. Translate
+on demand across pages. Add the arithmetic, shifts, byte transfers,
+PC-relative loads, calls and returns needed by a compiled checksum
+fixture. Define a result convention and report the PC on a fault.
+
+**Done when** an ARM port of the [checksum fixture](tests/fixtures/checksum.rs)
+returns `0x6b5ad6ad` on shadow and TLB256. Check registers, flags, PC,
+faults and RAM against the [interpreter](src/arm/reference.rs) in
+single-instruction and cached-block runs, including a stack guard fault.
+
+### Parallel experiment — Profile-guided register selection
+
+Choose bindings from register use on a training set, then freeze the plan
+before running separate evaluation programs. Keep the [five existing
+variants](benchmarks/arm-registers/report.md) as controls.
+
+**Done when** a paired report compares execution time, code size and
+spills on unseen inputs with identical guest results. Use the compiled
+ELF workloads to check whether the trace results generalize before
+choosing a default. Guest bring-up can proceed independently.
+
+### Run mixed ARM and Thumb programs
+
+Extend the integer decoder and interpreter with Thumb, ARM/Thumb calls
+and returns, multiple-register transfers and the ARMv5TE DSP operations.
+Track execution state in the dispatch key and test saturation and the Q flag.
+
+**Done when** a mixed-state fixture enters from either instruction set,
+calls across a page boundary and returns the same result. Exercise the
+same address in both states and verify that a skipped conditional
+transfer leaves memory and its base register unchanged.
+
+### Deliver exceptions and translate guest addresses
+
+Choose a reference CPU and document its alignment and abort behavior.
+Add banked registers, saved status registers, exception entry and return,
+CP15 controls and an ARM page walker. Check subpage permissions before
+installing a 4 KiB shadow mapping. Use a checked path when permissions
+or physical mappings differ within that page.
+
+**Done when** a supervisor fixture enters user mode, repairs a data abort,
+retries the access and remaps executable code. Verify that a permitted
+access cannot grant access to a neighboring protected subpage. Compare
+both backends with an independent page walk.
+
+### Boot ARM Linux
+
+Select a board supported by the target kernel. Follow the [ARM Linux boot
+protocol](https://docs.kernel.org/arch/arm/booting.html) and model its
+serial port, interrupt controller and timer. Build a reproducible ARM
+kernel and static BusyBox initramfs. Reuse the existing block device
+and disk tests with a separate ARM root filesystem.
+
+1. **Console.** Capture the kernel banner, a translated kernel fetch
+   and a delivered timer interrupt.
+2. **Shell.** Reach BusyBox, start a child process, verify a file
+   digest, exercise timed sleep and shut down on both backends.
+3. **Persistence.** Reboot with a writable disk, verify that a saved
+   file survives and a RAM-only file disappears, then check clean shutdown.

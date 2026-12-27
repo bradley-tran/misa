@@ -96,6 +96,6 @@ fn main() {
     }
     assert!(dword(opt + 56) <= abi::DISPATCH_TABLE - abi::RUNTIME);
     let entry = dword(opt + 16);
-    assert!(entry + abi::VECTOR_COUNT * 8 <= image.len());
+    assert!(entry + size_of::<abi::Vectors>() <= image.len());
     println!("cargo:rustc-env=MISA_VECTORS={entry}");
 }

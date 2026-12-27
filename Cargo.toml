@@ -1,9 +1,9 @@
 [package]
 name = "misa"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 license-file = "LICENSE"
-description = "Experimental RV32 dynamic translation on Windows Hypervisor Platform"
+description = "Experimental RV32 and ARMv5TE dynamic translation on Windows Hypervisor Platform"
 
 [dependencies]
 object = { version = "0.39", default-features = false, features = ["read_core", "elf", "unaligned"] }

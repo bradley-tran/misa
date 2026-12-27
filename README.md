@@ -18,7 +18,10 @@ The [v0.4.0 report](benchmarks/v0.4.0/report.md) compares shadow paging and
 software TLBs during boot, userspace memory access and disk I/O.
 The [v0.1.3 measurements](benchmarks/v0.1.3/report.md) compare selective
 shadow clearing with the original 8 MiB clear and three software TLB sizes.
-The [roadmap](ROADMAP.md) covers Linux bring-up and the ARMv5TE experiment.
+The [ARMv5TE experiment](#compare-armv5te-register-mappings) measures how
+keeping guest registers in x64 registers affects translated loops.
+See the [roadmap](ROADMAP.md) for completed milestones and the
+[ARMv5TE guest plan](ROADMAP.md#armv5te-guest-support).
 
 ## Requirements
 
@@ -370,6 +373,33 @@ and the clear, fence, countdown and empty-return controls.
 Use `cargo run --release -- bench --quick` for a 30-case, three-round smoke
 run in `target/misa-bench/quick/`. See the [reference report](benchmarks/v0.1.3/report.md)
 for timing boundaries, units, noise handling and interpretation.
+
+## Compare ARMv5TE register mappings
+
+```powershell
+cargo run --locked --release -- bench arm --quick
+cargo run --locked --release -- bench arm
+```
+
+Misa runs [built-in ARM-state traces](src/arm/traces.rs) in WHP on shadow
+paging and the 256-entry software TLB. The legacy control uses the RV32
+register convention. The [experimental x64 ABI](src/execution.rs) uses
+a 64-bit dispatch key and a context with helper addresses. Compare its
+memory-backed variant with plans that keep r0–r3, r0–r5 or r0–r7 in x64
+registers across cached blocks. The RV32 runners retain their existing ABI.
+
+The full comparison uses 11 measured rounds of 65,536 loop iterations.
+The quick check uses three rounds of 4,096 iterations. Each case checks
+registers, PC, NZCV, exits, block counts, refills and all 4 MiB of RAM
+against an [independent interpreter](src/arm/reference.rs). Find
+`samples.csv`, `summary.csv` and `host.json` in `target/misa-bench/arm/`
+or its `quick/` subdirectory. The [report](benchmarks/arm-registers/report.md)
+explains the timing boundaries and how spill counts are derived.
+
+The [ARM translator](src/arm.rs) accepts only the encodings used by these
+traces, with immutable code and aligned word accesses to flat data RAM.
+ARM ELF loading, Thumb, privileged operation, an ARM MMU and AArch64
+execution remain outside the experiment.
 
 ## How the prototype works
 

@@ -9,9 +9,13 @@ mod reference;
 mod sv32;
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+mod arm;
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod bench;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod demo;
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+mod execution;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod machine;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
@@ -24,13 +28,17 @@ fn run() -> Result<(), String> {
        misa run|run-s <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa linux <Image> [--shell|--timer|--smoke] [--ram-only] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa linux <Image> --bench [--quick] [--compare-cache]
-       misa bench [--quick]";
+       misa bench [--quick]
+       misa bench arm [--quick]";
     let args: Vec<_> = std::env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let (command, selection) = match args.as_slice() {
         ["linux", options @ ..] => return linux::run(linux::Options::parse(options)?),
         ["bench"] => return bench::run(false),
         ["bench", "--quick"] => return bench::run(true),
+        ["bench", "arm"] => return arm::run(false),
+        ["bench", "arm", "--quick"] => return arm::run(true),
+        ["bench", ..] => return Err(USAGE.into()),
         ["-h" | "--help"] => {
             println!("{USAGE}");
             return Ok(());

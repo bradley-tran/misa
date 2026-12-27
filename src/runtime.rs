@@ -19,6 +19,7 @@ global_asm!(
     .globl vectors
 vectors:
     .quad dispatch, page_fault, trap, soft_refill, page_fault_full, clear_shadow, instruction, linux_dispatch, reuse_dispatch
+    .quad legacy_dispatch, native_dispatch, legacy_fault, native_fault, flat_refill, exit_trap
 trap:
     // Reached from the JIT, a redirected #PF, or a host fetch failure.
     // A data miss can instead request host MMIO. In both cases unwind
@@ -30,22 +31,30 @@ trap:
     add rsp, 32
     jmp r14
 
-    .macro lookup tick, slow
-    // R15 points to Cpu and R14 to this dispatcher for every JIT block.
-    mov eax, [r15 + {pc}]
+    .macro lookup tick, slow, key={pc}, budget={left}, wide=0
+    // R15 points to the context and R14 to this dispatcher for every block.
+    .if \wide
+    mov rax, [r15 + \key]
+    .else
+    mov eax, [r15 + \key]
     test al, 3
     jnz miss
+    .endif
     mov ecx, eax
     and ecx, {mask}
     mov rdx, {table}
     // (PC / 4 % slots) * 16. Entries are scoped to the current context.
     lea rdx, [rdx + rcx*4]
+    .if \wide
+    cmp [rdx], rax
+    .else
     cmp [rdx], eax
+    .endif
     jne \slow
     mov rdx, [rdx + 8]
     test rdx, rdx
     jz \slow
-    dec dword ptr [r15 + {left}]
+    dec dword ptr [r15 + \budget]
     .if \tick
     inc qword ptr [r15 + {time}]
     .endif
@@ -100,9 +109,30 @@ exhausted:
     out {budget}, al
     ud2
 
+    // Flat-memory experiments share the RV32 lookup sequence. The control
+    // uses the old register contract and word PC. Native keys include mode
+    // bits. Only RAX, RCX and RDX may be clobbered between cached blocks.
+legacy_dispatch:
+    cmp dword ptr [r15 + {exec_left}], 0
+    je exhausted
+    lookup 0, miss, {exec_key}, {exec_left}
+native_dispatch:
+    cmp dword ptr [r15 + {exec_left}], 0
+    je exit_budget
+    lookup 0, exit_miss, {exec_key}, {exec_left}, 1
+exit_budget:
+    mov edx, {budget}
+    jmp [r15 + {leave}]
+exit_miss:
+    mov edx, {translate}
+    jmp [r15 + {leave}]
+exit_trap:
+    mov edx, {trap_port}
+    jmp [r15 + {leave}]
+
     // Pick a specialized handler in the IDT at setup. Neither refill path
     // needs a run-time mode check for tracking.
-    .macro handle_page_fault target
+    .macro handle_page_fault target, indirect=0
     // The x64 exception frame including the error code is 48 bytes.
     // Preserve the volatile GPRs of the Win64 ABI. JIT code uses no SIMD.
     push rax
@@ -119,7 +149,13 @@ exhausted:
     add rsp, 40
     test eax, eax
     jz 2f
-    mov [rsp + 64], r13  // replace saved RIP with trap, past 7 GPRs and error code
+    // Replace saved RIP with trap, past 7 GPRs and error code.
+    .if \indirect
+    mov rax, [r15 + {exec_trap}]
+    mov [rsp + 64], rax
+    .else
+    mov [rsp + 64], r13
+    .endif
 2:
     pop r11
     pop r10
@@ -135,7 +171,16 @@ page_fault:
     handle_page_fault refill
 page_fault_full:
     handle_page_fault refill_full
+legacy_fault:
+    handle_page_fault flat_fault
+native_fault:
+    handle_page_fault flat_fault, 1
 "#,
+    exec_key = const core::mem::offset_of!(Execution, key),
+    exec_left = const core::mem::offset_of!(Execution, left),
+    exec_trap = const core::mem::offset_of!(Execution, trap),
+    leave = const core::mem::offset_of!(Execution, leave),
+    trap_port = const TRAP,
     pc = const PC,
     mask = const (DISPATCH_SLOTS - 1) * 4,
     table = const HIGH + DISPATCH_TABLE,
@@ -152,6 +197,56 @@ page_fault_full:
 fn stop<const PORT: u8>() -> ! {
     // SAFETY: a WHP I/O exit is terminal for this invocation.
     unsafe { asm!("out {port}, al", "ud2", port = const PORT, options(noreturn)) }
+}
+
+// Fixed, identity-mapped data RAM for translation experiments. No guest
+// page tables, devices or guest-specific exception delivery are involved.
+fn flat_access(va: u32, store: bool, shadow: bool) -> Option<u32> {
+    // SAFETY: the flat-memory VP has sole access to its execution prefix.
+    let ctx = unsafe { &mut *((HIGH + STATE) as *mut Execution) };
+    if shadow != (ctx.tlb_mask == 0) {
+        stop::<BUG>();
+    }
+    ctx.faults += u32::from(shadow);
+    if va as usize >= RAM_SIZE {
+        ctx.fault_va = va;
+        ctx.fault_kind = if store { WRITE_FAULT } else { READ_FAULT };
+        return None;
+    }
+    ctx.refills += 1;
+    Some(ctx.tlb_mask)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn flat_fault(address: u64, error: u64) -> u32 {
+    if address > u32::MAX as u64 || error & !2 != 0 {
+        stop::<BUG>();
+    }
+    if flat_access(address as u32, error != 0, true).is_none() {
+        return 1;
+    }
+    let page = address as usize / PAGE;
+    let pte = (1u64 << 63) | (RAM + page * PAGE) as u64 | 3;
+    // SAFETY: the address is in flat RAM and each VP owns its shadow table.
+    unsafe {
+        ((HIGH + SHADOW) as *mut u64).add(page).write_volatile(pte);
+        asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn flat_refill(va: u32, store: u32) -> u64 {
+    let Some(mask) = flat_access(va, store != 0, false) else {
+        return 0;
+    };
+    let index = ((va >> 12) & mask) as usize;
+    if index >= Backend::Tlb1024.entries() {
+        stop::<BUG>();
+    }
+    // SAFETY: a bounded index within the VP's private software TLB.
+    unsafe { ((HIGH + TLB) as *mut Entry).add(index).write(Entry::new(va, va as usize, true)) };
+    (HIGH + RAM + va as usize) as u64
 }
 
 #[unsafe(no_mangle)]
@@ -192,7 +287,7 @@ extern "C" fn reuse_block() -> u32 {
         }
     }
     let target = index + L2_INDEX + L2_SOURCE + block.code as usize;
-    let slot = HIGH + DISPATCH_TABLE + (pc as usize / 4 % DISPATCH_SLOTS) * SLOT_SIZE;
+    let slot = HIGH + dispatch_slot(pc.into());
     // SAFETY: the L1 mapping contains DISPATCH_SLOTS aligned pairs of qwords.
     unsafe { (slot as *mut [u64; 2]).write([pc as u64, target as u64]) };
     cpu.reuse.hits += 1;

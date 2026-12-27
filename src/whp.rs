@@ -4,6 +4,61 @@ use crate::abi::*;
 use std::{mem::size_of_val, ptr, slice};
 use windows_sys::Win32::System::{Hypervisor::*, Memory::*};
 
+const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.exe"));
+
+fn put64(mem: &mut [u8], at: usize, value: u64) {
+    mem[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+pub(crate) fn vectors() -> Vectors {
+    let vectors = env!("MISA_VECTORS").parse::<usize>().unwrap();
+    // SAFETY: the build checks this range. Vectors consists entirely of
+    // little-endian u64s and the embedded image need not be aligned.
+    unsafe {
+        IMAGE
+            .as_ptr()
+            .add(vectors)
+            .cast::<Vectors>()
+            .read_unaligned()
+    }
+}
+
+pub(crate) fn install_x64(mem: &mut [u8], handler: u64) {
+    mem[RUNTIME..RUNTIME + IMAGE.len()].copy_from_slice(IMAGE);
+
+    // One PML4 entry. The first four PDPT entries cover 4 GiB of 4 KiB
+    // shadow pages. All leaves are absent until the first access.
+    put64(mem, 0x1000, 0x2003);
+    for i in 0..4 {
+        put64(mem, 0x2000 + 8 * i, (0x3000 + i * PAGE) as u64 | 3);
+    }
+    for i in 0..SHADOW_TABLES {
+        put64(mem, 0x3000 + 8 * i, (SHADOW + i * PAGE) as u64 | 3);
+    }
+    // 2 MiB pages directly map partition RAM above the guest window.
+    put64(mem, 0x2000 + 4 * 8, 0x7003);
+    for i in 0..mem.len() / (2 << 20) {
+        put64(mem, 0x7000 + 8 * i, ((i as u64) << 21) | 0x83);
+    }
+    put64(mem, GDT + 8, 0x00af_9b00_0000_ffff);
+    put64(mem, GDT + 16, 0x00cf_9300_0000_ffff);
+    // IDT vector 14, present 64-bit interrupt gate using CS=8.
+    let gate = IDT + 14 * 16;
+    put64(
+        mem,
+        gate,
+        (handler & 0xffff) | 0x8e00_0008_0000 | ((handler & 0xffff_0000) << 32),
+    );
+    put64(mem, gate + 8, handler >> 32);
+}
+
+/// Publish one complete L1 entry while the virtual processor is stopped.
+pub(crate) fn publish(mem: &mut [u8], key: u64, target: u64) {
+    let slot = dispatch_slot(key);
+    put64(mem, slot, key);
+    put64(mem, slot + 8, target);
+}
+
 fn check(name: &str, hr: i32) -> Result<(), String> {
     if hr < 0 {
         return Err(format!("{name} failed with HRESULT {hr:#010x}"));

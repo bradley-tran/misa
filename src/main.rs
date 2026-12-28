@@ -11,6 +11,9 @@ mod sv32;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod arm;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+#[allow(dead_code)] // also compiled into the freestanding runtime
+mod arm_system;
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod bench;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod demo;
@@ -26,8 +29,8 @@ fn run() -> Result<(), String> {
     const USAGE: &str =
         "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa run <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]
-           ARM ELF supports shadow, tlb256 or all
-       misa run-s <rv32.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]
+       misa run-s <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]
+           ARM ELF supports shadow, tlb256 or all for both commands
        misa linux <Image> [--shell|--timer|--smoke] [--ram-only] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa linux <Image> --bench [--quick] [--compare-cache]
        misa bench [--quick]
@@ -80,10 +83,7 @@ fn backends(name: &str) -> Result<&'static [abi::Backend], String> {
 fn run_elf(path: &str, backends: &[abi::Backend], supervisor: bool) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     if elf::is_arm(&bytes).map_err(|e| format!("{path}: {e}"))? {
-        if supervisor {
-            return Err("run-s requires an RV32 executable, use run for ARM".into());
-        }
-        return arm::run_elf(&bytes, backends).map_err(|e| format!("{path}: {e}"));
+        return arm::run_elf(&bytes, backends, supervisor).map_err(|e| format!("{path}: {e}"));
     }
     let image = if supervisor {
         elf::Image::load_supervisor(&bytes)

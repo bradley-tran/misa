@@ -45,6 +45,17 @@ impl Binding {
 pub struct Plan {
     legacy: bool,
     bindings: Vec<Binding>,
+    runtime: Option<Services>,
+}
+
+/// Optional partition entry points supplied by a guest with its own MMU
+/// and resumable exceptions. All addresses refer to the embedded image.
+pub struct Services {
+    pub dispatch: u64,
+    pub handler: u64,
+    pub refill: u64,
+    pub trap: u64,
+    pub instruction: u64,
 }
 
 impl Plan {
@@ -73,7 +84,42 @@ impl Plan {
             }
             bindings.push(Binding { field, host });
         }
-        Self { legacy, bindings }
+        Self {
+            legacy,
+            bindings,
+            runtime: None,
+        }
+    }
+
+    pub fn with_services(mut self, services: Services) -> Self {
+        assert!(!self.legacy);
+        self.runtime = Some(services);
+        self
+    }
+
+    pub fn managed(&self) -> bool {
+        self.runtime.is_some()
+    }
+
+    // Unlike a refill, an architectural helper can change every binding.
+    // Return through the entry contract even after a bank switch.
+    fn helper(&self, code: &mut Code, address: u64) {
+        self.sync(code, false, false);
+        code.emit(&[0x48, 0xb8]); // movabs rax,address
+        code.emit(&address.to_le_bytes());
+        code.emit(&[0x48, 0x83, 0xec, 32, 0xff, 0xd0, 0x48, 0x83, 0xc4, 32]);
+        self.sync(code, true, false);
+    }
+
+    pub fn instruction(&self, code: &mut Code, word: u32) {
+        code.emit(&[0xb9]); // mov ecx,word
+        code.imm(word);
+        self.helper(code, self.runtime.as_ref().unwrap().instruction);
+        code.emit(&[0x85, 0xc0]);
+        let resume = code.jcc(4);
+        code.stop(RESULT);
+        code.patch(resume);
+        code.dispatch();
     }
 
     fn host(&self, field: Field) -> Option<u8> {
@@ -119,6 +165,14 @@ impl Plan {
         self.sync(&mut leave, false, false);
         leave.emit(&[0xee, 0x0f, 0x0b]); // out dx,al; ud2
         (enter, leave)
+    }
+
+    pub fn exception(&self, code: &mut Code) {
+        if self.managed() {
+            self.trap(code);
+        } else {
+            code.stop(TRAP);
+        }
     }
 
     fn trap(&self, code: &mut Code) {
@@ -229,8 +283,12 @@ impl Code {
     }
 
     pub fn put32(&mut self, offset: usize, n: u32) {
-        assert!(offset < 128);
-        self.emit(&[0x41, 0xc7, 0x47, offset as u8]);
+        if offset < 128 {
+            self.emit(&[0x41, 0xc7, 0x47, offset as u8]);
+        } else {
+            self.emit(&[0x41, 0xc7, 0x87]);
+            self.imm(offset.try_into().unwrap());
+        }
         self.imm(n);
     }
 
@@ -293,7 +351,10 @@ impl FlatVm {
     ) -> Result<Self, String> {
         let mut vm = Vm::new(RAM_SIZE, CacheMode::Classic)?;
         let v = whp::vectors();
-        let (dispatch, handler, refill) = if let Some(perms) = permissions {
+        let (dispatch, handler, refill) = if let Some(runtime) = &plan.runtime {
+            assert!(permissions.is_none());
+            (runtime.dispatch, runtime.handler, runtime.refill)
+        } else if let Some(perms) = permissions {
             vm.memory()[FLAT_PERMS..FLAT_PERMS + FLAT_PAGES].copy_from_slice(perms);
             (v.native_dispatch, v.mapped_fault, v.mapped_refill)
         } else if plan.legacy {
@@ -321,6 +382,14 @@ impl FlatVm {
         }
         let entry = append(&enter)?;
         let leave = append(&leave)?;
+        let trap = if let Some(runtime) = &plan.runtime {
+            let mut stub = Code::default();
+            plan.helper(&mut stub, runtime.trap);
+            stub.dispatch();
+            append(&stub)?
+        } else {
+            v.exit_trap
+        };
         for (key, target) in targets {
             if plan.legacy && (key > u32::MAX as u64 || key & 3 != 0) {
                 return Err("legacy dispatcher requires word-aligned 32-bit PCs".into());
@@ -331,7 +400,7 @@ impl FlatVm {
             }
             whp::publish(mem, key, target);
         }
-        vm.start(dispatch, v.exit_trap, refill, 0)?;
+        vm.start(dispatch, trap, refill, 0)?;
         let mut machine = Self {
             vm,
             entry,
@@ -342,7 +411,7 @@ impl FlatVm {
         };
         *machine.context() = Execution {
             tlb_mask: backend.entries().saturating_sub(1) as u32,
-            trap: v.exit_trap,
+            trap,
             refill,
             leave,
             ..Default::default()
@@ -379,8 +448,13 @@ impl FlatVm {
         unsafe { &mut *self.vm.memory().as_mut_ptr().add(STATE).cast() }
     }
 
+    #[cfg(test)]
     pub fn guest(&mut self) -> &mut [u8] {
-        &mut self.vm.memory()[STATE + size_of::<Execution>()..STATE + PAGE]
+        &mut self.context_page()[size_of::<Execution>()..]
+    }
+
+    pub fn context_page(&mut self) -> &mut [u8] {
+        &mut self.vm.memory()[STATE..STATE + PAGE]
     }
 
     pub fn ram(&mut self) -> &mut [u8] {

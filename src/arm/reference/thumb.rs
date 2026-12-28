@@ -30,7 +30,7 @@ impl Expected {
         self.instructions += 1;
         let invalid = Stop::Instruction(h.into());
         let pc = self.pc;
-        let mut next = pc + 2;
+        let mut next = pc.wrapping_add(2);
         let rd = (h & 7) as usize;
         let rn = (h >> 3 & 7) as usize;
         let x = (h >> 6 & 7) as usize;
@@ -64,7 +64,7 @@ impl Expected {
                 }
                 next = self.exchange(r[rm])?;
                 if h & 128 != 0 {
-                    self.cpu.r[14] = (pc + 2) | 1;
+                    self.cpu.r[14] = pc.wrapping_add(2) | 1;
                 }
             }
             8 if (4..=6).contains(&dest) => {
@@ -81,7 +81,13 @@ impl Expected {
                     _ => self.cpu.r[left] = r[right],
                 }
             }
-            9 => self.access(perms, ((pc + 4) & !3) + imm * 4, true, false, dest)?,
+            9 => self.access(
+                perms,
+                (pc.wrapping_add(4) & !3).wrapping_add(imm * 4),
+                true,
+                false,
+                dest,
+            )?,
             10 | 11 => {
                 let (load, byte) = match h >> 9 & 7 {
                     0 => (false, false),
@@ -119,23 +125,28 @@ impl Expected {
                 14 => return Err(invalid),
                 cond if passes(&self.cpu, cond.into()) => {
                     let delta = (imm as i32 ^ 128) - 128;
-                    next = (pc + 4).wrapping_add_signed(delta * 2);
+                    next = pc.wrapping_add(4).wrapping_add_signed(delta * 2);
                 }
                 _ => {}
             },
             28 => {
                 let delta = i32::from((h & 2047) ^ 1024) - 1024;
-                next = (pc + 4).wrapping_add_signed(delta * 2);
+                next = pc.wrapping_add(4).wrapping_add_signed(delta * 2);
             }
             30 => {
-                let index = next as usize;
-                if index >= self.ram.len() || perms[index / PAGE] & FLAT_X == 0 {
-                    return Err(Stop::Fetch);
-                }
+                let index = if self.system.is_some() {
+                    self.supervisor_fetch(next)?
+                } else {
+                    let index = next as usize;
+                    if index >= self.ram.len() || perms[index / PAGE] & FLAT_X == 0 {
+                        return Err(Stop::Fetch);
+                    }
+                    index
+                };
                 let second = u16::from_le_bytes(self.ram[index..index + 2].try_into().unwrap());
                 let delta =
                     (i32::from((h & 2047) ^ 1024) - 1024) * 4096 + i32::from(second & 2047) * 2;
-                next = (pc + 4).wrapping_add_signed(delta);
+                next = pc.wrapping_add(4).wrapping_add_signed(delta);
                 match second >> 11 {
                     31 => {}
                     29 if second & 1 == 0 => {
@@ -144,7 +155,7 @@ impl Expected {
                     }
                     _ => return Err(Stop::Instruction(u32::from(h) << 16 | u32::from(second))),
                 }
-                self.cpu.r[14] = (pc + 4) | 1;
+                self.cpu.r[14] = pc.wrapping_add(4) | 1;
             }
             _ => return Err(invalid),
         }

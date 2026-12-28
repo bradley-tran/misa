@@ -13,6 +13,9 @@ fn run(command: &mut Command) {
 fn main() {
     for file in [
         "src/runtime.rs",
+        "src/runtime/arm.rs",
+        "src/arm_system.rs",
+        "src/arm_system/mmu.rs",
         "src/abi.rs",
         "src/sv32.rs",
         "src/guest.rs",

@@ -168,7 +168,7 @@ fn transfer(code: &mut Code, plan: &Plan, backend: Backend, pc: u32, w: u32) -> 
     plan.key32(code, pc);
     if rn == 15 {
         code.emit(&[0xb9]);
-        code.imm(pc + 8);
+        code.imm(pc.wrapping_add(8));
     } else {
         plan.read(code, Cx, reg(rn));
     }
@@ -206,7 +206,9 @@ fn access(code: &mut Code, plan: &Plan, backend: Backend, rd: usize, store: bool
     if store {
         plan.read(code, Ax, reg(rd));
     }
-    if backend.is_shadow() {
+    // Supervisor shadow faults can replace the zero-extended guest
+    // address in RCX with a checked high pointer for this access alone.
+    if backend.is_shadow() && !plan.managed() {
         code.emit(&[0x67]);
     }
     match (store, byte) {
@@ -228,13 +230,13 @@ fn link(code: &mut Code, plan: &Plan, return_key: u32) {
 
 // The code pointer in EAX is already a dispatch key. Only low bits 10
 // would select ARM at a non-word-aligned address.
-fn exchange(code: &mut Code) {
+fn exchange(code: &mut Code, plan: &Plan) {
     code.emit(&[0xa8, 1]); // test al,1
     let thumb = code.jcc(5);
     code.emit(&[0xa8, 2]);
     let arm = code.jcc(4);
     code.fault(Ax, TARGET_FAULT);
-    code.stop(TRAP);
+    plan.exception(code);
     code.patch(thumb);
     code.patch(arm);
     code.key_from_ax();
@@ -243,10 +245,14 @@ fn exchange(code: &mut Code) {
 fn branch_register(code: &mut Code, plan: &Plan, key: u32, rm: usize, call: bool) {
     plan.key32(code, key);
     plan.read(code, Ax, reg(rm));
-    exchange(code);
+    exchange(code, plan);
     if call {
         // BLX LR must branch to the old LR.
-        link(code, plan, key + if key & 1 == 0 { 4 } else { 2 });
+        link(
+            code,
+            plan,
+            key.wrapping_add(if key & 1 == 0 { 4 } else { 2 }),
+        );
     }
     code.dispatch();
 }
@@ -301,12 +307,17 @@ fn multiple(code: &mut Code, plan: &Plan, backend: Backend, key: u32, op: Multip
     // A load can replace Rn before the last word. Save the original outside
     // architectural state so it survives a refill, even with all pins in use.
     let mut base = reg(rn);
-    if load && in_list && list >> (rn + 1) != 0 {
+    let overlap = load && in_list && list >> (rn + 1) != 0;
+    // Under the base-restored abort model delay the load into Rn until
+    // all later words succeed. Freestanding guests keep partial loads.
+    let delay = overlap && plan.managed();
+    let temp = Field {
+        offset: offset_of!(Context, scratch),
+        width: Width::W32,
+    };
+    if overlap && !delay {
         plan.read(code, Ax, base);
-        base = Field {
-            offset: size_of::<Execution>() + size_of::<State>(),
-            width: Width::W32,
-        };
+        base = temp;
         plan.write(code, base, Ax);
     }
     for rd in 0..16 {
@@ -317,11 +328,20 @@ fn multiple(code: &mut Code, plan: &Plan, backend: Backend, key: u32, op: Multip
         if offset != 0 {
             code.emit(&[0x83, 0xc1, offset as u8]);
         }
-        access(code, plan, backend, rd, !load, false);
+        if delay && rd == rn {
+            access(code, plan, backend, 15, false, false);
+            plan.write(code, temp, Ax);
+        } else {
+            access(code, plan, backend, rd, !load, false);
+        }
         if rd == 15 {
-            exchange(code);
+            exchange(code, plan);
         }
         offset += 4;
+    }
+    if delay {
+        plan.read(code, Ax, temp);
+        plan.write(code, reg(rn), Ax);
     }
     if writeback {
         plan.read(code, Ax, base);
@@ -337,7 +357,7 @@ fn multiple(code: &mut Code, plan: &Plan, backend: Backend, key: u32, op: Multip
 fn fault(code: &mut Code, plan: &Plan, key: u32, kind: u32) {
     plan.key32(code, key);
     code.put32(offset_of!(Execution, fault_kind), kind);
-    code.stop(TRAP);
+    plan.exception(code);
 }
 
 pub(super) fn block(
@@ -351,7 +371,7 @@ pub(super) fn block(
     let mut code = Code::default();
     for (i, &word) in words.iter().enumerate() {
         let pc = start + 4 * i as u32;
-        let next = pc + 4;
+        let next = pc.wrapping_add(4);
         let cond = word >> 28;
         let skip = predicate(&mut code, cond);
         let w = word & 0x0fff_ffff;
@@ -360,13 +380,18 @@ pub(super) fn block(
             _ if !trace && cond == 15 && w >> 25 == 5 => {
                 // BLX immediate uses bit 24 as target bit 1.
                 let delta = ((word << 8) as i32) >> 6;
-                let target = (pc + 8).wrapping_add_signed(delta) | ((w >> 23) & 2) | 1;
+                let target = pc.wrapping_add(8).wrapping_add_signed(delta) | ((w >> 23) & 2) | 1;
                 link(&mut code, plan, next);
                 plan.key32(&mut code, target);
                 code.dispatch();
                 true
             }
             _ if cond == 15 => false,
+            _ if plan.managed() && crate::arm_system::system_instruction(w) => {
+                plan.key32(&mut code, pc);
+                plan.instruction(&mut code, w);
+                true
+            }
             _ if trace && word == STOP => {
                 plan.key32(&mut code, pc);
                 code.stop(BREAK);
@@ -377,7 +402,7 @@ pub(super) fn block(
                     link(&mut code, plan, next);
                 }
                 let delta = ((word << 8) as i32) >> 6;
-                plan.key32(&mut code, (pc + 8).wrapping_add_signed(delta));
+                plan.key32(&mut code, pc.wrapping_add(8).wrapping_add_signed(delta));
                 code.dispatch();
                 true
             }

@@ -7,12 +7,13 @@ non-native Linux distributions on Windows.
 Misa boots [RV32 Linux into a persistent BusyBox shell](#boot-linux) and
 runs freestanding RV32IMA and [ARMv5TE](#run-an-arm-program) programs.
 ARM programs can mix ARM and Thumb functions and use ARMv5TE DSP arithmetic.
-`misa run` detects the architecture from the ELF header. The RV32
-[`misa run-s`](#run-a-supervisor-program) command also lets the guest
-manage page tables, run user code and handle exceptions.
+`misa run` and [`misa run-s`](#run-a-supervisor-program) detect the architecture
+from the ELF header. Supervisor programs on [RV32](#supervisor-guest-contract)
+and [ARM](#arm-supervisor-guest-contract) can manage page tables, run user
+code and handle exceptions.
 Misa translates guest instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
-whether the x64 MMU can accelerate RISC-V Sv32 data accesses.
+whether the x64 MMU can accelerate RISC-V Sv32 and ARMv5TE data accesses.
 
 The [v0.4.1 measurements](benchmarks/v0.4.1/report.md) compare Linux
 with and without translated block reuse on all four public backends.
@@ -393,11 +394,17 @@ product. `SMLAxy` and `SMLAWy` wrap the sum to 32 bits and set Q on
 signed overflow. `SMLALxy` wraps at 64 bits and leaves Q unchanged.
 DSP operands exclude PC and long accumulators require distinct registers.
 
-Once set, Q stays set for the rest of the run, including across ARM/Thumb
-calls. Misa checks Q internally. Guest status-register access (`MRS` and
-`MSR`), Thumb-2, privileged execution and AArch64 remain outside this subset.
+Under `run`, Q stays set for the rest of the run, including across ARM/Thumb
+calls. Use [`run-s`](#arm-supervisor-guest-contract) for status-register
+access and privileged execution. Thumb-2 and AArch64 remain unsupported.
 
 ## Run a supervisor program
+
+Use `run-s` with either an [ARM](#arm-supervisor-guest-contract) or an
+RV32 supervisor ELF. Both examples report 43 on success and `0xffffffff`
+if a guest-side check fails.
+
+### RV32 example
 
 ```powershell
 cargo run --release -- run-s tests/fixtures/supervisor.elf --backend all
@@ -409,8 +416,7 @@ enters U-mode at `0x40000000` in each. The first program computes 10 + 1.
 The second faults on its load at `0x40000004`. The supervisor maps the
 missing data page, issues `SFENCE.VMA` and uses `SRET` to retry that load.
 The program computes 40 + 2, patches its addition through a writable alias,
-executes `FENCE.I` and repeats the calculation with 3. The fixture reports
-`0xffffffff` if a guest-side check fails.
+executes `FENCE.I` and repeats the calculation with 3.
 
 ### Supervisor guest contract
 
@@ -437,9 +443,98 @@ executes `FENCE.I` and repeats the calculation with 3. The fixture reports
   `ECALL`. U-mode calls always trap with cause 8. Other S-mode calls
   trap with cause 9.
 
+### ARM example
+
+```powershell
+cargo run --locked --release -- run-s tests/fixtures/arm-supervisor.elf --backend all
+```
+
+Expect `result = 0x0000002b` on shadow and TLB256. The
+[ARM fixture](tests/fixtures/arm-supervisor.S) enters User mode at
+`0x40000000`. It reads 1 from the first 1 KiB of a page. Reading the next
+quarter raises a data abort. The handler verifies the address, domain,
+fault status and return address, repairs the permissions and retries the
+load. The user program now reads 40, adds 1 and calls the supervisor.
+
+The supervisor maps different code at the same virtual PC. It adds 1 again
+to reach 42. Finally, the supervisor patches a function through a writable
+alias, invalidates the instruction cache and calls it again to obtain 43.
+Both calls run in SVC mode without an intervening exception.
+
+### ARM supervisor guest contract
+
+The reference CPU is the [ARM926EJ-S](https://documentation-service.arm.com/static/5e8e3d1088295d1e18d3a9b2).
+The supervisor profile adds synchronous exceptions and an MMU to the
+[ARM and Thumb instruction subset](#arm-guest-contract).
+
+- Use static little-endian ARM ELF32 EABI5. Link each nonempty `PT_LOAD`
+  with equal virtual and physical addresses in the low 4 MiB. Disjoint
+  segments can share a page and RWX is allowed. The entry must be a
+  word-aligned ARM instruction in executable file data.
+- Start in ARM state with `CPSR = 0xd3` (SVC, IRQ and FIQ masked), low
+  vectors and the MMU off. Registers other than PC, register banks and RAM
+  start at zero before segment data is copied. The guest supplies its
+  stacks, exception vectors and page tables. All RAM is initially RWX.
+- Only SVC mode can report `r0` through `SVC #0` with `r7 = 0x4d495341`.
+  Every other service call enters the SVC vector, including a matching call
+  from User mode. The 100,000-block limit includes failed instruction fetches.
+- The [CPU model](src/arm_system.rs) implements User, System, SVC, Abort,
+  Undefined, IRQ and FIQ banks. ARM-state `MRS` and `MSR` access CPSR and
+  the current exception mode's SPSR. User writes affect NZCVQ only.
+  IRQ and FIQ delivery, Jazelle and board devices are outside this profile.
+
+Handlers enter ARM state with IRQ masked. They save the previous CPSR in
+SPSR and return with the saved flags, mode and instruction set. Vector
+offsets are relative to zero or `0xffff0000` according to CP15 c1.V.
+
+| Exception | Offset | Saved LR | Typical return |
+| --- | --- | --- | --- |
+| Unsupported instruction or illegal CP15 access | `0x04` | Next instruction | `MOVS pc,lr` |
+| Service call | `0x08` | Next instruction | `MOVS pc,lr` |
+| Prefetch abort | `0x0c` | Faulting PC + 4 | `SUBS pc,lr,#4` |
+| Data abort | `0x10` | Faulting PC + 8 | `SUBS pc,lr,#8` |
+
+Word alignment checks stay enabled, even with the MMU off. The
+[base-restored abort model](https://documentation-service.arm.com/static/5f8dacc8f86e16515cdb865a#page=61)
+preserves the original base register if a multi-register transfer aborts.
+Other completed transfers remain visible. A split Thumb call faults at
+its first halfword and leaves the caller's LR unchanged.
+
+#### ARM address translation and maintenance
+
+Use ARM-state `MRC` and `MCR` with p15, `opc1 = 0` and r0–r14.
+Unsupported operations enter the Undefined vector.
+
+| CP15 register | Supported operation |
+| --- | --- |
+| c0 | Read CPU ID `0x41069265` |
+| c1 | Control MMU enable, S/R protection and high vectors. A stays set |
+| c2, c3 | Set the 16 KiB-aligned translation table base and domain access control |
+| c5, c6 | Read/write data and instruction fault status (c5, `opc2 = 0` or `1`) and data fault address (c6). Prefetch aborts leave c6 unchanged |
+| c7 | Invalidate instructions with `c7,c5,0` or `c7,c5,1`, invalidate both caches with `c7,c7,0`, drain writes with `c7,c10,4` |
+| c8 | Invalidate the TLB with CRm c5, c6 or c7 and `opc2 = 0` (all) or `1` (by address) |
+
+The [walker](src/arm_system/mmu.rs) supports 1 MiB sections, coarse and
+fine tables, 64 KiB large pages, 4 KiB small pages and fine-table 1 KiB
+tiny pages. Client domains check AP bits, including 16 KiB and 1 KiB
+subpages. Manager domains bypass AP checks. Instruction fetch uses read
+permission. Out-of-RAM table walks and physical accesses raise external aborts.
+
+Invalidate the TLB after changing descriptors and the instruction cache
+after patching code. Address-specific operations conservatively invalidate
+all entries. The [partition runtime](src/runtime/arm.rs) also invalidates
+code and data mappings on translation-context or mode changes. Physical
+cache timing, write buffering and FCSE are unmodeled.
+
+Both backends cache a 4 KiB mapping only when its four quarters map
+consecutively into one aligned physical page with identical effective
+permissions. Otherwise each access is checked separately. Instruction
+blocks end at 1 KiB boundaries, with a separate check for a Thumb call
+suffix. CP15 operations, refills and exception delivery run inside WHP.
+
 ## Rebuild the examples
 
-All six ELFs are included for normal builds and tests.
+All seven ELFs are included for normal builds and tests.
 The [RV32 build script](tests/fixtures/build.ps1) uses Rust's bundled
 assembler and linker. It enables M, A, Zicsr and Zifencei for the supervisor
 example. To regenerate both binaries with Rust 1.100.1, run these commands
@@ -450,8 +545,8 @@ rustup target add riscv32i-unknown-none-elf
 .\tests\fixtures\build.ps1
 ```
 
-To regenerate the ARM checksum, both interworking ELFs and the DSP ELF with Rust
-1.100.1, run the following from the repository root.
+To regenerate the ARM checksum, both interworking ELFs, the DSP example
+and the supervisor ELF with Rust 1.100.1, run these commands from the repository root.
 
 ```powershell
 rustup target add armv5te-unknown-linux-gnueabi
@@ -460,8 +555,9 @@ rustup target add armv5te-unknown-linux-gnueabi
 
 The [ARM build script](tests/fixtures/build-arm.ps1) uses the target's
 `core` library and Rust's bundled `rust-lld`. The [checksum](tests/fixtures/arm-checksum.ld)
-has its own linker script. Both assembly examples use the [mixed-state
-layout](tests/fixtures/arm-mixed.ld). The interworking example links twice
+and [supervisor](tests/fixtures/arm-supervisor.ld) have their own linker scripts.
+The other examples use the [mixed-state layout](tests/fixtures/arm-mixed.ld).
+The interworking example links twice
 with different entry symbols. None of the ELFs require Linux startup code or libc.
 
 ## Run the demos
@@ -639,7 +735,7 @@ cargo fmt --all -- --check
 
 The first command runs host-side tests, including both RV32 ELFs in an
 [independent Rust interpreter](src/reference.rs) with its own Sv32 walker
-and all four ARM ELFs in the [ARM interpreter](src/arm/reference.rs).
+and all five ARM ELFs in the [ARM interpreter](src/arm/reference.rs).
 The second also creates WHP
 partitions. [Differential tests](src/reference/whp.rs) compare the JIT with the
 interpreter after each instruction on all four backends and the full-clear
@@ -661,3 +757,11 @@ check base overlap, writeback and partial faults. The [DSP cases](src/arm/progra
 check saturation, signed products, accumulation overflow and Q across
 refills, instruction-set switches and cached loops.
 Separate tests force dispatch collisions and code-cache eviction.
+
+The [ARM supervisor tests](src/arm/program/tests/supervisor.rs) compare
+banked registers, saved status, CP15 state and RAM with an
+[independent interpreter and page walker](src/arm/reference/supervisor.rs).
+They exercise permission revocation, discontiguous tiny pages, nested
+exceptions, Thumb retries, high vectors and failed handler fetches.
+Cached runs check that each WHP return corresponds to a translation
+request or the final result.

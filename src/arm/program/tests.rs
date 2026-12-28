@@ -3,6 +3,7 @@ use crate::{arm::reference::Expected, elf::ARM_GUARD, machine::WHP};
 
 mod dsp;
 mod multiple;
+mod supervisor;
 
 const CHECKSUM: &[u8] = include_bytes!("../../../tests/fixtures/arm-checksum.elf");
 const MIXED: [&[u8]; 2] = [

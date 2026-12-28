@@ -1,4 +1,4 @@
-//! Freestanding ARM ELF execution with immutable code and fixed permissions.
+//! ARM ELF execution with fixed mappings or a guest-controlled MMU.
 use super::*;
 use crate::elf::{ARM_SP, ArmImage};
 use std::fmt;
@@ -45,10 +45,29 @@ struct Machine<'a> {
 }
 
 impl<'a> Machine<'a> {
+    fn supervisor(image: &'a ArmImage, backend: Backend, plan: Plan) -> Result<Self, String> {
+        let v = crate::whp::vectors();
+        let plan = plan.with_services(crate::execution::Services {
+            dispatch: v.arm_dispatch,
+            handler: v.arm_fault,
+            refill: v.arm_refill,
+            trap: v.arm_trap,
+            instruction: v.arm_instruction,
+        });
+        Self::new(image, backend, plan)
+    }
+
     fn new(image: &'a ArmImage, backend: Backend, plan: Plan) -> Result<Self, String> {
-        let mut vm = FlatVm::mapped(backend, &plan, &image.permissions)?;
+        let mut vm = if plan.managed() {
+            let mut vm = FlatVm::new(backend, &plan, &[])?;
+            context(&mut vm).sys = System::initial();
+            vm
+        } else {
+            let mut vm = FlatVm::mapped(backend, &plan, &image.permissions)?;
+            state(&mut vm).r[13] = ARM_SP;
+            vm
+        };
         vm.ram().copy_from_slice(&image.ram);
-        state(&mut vm).r[13] = ARM_SP;
         vm.prepare(image.entry.into(), BLOCK_LIMIT)?;
         Ok(Self {
             vm,
@@ -60,35 +79,54 @@ impl<'a> Machine<'a> {
         })
     }
 
-    // Fetch from the immutable image. Executable pages cannot be written
-    // or aliased, so neither fetch nor cached dispatch needs invalidation.
     fn translate(&mut self, key: u32, limit: usize) -> Result<bool, String> {
         let pc = key & !1;
-        let at = pc as usize;
-        if at >= RAM_SIZE || key & 3 == 2 || self.image.permissions[at / PAGE] & FLAT_X == 0 {
-            return Ok(false);
-        }
-        let remaining = PAGE - at % PAGE;
-        let code = if key & 1 != 0 {
-            // Only a call suffix may extend beyond the block or page.
-            let n = limit.min(remaining / 2);
-            let end = at + n * 2;
-            let extra = self
+        // The partition has checked supervisor fetch permissions for this
+        // 1 KiB subpage and resolved any split Thumb call separately.
+        let (ram, at, span, suffix, fsr) = if self.plan.managed() {
+            let ctx = context(&mut self.vm);
+            let (at, suffix, fsr) = (
+                ctx.fetch_pa as usize,
+                ctx.suffix_pa as usize,
+                ctx.suffix_fsr,
+            );
+            (&*self.vm.ram(), at, 1024, Some(suffix), fsr)
+        } else {
+            let at = pc as usize;
+            if at >= RAM_SIZE || key & 3 == 2 || self.image.permissions[at / PAGE] & FLAT_X == 0 {
+                return Ok(false);
+            }
+            let next = at / PAGE + 1;
+            let suffix = self
                 .image
                 .permissions
-                .get(end / PAGE)
-                .is_some_and(|p| p & FLAT_X != 0);
-            let halves = self.image.ram[at..end + 2 * usize::from(extra)]
-                .as_chunks::<2>()
-                .0;
-            jit::thumb::block(halves, n, pc, &self.plan, self.backend)
+                .get(next)
+                .filter(|&&p| p & FLAT_X != 0)
+                .map(|_| next * PAGE);
+            (self.image.ram.as_slice(), at, PAGE, suffix, 0)
+        };
+        let remaining = span - at % span;
+        let code = if key & 1 != 0 {
+            let n = limit.min(remaining / 2);
+            let end = at + n * 2;
+            let mut halves = [[0; 2]; BLOCK_WORDS + 1];
+            halves[..n].copy_from_slice(ram[at..end].as_chunks::<2>().0);
+            let extra = if 2 * n < remaining {
+                Some(end)
+            } else {
+                suffix.filter(|_| fsr == 0)
+            };
+            let count = if let Some(pos) = extra.filter(|_| halves[n - 1][1] >> 3 == 0b11110) {
+                halves[n].copy_from_slice(&ram[pos..pos + 2]);
+                n + 1
+            } else {
+                n
+            };
+            jit::thumb::block(&halves[..count], n, fsr, pc, &self.plan, self.backend)
         } else {
             let n = limit.min(remaining / 4);
             let mut words = [0; BLOCK_WORDS];
-            for (word, chunk) in words
-                .iter_mut()
-                .zip(self.image.ram[at..at + n * 4].as_chunks::<4>().0)
-            {
+            for (word, chunk) in words.iter_mut().zip(ram[at..at + n * 4].as_chunks::<4>().0) {
                 *word = u32::from_le_bytes(*chunk);
             }
             jit::block(&words[..n], pc, &self.plan, self.backend, false)?.0
@@ -127,6 +165,7 @@ impl<'a> Machine<'a> {
                     self.vm.context().left -= 1;
                     Stop::Fetch
                 }
+                RESULT if self.plan.managed() => Stop::Result(state(&mut self.vm).r[0]),
                 RESULT => {
                     let imm = instruction() & if key & 1 != 0 { 0xff } else { 0xff_ffff };
                     let r = &state(&mut self.vm).r;
@@ -137,6 +176,9 @@ impl<'a> Machine<'a> {
                     }
                 }
                 BUDGET => Stop::Budget,
+                TRAP if self.plan.managed() => {
+                    return Err(format!("unexpected ARM supervisor trap exit at {pc:#010x}"));
+                }
                 TRAP => match ctx.fault_kind {
                     READ_FAULT => Stop::Read(ctx.fault_va),
                     WRITE_FAULT => Stop::Write(ctx.fault_va),
@@ -174,15 +216,24 @@ fn backends(selection: &[Backend]) -> Result<&[Backend], String> {
     }
 }
 
-pub fn run_elf(bytes: &[u8], selection: &[Backend]) -> Result<(), String> {
+pub fn run_elf(bytes: &[u8], selection: &[Backend], supervisor: bool) -> Result<(), String> {
     let backends = backends(selection)?;
-    let image = ArmImage::load(bytes)?;
+    let image = if supervisor {
+        ArmImage::load_supervisor(bytes)?
+    } else {
+        ArmImage::load(bytes)?
+    };
     let mut first = None;
     for &backend in backends {
-        let mut machine = Machine::new(&image, backend, Plan::new(false, &[]))?;
+        let plan = Plan::new(false, &[]);
+        let mut machine = if supervisor {
+            Machine::supervisor(&image, backend, plan)?
+        } else {
+            Machine::new(&image, backend, plan)?
+        };
         let stop = machine.execute(BLOCK_WORDS)?;
         let vm = &mut machine.vm;
-        let cpu = *state(vm);
+        let cpu = (*state(vm), supervisor.then(|| context(vm).sys));
         let ctx = *vm.context();
         let pc = ctx.key & !1;
         let mode = if ctx.key & 1 != 0 { "Thumb" } else { "ARM" };
@@ -202,6 +253,15 @@ pub fn run_elf(bytes: &[u8], selection: &[Backend]) -> Result<(), String> {
         if matches!(stop, Stop::Result(_)) {
             println!("{:7} {stop}", backend.name());
         } else {
+            if let Some(sys) = cpu.1 {
+                eprintln!(
+                    "        mode={:#x} DFSR={:#x} FAR={:#010x} IFSR={:#x}",
+                    sys.mode(),
+                    sys.cp.dfsr,
+                    sys.cp.far,
+                    sys.cp.ifsr
+                );
+            }
             println!(
                 "{:7} trap at PC {pc:#010x} ({mode}), {stop}",
                 backend.name()

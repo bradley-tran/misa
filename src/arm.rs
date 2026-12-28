@@ -11,37 +11,28 @@ pub use program::run_elf;
 
 use crate::{
     abi::*,
+    arm_system::{Context, FETCH_FAULT, INSTRUCTION_FAULT, State, System, TARGET_FAULT},
     execution::{Code, Field, FlatVm, Plan, Scratch::*, Width},
 };
 use jit::translate;
 use std::mem::offset_of;
 
-const TARGET_FAULT: u32 = 4;
-const INSTRUCTION_FAULT: u32 = 5;
-const FETCH_FAULT: u32 = 6;
 const BACKENDS: [Backend; 2] = [Backend::Shadow, Backend::Tlb256];
 
 const BASE: u32 = 0x8000_0000;
 const STOP: u32 = 0xe120_0070; // BKPT #0
 
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-struct State {
-    r: [u32; 15],
-    n: u8,
-    z: u8,
-    c: u8,
-    v: u8,
-    q: u8,
+fn context(vm: &mut FlatVm) -> &mut Context {
+    // SAFETY: the stopped VP owns the entire page, with an aligned
+    // Execution prefix followed by integer-only ARM state.
+    unsafe { &mut *vm.context_page().as_mut_ptr().cast() }
 }
 
 fn state(vm: &mut FlatVm) -> &mut State {
-    // SAFETY: guest() starts after an 8-byte aligned prefix on a stopped
-    // VP. State is entirely integers, with no invalid bit patterns.
     const {
         assert!(size_of::<State>() + size_of::<Execution>() <= 128);
     }
-    unsafe { &mut *vm.guest().as_mut_ptr().cast() }
+    &mut context(vm).cpu
 }
 
 fn reg(index: usize) -> Field {

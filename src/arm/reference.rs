@@ -4,11 +4,15 @@ use super::{program::Stop, traces::Trace, *};
 
 mod dsp;
 #[cfg(test)]
+pub(super) mod supervisor;
+#[cfg(test)]
 mod thumb;
 
 #[derive(Default)]
 pub struct Expected {
     pub cpu: State,
+    #[cfg(test)]
+    pub system: Option<System>,
     pub ram: Vec<u8>,
     pub pc: u32,
     pub thumb: bool,
@@ -123,6 +127,9 @@ impl Expected {
 
     #[cfg(test)]
     pub fn step(&mut self, permissions: &[u8; FLAT_PAGES]) -> Option<Stop> {
+        if self.system.is_some() {
+            return self.supervisor_step(permissions);
+        }
         let i = self.pc as usize;
         let alignment = if self.thumb { 2 } else { 4 };
         if !i.is_multiple_of(alignment)
@@ -148,6 +155,13 @@ impl Expected {
     }
 
     fn svc(&self, imm: u32) -> Stop {
+        #[cfg(test)]
+        if self
+            .system
+            .is_some_and(|s| s.mode() != crate::arm_system::SVC)
+        {
+            return Stop::Svc(imm);
+        }
         if imm == 0 && self.cpu.r[7] == RESULT_CALL {
             Stop::Result(self.cpu.r[0])
         } else {
@@ -162,7 +176,7 @@ impl Expected {
         if word >> 28 == 15 && word >> 25 & 7 != 5 {
             return Err(invalid);
         }
-        let mut next = self.pc + 4;
+        let mut next = self.pc.wrapping_add(4);
         if passes(&self.cpu, word >> 28) {
             let src = (word >> 16 & 15) as usize;
             let dest = (word >> 12 & 15) as usize;
@@ -190,10 +204,10 @@ impl Expected {
                     if blx || word & 0x0100_0000 != 0 {
                         self.cpu.r[14] = next;
                     }
-                    next = (self.pc + 8).wrapping_add_signed(offset * 4);
+                    next = self.pc.wrapping_add(8).wrapping_add_signed(offset * 4);
                     if blx {
                         self.thumb = true;
-                        next += (word >> 24 & 1) * 2;
+                        next = next.wrapping_add((word >> 24 & 1) * 2);
                     }
                 }
                 7 if word & 0x0100_0000 != 0 => return Err(self.svc(word & 0xff_ffff)),
@@ -299,7 +313,7 @@ impl Expected {
             if !load {
                 return Err(invalid);
             }
-            self.pc + 8
+            self.pc.wrapping_add(8)
         } else {
             self.reads[src] += 1;
             r[src]
@@ -328,6 +342,17 @@ impl Expected {
     ) -> Result<usize, Stop> {
         if !byte && addr & 3 != 0 {
             return Err(Stop::Alignment(addr));
+        }
+        #[cfg(test)]
+        if let Some(sys) = &mut self.system {
+            return supervisor::translate(&self.ram, sys, addr, !load).map_err(|fsr| {
+                sys.cp.dfsr = fsr;
+                if load {
+                    Stop::Read(addr)
+                } else {
+                    Stop::Write(addr)
+                }
+            });
         }
         let pos = addr as usize;
         let page = pos / PAGE;
@@ -426,13 +451,21 @@ impl Expected {
         while list != 0 {
             let rd = list.trailing_zeros() as usize;
             list &= list - 1;
-            if rd == 15 {
-                let pos = self.checked_address(perms, addr, true, false)?;
-                let target = u32::from_le_bytes(self.ram[pos..pos + 4].try_into().unwrap());
-                *next = self.exchange(target)?;
+            let transfer = if rd == 15 {
+                self.checked_address(perms, addr, true, false)
+                    .and_then(|pos| {
+                        let target = u32::from_le_bytes(self.ram[pos..pos + 4].try_into().unwrap());
+                        *next = self.exchange(target)?;
+                        Ok(())
+                    })
             } else {
-                self.access(perms, addr, load, false, rd)?;
+                self.access(perms, addr, load, false, rd)
+            };
+            #[cfg(test)]
+            if transfer.is_err() && self.system.is_some() {
+                self.cpu.r[rn] = base;
             }
+            transfer?;
             addr = addr.wrapping_add(4);
         }
         if update {

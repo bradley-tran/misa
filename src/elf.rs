@@ -118,6 +118,14 @@ pub struct ArmImage {
 
 impl ArmImage {
     pub fn load(bytes: &[u8]) -> Result<Self, String> {
+        Self::parse(bytes, false)
+    }
+
+    pub fn load_supervisor(bytes: &[u8]) -> Result<Self, String> {
+        Self::parse(bytes, true)
+    }
+
+    fn parse(bytes: &[u8], supervisor: bool) -> Result<Self, String> {
         let header = header(bytes)?;
         let flags = header.e_flags(LE);
         if header.e_machine(LE) != EM_ARM || flags & !EF_ARM_ABI_FLOAT_SOFT != EF_ARM_EABI_VER5 {
@@ -128,6 +136,17 @@ impl ArmImage {
             ram: vec![0; RAM_SIZE],
             permissions: [0; FLAT_PAGES],
         };
+        if supervisor {
+            if image.entry & 3 != 0 {
+                return Err("ARM supervisor entry must be word aligned in ARM state".into());
+            }
+            load_segments(header, bytes, true, |va, _, _, data| {
+                let start = va as usize;
+                image.ram[start..start + data.len()].copy_from_slice(data);
+                Ok(())
+            })?;
+            return Ok(image);
+        }
         image.permissions[(ARM_SP - STACK) as usize / PAGE..].fill(FLAT_R | FLAT_W);
         load_segments(header, bytes, false, |va, size, flags, data| {
             let start = va as usize;
@@ -345,6 +364,35 @@ mod tests {
         let guard = ARM_GUARD as usize / PAGE;
         assert!(image.permissions[0x13..=guard].iter().all(|&p| p == 0));
         assert_eq!(image.permissions[guard + 1..], [FLAT_R | FLAT_W; 16]);
+    }
+
+    #[test]
+    fn arm_supervisor_requires_physical_layout_and_arm_entry() {
+        let elf = include_bytes!("../tests/fixtures/arm-supervisor.elf");
+        let image = ArmImage::load_supervisor(elf).unwrap();
+        assert_eq!(image.entry, 0x10000);
+        assert_ne!(image.ram[3], 0);
+        assert!(image.ram[0x14000..].iter().all(|&b| b == 0));
+        assert!(ArmImage::load_supervisor(ELF).is_err());
+        for (at, value) in [
+            (24, 0x10001u32),
+            (24, 0x10002),
+            (24, 0x14000),
+            (DATA + 12, 0),
+            (DATA + 20, RAM_SIZE as u32),
+            (DATA + 24, PF_R),
+        ] {
+            let mut bytes = elf.to_vec();
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(
+                ArmImage::load_supervisor(&bytes).is_err(),
+                "{at} {value:#x}"
+            );
+        }
+        let mut bytes = elf.to_vec();
+        bytes[DATA + 24..DATA + 28].copy_from_slice(&7u32.to_le_bytes());
+        assert!(ArmImage::load_supervisor(&bytes).is_ok());
+        assert!(ArmImage::load(&bytes).is_err());
     }
 
     #[test]

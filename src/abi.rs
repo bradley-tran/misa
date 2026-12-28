@@ -51,6 +51,11 @@ pub struct Vectors {
     pub exit_trap: u64,
     pub mapped_fault: u64,
     pub mapped_refill: u64,
+    pub arm_dispatch: u64,
+    pub arm_fault: u64,
+    pub arm_refill: u64,
+    pub arm_trap: u64,
+    pub arm_instruction: u64,
 }
 
 // Common prefix of an execution context. Guest registers and flags follow

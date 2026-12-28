@@ -1,7 +1,8 @@
 # Misa roadmap
 
 Misa boots a single-hart RV32 Linux system from a writable ext2 disk
-and runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program).
+and runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
+and [ARM supervisors](README.md#arm-supervisor-guest-contract).
 The [ARMv5TE plan](#armv5te-guest-support) works toward a persistent Linux shell.
 The [RV32 measurements](benchmarks/v0.4.1/report.md) compare Linux boot,
 memory access and disk I/O with and without translated block reuse on
@@ -191,6 +192,27 @@ TLB256 matched the interpreter with memory-backed registers and with
 r0–r7 pinned. The [quick register comparison](README.md#compare-armv5te-register-mappings)
 also verified all 300 measured trials.
 
+## v0.6.0 — ARMv5TE supervisor execution (complete)
+
+Run `cargo run --locked --release -- run-s tests/fixtures/arm-supervisor.elf --backend all`.
+The [ARM supervisor](README.md#arm-supervisor-guest-contract) uses an
+ARM926EJ-S profile with banked registers, synchronous exceptions and CP15.
+The [page walker](src/arm_system/mmu.rs) supports sections and all three
+page sizes. Both backends check individual accesses when a 4 KiB mapping
+would cross a permission or physical mapping boundary.
+
+The [fixture](tests/fixtures/arm-supervisor.S) repaired a user data abort,
+retried the load, remapped executable code and patched a function through
+a writable alias. Shadow and TLB256 each returned `0x0000002b` with 43
+translated blocks and 44 WHP returns. The [partition runtime](src/runtime/arm.rs)
+handled system instructions and exceptions without dedicated host exits.
+
+The [supervisor tests](src/arm/program/tests/supervisor.rs) compared
+single-step and cached execution with an [independent interpreter and
+walker](src/arm/reference/supervisor.rs) using memory-backed registers and
+r0–r7 pinned. All 150 release tests and 300 quick ARM benchmark trials
+passed. Rebuilding the five ARM ELFs with Rust 1.100.1 reproduced identical bytes.
+
 ## ARMv5TE guest support
 
 The milestones below are proposed. Keep register placement, helper calls,
@@ -211,20 +233,7 @@ spills on unseen inputs with identical guest results. Use the compiled
 ELF workloads to check whether the trace results generalize before
 choosing a default. Guest bring-up can proceed independently.
 
-### Next — Deliver exceptions and translate guest addresses
-
-Choose a reference CPU and document its alignment and abort behavior.
-Add banked registers, saved status registers, exception entry and return,
-CP15 controls and an ARM page walker. Check subpage permissions before
-installing a 4 KiB shadow mapping. Use a checked path when permissions
-or physical mappings differ within that page.
-
-**Done when** a supervisor fixture enters user mode, repairs a data abort,
-retries the access and remaps executable code. Verify that a permitted
-access cannot grant access to a neighboring protected subpage. Compare
-both backends with an independent page walk.
-
-### Boot ARM Linux
+### Next — Boot ARM Linux
 
 Select a board supported by the target kernel. Follow the [ARM Linux boot
 protocol](https://docs.kernel.org/arch/arm/booting.html) and model its

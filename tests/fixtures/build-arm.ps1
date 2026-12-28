@@ -7,7 +7,7 @@ $out = Join-Path $PSScriptRoot '../../target/misa-fixtures'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 # Use the distributed ARMv5TE core library, without Linux startup or libc.
-foreach ($name in 'arm-checksum', 'arm-mixed', 'arm-dsp') {
+foreach ($name in 'arm-checksum', 'arm-mixed', 'arm-dsp', 'arm-supervisor') {
     rustc --edition=2024 --target armv5te-unknown-linux-gnueabi --emit=obj `
         -C panic=abort -C opt-level=s -C relocation-model=static `
         "$PSScriptRoot/$name.rs" -o "$out/$name.o"
@@ -19,7 +19,12 @@ foreach ($name in 'arm-checksum', 'arm-mixed', 'arm-dsp') {
     "$out/arm-checksum.o" -o "$PSScriptRoot/arm-checksum.elf"
 if ($LASTEXITCODE -ne 0) { throw 'Failed to link arm-checksum.elf' }
 
-# Both assembly programs put ARM and Thumb code on separate pages.
+& $linker -flavor gnu -m armelf -static --gc-sections --strip-all `
+    -z max-page-size=4096 -T "$PSScriptRoot/arm-supervisor.ld" `
+    "$out/arm-supervisor.o" -o "$PSScriptRoot/arm-supervisor.elf"
+if ($LASTEXITCODE -ne 0) { throw 'Failed to link arm-supervisor.elf' }
+
+# The interworking and DSP programs put ARM and Thumb code on separate pages.
 function New-ArmMixedElf($object, $entry, $elf) {
     & $linker -flavor gnu -m armelf -static --gc-sections --strip-all `
         -z max-page-size=4096 -T "$PSScriptRoot/arm-mixed.ld" --entry $entry `

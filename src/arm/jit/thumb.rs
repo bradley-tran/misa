@@ -72,7 +72,7 @@ fn memory(code: &mut Code, plan: &Plan, backend: Backend, pc: u32, h: u32) {
     let (rd, store, byte, offset) = match h >> 12 {
         4 => {
             code.emit(&[0xb9]);
-            code.imm(((pc + 4) & !3) + 4 * (h & 255));
+            code.imm((pc.wrapping_add(4) & !3).wrapping_add(4 * (h & 255)));
             (dest, false, false, 0)
         }
         5 => {
@@ -104,6 +104,7 @@ fn memory(code: &mut Code, plan: &Plan, backend: Backend, pc: u32, h: u32) {
 pub(in crate::arm) fn block(
     halves: &[[u8; 2]],
     n: usize,
+    suffix_fsr: u32,
     start: u32,
     plan: &Plan,
     backend: Backend,
@@ -159,28 +160,38 @@ pub(in crate::arm) fn block(
                 } else {
                     ((h << 21) as i32) >> 20
                 };
-                plan.key32(&mut code, (pc + 4).wrapping_add_signed(delta) | 1);
+                plan.key32(&mut code, pc.wrapping_add(4).wrapping_add_signed(delta) | 1);
                 code.dispatch();
                 if let Some(at) = skip {
                     code.patch(at);
-                    plan.key32(&mut code, key + 2);
+                    plan.key32(&mut code, key.wrapping_add(2));
                     code.dispatch();
                 }
                 return code;
             }
             0xdf00..=0xdfff => {
                 plan.key32(&mut code, key);
-                code.stop(RESULT);
+                if plan.managed() {
+                    plan.instruction(&mut code, h);
+                } else {
+                    code.stop(RESULT);
+                }
                 return code;
             }
             0xf000..=0xf7ff => {
                 let Some(&bytes) = halves.get(i + 1) else {
+                    if plan.managed() {
+                        code.put32(offset_of!(Context, sys.cp.ifsr), suffix_fsr);
+                        code.put32(offset_of!(Execution, fault_va), pc.wrapping_add(2));
+                    }
                     fault(&mut code, plan, key, FETCH_FAULT);
                     return code;
                 };
                 let tail = u32::from(u16::from_le_bytes(bytes));
                 let high = ((h << 21) as i32) >> 9;
-                let addr = (pc + 4).wrapping_add_signed(high + ((tail & 0x7ff) << 1) as i32);
+                let addr = pc
+                    .wrapping_add(4)
+                    .wrapping_add_signed(high + ((tail & 0x7ff) << 1) as i32);
                 let target = match tail {
                     0xf800..=0xffff => addr | 1,
                     0xe800..=0xefff if tail & 1 == 0 => addr & !3,
@@ -189,7 +200,7 @@ pub(in crate::arm) fn block(
                         return code;
                     }
                 };
-                link(&mut code, plan, key + 4);
+                link(&mut code, plan, key.wrapping_add(4));
                 plan.key32(&mut code, target);
                 code.dispatch();
                 return code;
@@ -201,7 +212,7 @@ pub(in crate::arm) fn block(
             return code;
         }
     }
-    plan.key32(&mut code, (start + 2 * n as u32) | 1);
+    plan.key32(&mut code, start.wrapping_add(2 * n as u32) | 1);
     code.dispatch();
     code
 }

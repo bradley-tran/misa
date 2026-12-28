@@ -4,6 +4,10 @@
 #![no_main]
 
 mod abi;
+#[path = "runtime/arm.rs"]
+mod arm;
+#[allow(dead_code)]
+mod arm_system;
 mod guest;
 #[allow(dead_code)]
 mod sv32;
@@ -21,6 +25,7 @@ vectors:
     .quad dispatch, page_fault, trap, soft_refill, page_fault_full, clear_shadow, instruction, linux_dispatch, reuse_dispatch
     .quad legacy_dispatch, native_dispatch, legacy_fault, native_fault, flat_refill, exit_trap
     .quad mapped_fault, mapped_refill
+    .quad arm_dispatch, arm_fault, arm_refill, arm_trap, arm_instruction
 trap:
     // Reached from the JIT, a redirected #PF, or a host fetch failure.
     // A data miss can instead request host MMIO. In both cases unwind
@@ -121,6 +126,25 @@ native_dispatch:
     cmp dword ptr [r15 + {exec_left}], 0
     je exit_budget
     lookup 0, exit_miss, {exec_key}, {exec_left}, 1
+arm_dispatch:
+    cmp dword ptr [r15 + {exec_left}], 0
+    je exit_budget
+    lookup 0, arm_miss, {exec_key}, {exec_left}, 1
+arm_miss:
+    // Fetch checks only CP15 and memory. Keep the volatile pins live
+    // until the normal leave or synchronized trap stub saves them.
+    push r9
+    push r10
+    push r11
+    sub rsp, 40
+    call arm_fetch
+    add rsp, 40
+    pop r11
+    pop r10
+    pop r9
+    test eax, eax
+    jnz exit_miss
+    jmp [r15 + {exec_trap}]
 exit_budget:
     mov edx, {budget}
     jmp [r15 + {leave}]
@@ -133,7 +157,7 @@ exit_trap:
 
     // Pick a specialized handler in the IDT at setup. Neither refill path
     // needs a run-time mode check for tracking.
-    .macro handle_page_fault target, indirect=0
+    .macro handle_page_fault target, indirect=0, checked=0
     // The x64 exception frame including the error code is 48 bytes.
     // Preserve the volatile GPRs of the Win64 ABI. JIT code uses no SIMD.
     push rax
@@ -148,6 +172,15 @@ exit_trap:
     sub rsp, 40  // call shadow space and alignment
     call \target
     add rsp, 40
+    .if \checked
+    // A checked single access returns the high direct address. Change
+    // only saved RCX, retry the same [rcx] operand and leave the PTE absent.
+    cmp rax, 1
+    jbe 1f
+    mov [rsp + 40], rax
+    jmp 2f
+1:
+    .endif
     test eax, eax
     jz 2f
     // Replace saved RIP with trap, past 7 GPRs and error code.
@@ -178,6 +211,8 @@ native_fault:
     handle_page_fault flat_fault, 1
 mapped_fault:
     handle_page_fault protected_fault, 1
+arm_fault:
+    handle_page_fault arm_shadow, 1, 1
 "#,
     exec_key = const core::mem::offset_of!(Execution, key),
     exec_left = const core::mem::offset_of!(Execution, left),
@@ -339,15 +374,27 @@ fn invalidate(cpu: &mut Cpu, effect: Effect) {
         Effect::Result => stop::<RESULT>(),
         _ => {}
     }
+    invalidate_mappings(
+        matches!(effect, Effect::All | Effect::Code),
+        matches!(effect, Effect::All | Effect::Data),
+        cpu.tlb_mask,
+        cpu.full_shadow != 0,
+    );
+    if matches!(effect, Effect::All | Effect::Data) {
+        cpu.invalidations += 1;
+    }
+}
+
+fn invalidate_mappings(code: bool, data: bool, tlb_mask: u32, full_shadow: bool) {
     // Every direct entry point is in L1. L2 candidates always require a
     // fresh instruction fetch and exact word comparison, even after FENCE.I.
-    if matches!(effect, Effect::All | Effect::Code) {
+    if code {
         // SAFETY: dispatch slots reside in their own writable high mapping.
         unsafe { clear(HIGH + DISPATCH_TABLE, DISPATCH_SLOTS * SLOT_SIZE) };
     }
-    if matches!(effect, Effect::All | Effect::Data) {
-        if cpu.tlb_mask == 0 {
-            if cpu.full_shadow != 0 {
+    if data {
+        if tlb_mask == 0 {
+            if full_shadow {
                 // SAFETY: the full-clear backend owns the entire shadow array.
                 unsafe { clear(HIGH + SHADOW, SHADOW_SIZE) };
             } else {
@@ -359,9 +406,8 @@ fn invalidate(cpu: &mut Cpu, effect: Effect) {
             };
         } else {
             // SAFETY: tlb_mask is set from the backend's table size by the host.
-            unsafe { clear(HIGH + TLB, (cpu.tlb_mask as usize + 1) * size_of::<Entry>()) };
+            unsafe { clear(HIGH + TLB, (tlb_mask as usize + 1) * size_of::<Entry>()) };
         }
-        cpu.invalidations += 1;
     }
 }
 
@@ -450,10 +496,15 @@ fn shadow_refill<const TRACK: bool>(address: u64, error: u64, word: u32) -> u32 
     let Some((mapping, _)) = resolve(va, access, true, word) else {
         return 1;
     };
-    let target = RAM + (mapping.pa & !(PAGE - 1));
-    let pte = (1u64 << 63) | target as u64 | if mapping.writable { 3 } else { 1 };
+    install_shadow(va, mapping.pa, mapping.writable, TRACK);
+    0
+}
+
+fn install_shadow(va: u32, pa: usize, writable: bool, track: bool) {
+    let target = RAM + (pa & !(PAGE - 1));
+    let pte = (1u64 << 63) | target as u64 | if writable { 3 } else { 1 };
     let slot = HIGH + SHADOW + (va as usize / PAGE) * 8;
-    if TRACK {
+    if track {
         // SAFETY: the tracker has its own aligned direct-map storage.
         // The single VP never runs a clear during a refill.
         unsafe { (*((HIGH + TRACKER) as *mut ShadowTracker)).mark(va) };
@@ -461,9 +512,8 @@ fn shadow_refill<const TRACK: bool>(address: u64, error: u64, word: u32) -> u32 
     // SAFETY: the shadow array has one slot for every possible VPN.
     unsafe {
         (slot as *mut u64).write_volatile(pte);
-        asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
+        asm!("invlpg [{}]", in(reg) va as u64, options(nostack, preserves_flags));
     }
-    0
 }
 
 // SAFETY: caller supplies a writable range of whole qwords, inaccessible

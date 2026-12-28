@@ -32,6 +32,7 @@ struct State {
     z: u8,
     c: u8,
     v: u8,
+    q: u8,
 }
 
 fn state(vm: &mut FlatVm) -> &mut State {
@@ -55,6 +56,7 @@ const N: u8 = (size_of::<Execution>() + offset_of!(State, n)) as u8;
 const Z: u8 = (size_of::<Execution>() + offset_of!(State, z)) as u8;
 const C: u8 = (size_of::<Execution>() + offset_of!(State, c)) as u8;
 const V: u8 = (size_of::<Execution>() + offset_of!(State, v)) as u8;
+const Q: u8 = (size_of::<Execution>() + offset_of!(State, q)) as u8;
 
 #[derive(Clone, Copy)]
 struct Variant {

@@ -112,14 +112,8 @@ impl Expected {
                     r[13].wrapping_sub((imm - 128) * 4)
                 };
             }
-            22 | 23 if matches!(dest, 4 | 5) => {
-                let pop = h >> 11 == 23;
-                let mut list = h & 255;
-                if dest == 5 {
-                    list |= if pop { 0x8000 } else { 0x4000 };
-                }
-                self.stack(h.into(), list, pop, perms, &mut next)?;
-            }
+            22 | 23 if matches!(dest, 4 | 5) => self.multiple(h.into(), perms, &mut next)?,
+            24 | 25 => self.multiple(h.into(), perms, &mut next)?,
             26 | 27 => match h >> 8 & 15 {
                 15 => return Err(self.svc(imm)),
                 14 => return Err(invalid),

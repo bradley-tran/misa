@@ -2,6 +2,7 @@
 //! register accesses and record page visits here, outside timed code.
 use super::{program::Stop, traces::Trace, *};
 
+mod dsp;
 #[cfg(test)]
 mod thumb;
 
@@ -174,14 +175,15 @@ impl Expected {
                     }
                     next = target;
                 }
+                0 if matches!(word >> 20 & 255, 0x10 | 0x12 | 0x14 | 0x16) => {
+                    self.cpu.dsp(word)?;
+                }
                 0 | 1 => self.compute(word, src, dest, rm)?,
                 2 if word & 0x0fff_ffff == 0x049d_f004 => {
-                    self.stack(word, 1 << 15, true, perms, &mut next)?;
+                    self.multiple(word, perms, &mut next)?;
                 }
                 2 | 3 => self.memory(word, src, dest, rm, perms)?,
-                4 if src == 13 && matches!(word >> 20 & 31, 0x12 | 0x0b) => {
-                    self.stack(word, word as u16, word & (1 << 20) != 0, perms, &mut next)?;
-                }
+                4 => self.multiple(word, perms, &mut next)?,
                 5 => {
                     let offset = ((word & 0xff_ffff) as i32 ^ 0x80_0000) - 0x80_0000;
                     let blx = word >> 28 == 15;
@@ -368,28 +370,59 @@ impl Expected {
         Ok(())
     }
 
-    fn stack(
+    fn multiple(
         &mut self,
         word: u32,
-        mut list: u16,
-        pop: bool,
         perms: &[u8; FLAT_PAGES],
         next: &mut u32,
     ) -> Result<(), Stop> {
-        if list == 0
-            || list & 0x2000 != 0
+        // Decode each form independently of the JIT. The mode is the ARM
+        // P:U pair (DA, IA, DB, IB), including for Thumb's implicit modes.
+        let (rn, mut list, load, update, mode) = if self.thumb {
+            let load = word & 0x800 != 0;
+            let mut list = word as u8 as u16;
+            if word >> 12 == 12 {
+                let rn = (word >> 8 & 7) as usize;
+                (rn, list, load, !load || list & (1 << rn) == 0, 1)
+            } else {
+                if word & 256 != 0 {
+                    list |= if load { 0x8000 } else { 0x4000 };
+                }
+                (13, list, load, true, if load { 1 } else { 2 })
+            }
+        } else if word & 0x0fff_ffff == 0x049d_f004 {
+            (13, 0x8000, true, true, 1) // LDR pc,[sp],#4
+        } else {
+            if word & 0x0040_0000 != 0 {
+                return Err(Stop::Instruction(word));
+            }
+            (
+                (word >> 16 & 15) as usize,
+                word as u16,
+                word & 0x0010_0000 != 0,
+                word & 0x0020_0000 != 0,
+                word >> 23 & 3,
+            )
+        };
+        let base_bit = 1u16 << rn;
+        if rn == 15
+            || list == 0
             || list & 0xc000 == 0xc000
-            || (!pop && list & 0x8000 != 0)
+            || (!load && list & 0x8000 != 0)
+            || (update && list & base_bit != 0 && (load || list & (base_bit - 1) != 0))
         {
             return Err(Stop::Instruction(word));
         }
-        let sp = self.cpu.r[13];
-        let bottom = if pop {
-            sp
-        } else {
-            sp.wrapping_sub(list.count_ones() * 4)
+        let base = self.cpu.r[rn];
+        let size = list.count_ones() * 4;
+        let bottom = base.wrapping_sub(size);
+        let mut addr = match mode {
+            0 => bottom.wrapping_add(4),
+            1 => base,
+            2 => bottom,
+            3 => base.wrapping_add(4),
+            _ => unreachable!(),
         };
-        let mut addr = bottom;
         while list != 0 {
             let rd = list.trailing_zeros() as usize;
             list &= list - 1;
@@ -398,11 +431,17 @@ impl Expected {
                 let target = u32::from_le_bytes(self.ram[pos..pos + 4].try_into().unwrap());
                 *next = self.exchange(target)?;
             } else {
-                self.access(perms, addr, pop, false, rd)?;
+                self.access(perms, addr, load, false, rd)?;
             }
             addr = addr.wrapping_add(4);
         }
-        self.cpu.r[13] = if pop { addr } else { bottom };
+        if update {
+            self.cpu.r[rn] = if mode & 1 != 0 {
+                base.wrapping_add(size)
+            } else {
+                bottom
+            };
+        }
         Ok(())
     }
 }

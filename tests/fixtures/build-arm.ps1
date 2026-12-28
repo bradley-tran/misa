@@ -7,23 +7,27 @@ $out = Join-Path $PSScriptRoot '../../target/misa-fixtures'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 # Use the distributed ARMv5TE core library, without Linux startup or libc.
-rustc --edition=2024 --target armv5te-unknown-linux-gnueabi --emit=obj `
-    -C panic=abort -C opt-level=s -C relocation-model=static `
-    "$PSScriptRoot/arm-checksum.rs" -o "$out/arm-checksum.o"
-if ($LASTEXITCODE -ne 0) { throw 'Failed to compile arm-checksum.rs' }
+foreach ($name in 'arm-checksum', 'arm-mixed', 'arm-dsp') {
+    rustc --edition=2024 --target armv5te-unknown-linux-gnueabi --emit=obj `
+        -C panic=abort -C opt-level=s -C relocation-model=static `
+        "$PSScriptRoot/$name.rs" -o "$out/$name.o"
+    if ($LASTEXITCODE -ne 0) { throw "Failed to compile $name.rs" }
+}
+
 & $linker -flavor gnu -m armelf -static --gc-sections --strip-all `
     -z max-page-size=4096 -T "$PSScriptRoot/arm-checksum.ld" `
     "$out/arm-checksum.o" -o "$PSScriptRoot/arm-checksum.elf"
 if ($LASTEXITCODE -ne 0) { throw 'Failed to link arm-checksum.elf' }
 
-# Link the same code twice. The Thumb function symbol supplies entry bit 0.
-rustc --edition=2024 --target armv5te-unknown-linux-gnueabi --emit=obj `
-    -C panic=abort -C opt-level=s -C relocation-model=static `
-    "$PSScriptRoot/arm-mixed.rs" -o "$out/arm-mixed.o"
-if ($LASTEXITCODE -ne 0) { throw 'Failed to compile arm-mixed.rs' }
-foreach ($mode in 'arm', 'thumb') {
+# Both assembly programs put ARM and Thumb code on separate pages.
+function New-ArmMixedElf($object, $entry, $elf) {
     & $linker -flavor gnu -m armelf -static --gc-sections --strip-all `
-        -z max-page-size=4096 -T "$PSScriptRoot/arm-mixed.ld" --entry "${mode}_start" `
-        "$out/arm-mixed.o" -o "$PSScriptRoot/arm-mixed-$mode.elf"
-    if ($LASTEXITCODE -ne 0) { throw "Failed to link arm-mixed-$mode.elf" }
+        -z max-page-size=4096 -T "$PSScriptRoot/arm-mixed.ld" --entry $entry `
+        "$out/$object" -o "$PSScriptRoot/$elf"
+    if ($LASTEXITCODE -ne 0) { throw "Failed to link $elf" }
 }
+
+# The Thumb function symbol supplies entry bit 0.
+New-ArmMixedElf 'arm-mixed.o' 'arm_start'   'arm-mixed-arm.elf'
+New-ArmMixedElf 'arm-mixed.o' 'thumb_start' 'arm-mixed-thumb.elf'
+New-ArmMixedElf 'arm-dsp.o'   'arm_start'   'arm-dsp.elf'

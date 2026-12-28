@@ -6,7 +6,7 @@ non-native Linux distributions on Windows.
 
 Misa boots [RV32 Linux into a persistent BusyBox shell](#boot-linux) and
 runs freestanding RV32IMA and [ARMv5TE](#run-an-arm-program) programs.
-ARM programs can mix ARM and Thumb functions.
+ARM programs can mix ARM and Thumb functions and use ARMv5TE DSP arithmetic.
 `misa run` detects the architecture from the ELF header. The RV32
 [`misa run-s`](#run-a-supervisor-program) command also lets the guest
 manage page tables, run user code and handle exceptions.
@@ -288,8 +288,23 @@ Each command prints `result = 0x0000002a` twice. A Thumb loop sums 6 down
 to 1 and calls an ARM function on another page to double the sum. Both
 paths check that r4 survives the nested calls and return through the stack.
 
+The [DSP example](tests/fixtures/arm-dsp.S) uses ARM and Thumb multiple-register
+transfers to copy two packed vectors on the stack.
+
+```powershell
+cargo run --locked --release -- run tests/fixtures/arm-dsp.elf --backend all
+```
+
+Expect `result = 0x8000002b` twice. ARM `SMULBB` and `SMLATT` compute
+`3 × 6 + (−4) × (−6) = 42`. Then `QDSUB` doubles `0x40000000`, saturating
+to `0x7fffffff` and setting Q. Subtracting that value from 42 gives the
+result. The [tests](src/arm/program/tests/dsp.rs) also check Q and SP.
+In [v0.5.3](ROADMAP.md#v053--general-multiple-register-transfers-and-armv5te-dsp-complete),
+both backends executed three blocks with four WHP returns. The runner
+reported 827 bytes of x64 code on shadow and 1,597 on TLB256.
+
 ARM defaults to `shadow`. Use `--backend tlb256` for the software TLB or
-`--backend all` to compare the outcome, r0–r14, PC, instruction set, NZCV
+`--backend all` to compare the outcome, r0–r14, PC, instruction set, NZCVQ
 and all 4 MiB of RAM in fresh partitions. The [runner](src/arm/program.rs)
 translates up to 64 instructions at a time, stopping at control transfers
 and page boundaries. The dispatch key includes the instruction set so the
@@ -310,7 +325,7 @@ remains available separately.
   Permissions may be R, RW, X or RX. The loader zero-fills the remainder
   of each segment. Unmapped pages and the guard page at `0x003ef000` fault.
 - The 64 KiB stack grows down from `sp = 0x00400000`. All other general
-  registers and NZCV start at zero. Code is immutable and word accesses
+  registers and NZCVQ start at zero. Code is immutable and word accesses
   must be aligned. The guest has no MMU or exception handler.
 - Put the unsigned result in `r0`, set `r7 = 0x4d495341` and execute
   `SVC #0`. Other service calls, unsupported instructions, invalid targets,
@@ -324,6 +339,8 @@ The [translator](src/arm/jit.rs) supports this ARM-state integer subset.
 | Conditions | All ordinary conditions from EQ through AL, with NZCV updates |
 | Data processing | `AND`, `EOR`, `SUB`, `ADD`, `TST`, `CMP`, `ORR`, `MOV`, `BIC`, `MVN` on r0–r14. Rotated immediates, immediate shifts (`LSL`, `LSR`, `ASR`, `ROR`) and `RRX` |
 | Transfers | `LDR`, `STR`, `LDRB`, `STRB` with signed immediate offsets, pre/post indexing or unshifted register offsets without writeback. PC-relative literal loads read PC + 8 |
+| Multiple transfers | `LDM` and `STM` with increment or decrement before or after (`IA`, `IB`, `DA`, `DB`), optional writeback and base r0–r14 |
+| DSP | `QADD`, `QSUB`, `QDADD`, `QDSUB`, `SMULxy`, `SMLAxy`, `SMLALxy`, `SMULWy` and `SMLAWy` |
 | Stack | `STMDB sp!`, `LDMIA sp!`, single-register saves and restores, including `LDR pc,[sp],#4` |
 | Control | `B`, `BL`, `BX`, immediate and register `BLX`, and `SVC` |
 
@@ -333,26 +350,52 @@ The [Thumb decoder](src/arm/jit/thumb.rs) supports small functions and loops.
 | --- | --- |
 | Arithmetic | Low-register `MOVS`, `ADDS`, `SUBS` and `CMP` with register or immediate operands. High-register `MOV`, `ADD` and `CMP` excluding PC |
 | Transfers | Word and byte loads and stores with immediate or register offsets. Literal `LDR` uses PC + 4 rounded down to a word boundary |
+| Multiple transfers | `LDMIA` and `STMIA` with base and list registers r0–r7 |
 | Stack | SP-relative word loads and stores, `ADD Rd,sp,#imm`, immediate SP adjustment, `PUSH` and `POP` of r0–r7 with optional LR on push or PC on pop |
 | Control | Conditional and unconditional `B`, `BL`, `BX`, immediate and register `BLX`, and `SVC` |
 
 For [calls between instruction sets](https://developer.arm.com/community/arm-community-blogs/b/architectures-and-processors-blog/posts/branch-and-call-sequences-explained),
 use `BLX`. Immediate `BLX` switches state and `BL` preserves it. Register
-`BX`, register `BLX` and stack returns through PC use bit 0 of the target,
+`BX`, register `BLX` and loads into PC use bit 0 of the target,
 just like the entry point. A target ending in binary `10` stops execution.
 A Thumb immediate call counts as one instruction. If its second halfword
 is on a non-executable page, the fault points to the first halfword and
 LR stays unchanged.
 
-Stack lists must be nonempty. ARM lists exclude SP, stores of PC and loads
-of LR and PC together. Misa transfers registers in ascending order at
-ascending addresses. A failed ARM condition skips the entire transfer.
-If a word faults, earlier transfers remain visible, SP stays unchanged
-and the diagnostic identifies the failing address. An invalid return
-target also leaves SP unchanged and preserves earlier loads.
+#### Multiple-register transfers
 
-General multiple-register transfers, DSP instructions, Thumb-2,
-privileged execution and AArch64 remain outside this subset.
+The lowest numbered register goes to the lowest address, including in
+decrementing modes. All addresses use the original base. A failed ARM
+condition skips the entire instruction. The runner rejects empty lists,
+stores of PC, loads of LR and PC together and privileged forms.
+
+- Without writeback, ARM permits the base in the list. With writeback,
+  `LDM` excludes the base. `STM` can include it only as the lowest numbered
+  register and stores its original value.
+- Thumb `STMIA` always writes back and follows the same store rule. Thumb
+  `LDMIA` writes back unless the list includes the base. In that case,
+  the loaded value stays in the base register.
+- Each successful word takes effect immediately. A fault or invalid PC
+  target suppresses final writeback and preserves completed transfers,
+  including any load into the base. The diagnostic reports the original
+  instruction PC and mode, along with the failing address or target.
+
+#### ARMv5TE DSP arithmetic
+
+The [DSP instructions](src/arm/jit/dsp.rs) preserve NZCV. `QADD` and `QSUB`
+saturate to the signed 32-bit range. `QDADD` and `QDSUB` first double and
+saturate the second source, then saturate the sum or difference. Either
+stage can set the sticky Q flag.
+
+Each `x` or `y` selects a signed bottom (`B`) or top (`T`) halfword.
+`SMULWy` and `SMLAWy` take bits 47–16 of a signed word-by-halfword
+product. `SMLAxy` and `SMLAWy` wrap the sum to 32 bits and set Q on
+signed overflow. `SMLALxy` wraps at 64 bits and leaves Q unchanged.
+DSP operands exclude PC and long accumulators require distinct registers.
+
+Once set, Q stays set for the rest of the run, including across ARM/Thumb
+calls. Misa checks Q internally. Guest status-register access (`MRS` and
+`MSR`), Thumb-2, privileged execution and AArch64 remain outside this subset.
 
 ## Run a supervisor program
 
@@ -396,7 +439,7 @@ executes `FENCE.I` and repeats the calculation with 3. The fixture reports
 
 ## Rebuild the examples
 
-All five ELFs are included for normal builds and tests.
+All six ELFs are included for normal builds and tests.
 The [RV32 build script](tests/fixtures/build.ps1) uses Rust's bundled
 assembler and linker. It enables M, A, Zicsr and Zifencei for the supervisor
 example. To regenerate both binaries with Rust 1.100.1, run these commands
@@ -407,7 +450,7 @@ rustup target add riscv32i-unknown-none-elf
 .\tests\fixtures\build.ps1
 ```
 
-To regenerate the ARM checksum and both mixed-state ELFs with Rust
+To regenerate the ARM checksum, both interworking ELFs and the DSP ELF with Rust
 1.100.1, run the following from the repository root.
 
 ```powershell
@@ -416,9 +459,10 @@ rustup target add armv5te-unknown-linux-gnueabi
 ```
 
 The [ARM build script](tests/fixtures/build-arm.ps1) uses the target's
-`core` library and Rust's bundled `rust-lld`. It links the [checksum](tests/fixtures/arm-checksum.ld)
-once and the [mixed program](tests/fixtures/arm-mixed.ld) twice with
-different entry symbols. None of the ELFs require Linux startup code or libc.
+`core` library and Rust's bundled `rust-lld`. The [checksum](tests/fixtures/arm-checksum.ld)
+has its own linker script. Both assembly examples use the [mixed-state
+layout](tests/fixtures/arm-mixed.ld). The interworking example links twice
+with different entry symbols. None of the ELFs require Linux startup code or libc.
 
 ## Run the demos
 
@@ -495,7 +539,7 @@ registers across cached blocks. The RV32 runners retain their existing ABI.
 
 The full comparison uses 11 measured rounds of 65,536 loop iterations.
 The quick check uses three rounds of 4,096 iterations. Each case checks
-registers, PC, NZCV, exits, block counts, refills and all 4 MiB of RAM
+registers, PC, NZCVQ, exits, block counts, refills and all 4 MiB of RAM
 against an [independent interpreter](src/arm/reference.rs). Find
 `samples.csv`, `summary.csv` and `host.json` in `target/misa-bench/arm/`
 or its `quick/` subdirectory. The [report](benchmarks/arm-registers/report.md)
@@ -595,7 +639,7 @@ cargo fmt --all -- --check
 
 The first command runs host-side tests, including both RV32 ELFs in an
 [independent Rust interpreter](src/reference.rs) with its own Sv32 walker
-and all three ARM ELFs in the [ARM interpreter](src/arm/reference.rs).
+and all four ARM ELFs in the [ARM interpreter](src/arm/reference.rs).
 The second also creates WHP
 partitions. [Differential tests](src/reference/whp.rs) compare the JIT with the
 interpreter after each instruction on all four backends and the full-clear
@@ -612,5 +656,8 @@ The [ARM differential tests](src/arm/program/tests.rs) cover shadow and
 TLB256 with memory-backed registers and with r0–r7 pinned. They compare
 each instruction and the final cached execution with the interpreter,
 including both instruction sets at one address, calls spanning pages,
-failed predicates, partial stack transfers and writes to code.
+failed predicates and writes to code. The [multiple-transfer cases](src/arm/program/tests/multiple.rs)
+check base overlap, writeback and partial faults. The [DSP cases](src/arm/program/tests/dsp.rs)
+check saturation, signed products, accumulation overflow and Q across
+refills, instruction-set switches and cached loops.
 Separate tests force dispatch collisions and code-cache eviction.

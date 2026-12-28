@@ -1,6 +1,7 @@
 //! ARM and Thumb translation. Faults leave the instruction's PC and mode
 //! in the execution key. Only the trace harness treats BKPT as success.
 use super::*;
+mod dsp;
 pub(super) mod thumb;
 
 // Skip the entire instruction, including address checks and writeback.
@@ -195,7 +196,7 @@ fn transfer(code: &mut Code, plan: &Plan, backend: Backend, pc: u32, w: u32) -> 
 }
 
 // ECX holds the guest address. A load into PC leaves its value in EAX
-// for target validation before the caller commits the stack update.
+// for target validation before the caller commits writeback.
 fn access(code: &mut Code, plan: &Plan, backend: Backend, rd: usize, store: bool, byte: bool) {
     if byte {
         plan.byte_address(code, backend, store);
@@ -250,32 +251,83 @@ fn branch_register(code: &mut Code, plan: &Plan, key: u32, rm: usize, call: bool
     code.dispatch();
 }
 
-fn stack(code: &mut Code, plan: &Plan, backend: Backend, key: u32, list: u32, pop: bool) -> bool {
-    if list == 0 || list & (1 << 13) != 0 || (list & 0x8000 != 0 && (!pop || list & 0x4000 != 0)) {
+struct Multiple {
+    rn: usize,
+    list: u32,
+    load: bool,
+    up: bool,
+    before: bool,
+    writeback: bool,
+}
+
+impl Multiple {
+    fn stack(list: u32, pop: bool) -> Self {
+        Self {
+            rn: 13,
+            list,
+            load: pop,
+            up: pop,
+            before: !pop,
+            writeback: true,
+        }
+    }
+}
+
+fn multiple(code: &mut Code, plan: &Plan, backend: Backend, key: u32, op: Multiple) -> bool {
+    let Multiple {
+        rn,
+        list,
+        load,
+        up,
+        before,
+        writeback,
+    } = op;
+    let in_list = list & (1 << rn) != 0;
+    if rn == 15
+        || list == 0
+        || (list & 0x8000 != 0 && (!load || list & 0x4000 != 0))
+        || (writeback && in_list && (load || list.trailing_zeros() as usize != rn))
+    {
         return false;
     }
     plan.key32(code, key);
     let size = 4 * list.count_ones() as i8;
-    let mut offset = if pop { 0 } else { -size };
-    // Recompute each address from the original SP. Each successful word
-    // commits independently, even when the next word faults on another page.
+    let mut offset = match (up, before) {
+        (true, false) => 0,
+        (true, true) => 4,
+        (false, false) => 4 - size,
+        (false, true) => -size,
+    };
+    // A load can replace Rn before the last word. Save the original outside
+    // architectural state so it survives a refill, even with all pins in use.
+    let mut base = reg(rn);
+    if load && in_list && list >> (rn + 1) != 0 {
+        plan.read(code, Ax, base);
+        base = Field {
+            offset: size_of::<Execution>() + size_of::<State>(),
+            width: Width::W32,
+        };
+        plan.write(code, base, Ax);
+    }
     for rd in 0..16 {
         if list & (1 << rd) == 0 {
             continue;
         }
-        plan.read(code, Cx, reg(13));
+        plan.read(code, Cx, base);
         if offset != 0 {
             code.emit(&[0x83, 0xc1, offset as u8]);
         }
-        access(code, plan, backend, rd, !pop, false);
+        access(code, plan, backend, rd, !load, false);
         if rd == 15 {
             exchange(code);
         }
         offset += 4;
     }
-    plan.read(code, Ax, reg(13));
-    code.emit(&[0x83, 0xc0, (if pop { size } else { -size }) as u8]);
-    plan.write(code, reg(13), Ax);
+    if writeback {
+        plan.read(code, Ax, base);
+        code.emit(&[0x83, 0xc0, (if up { size } else { -size }) as u8]);
+        plan.write(code, reg(rn), Ax);
+    }
     if list & 0x8000 != 0 {
         code.dispatch();
     }
@@ -333,15 +385,29 @@ pub(super) fn block(
                 branch_register(&mut code, plan, pc, (w & 15) as usize, w & 0x20 != 0);
                 true
             }
-            _ if !trace && matches!(w >> 16, 0x092d | 0x08bd) => {
+            _ if !trace && w >> 25 == 4 && w & (1 << 22) == 0 => {
                 end = w & 0x8000 != 0;
-                stack(&mut code, plan, backend, pc, w & 0xffff, w >> 16 == 0x08bd)
+                let op = Multiple {
+                    rn: (w >> 16 & 15) as usize,
+                    list: w & 0xffff,
+                    load: w & (1 << 20) != 0,
+                    up: w & (1 << 23) != 0,
+                    before: w & (1 << 24) != 0,
+                    writeback: w & (1 << 21) != 0,
+                };
+                multiple(&mut code, plan, backend, pc, op)
             }
-            0x049d_f004 if !trace => stack(&mut code, plan, backend, pc, 1 << 15, true),
+            0x049d_f004 if !trace => {
+                multiple(&mut code, plan, backend, pc, Multiple::stack(1 << 15, true))
+            }
             _ if !trace && w >> 24 == 15 => {
                 plan.key32(&mut code, pc);
                 code.stop(RESULT); // host validates the immediate and r7 after sync
                 true
+            }
+            _ if !trace && w & 0x0f90_0000 == 0x0100_0000 => {
+                end = false;
+                dsp::emit(&mut code, plan, w)
             }
             _ if w >> 26 == 0 => {
                 end = false;

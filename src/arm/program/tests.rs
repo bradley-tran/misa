@@ -1,6 +1,9 @@
 use super::*;
 use crate::{arm::reference::Expected, elf::ARM_GUARD, machine::WHP};
 
+mod dsp;
+mod multiple;
+
 const CHECKSUM: &[u8] = include_bytes!("../../../tests/fixtures/arm-checksum.elf");
 const MIXED: [&[u8]; 2] = [
     include_bytes!("../../../tests/fixtures/arm-mixed-arm.elf"),
@@ -41,6 +44,19 @@ fn thumb(instructions: &[u16]) -> ArmImage {
     image.entry |= 1;
     halves(&mut image, 0x1000, instructions);
     image
+}
+
+// Run the same golden cases on hosts with and without WHP.
+type Runner = fn(&ArmImage, &[(usize, u32)], Stop) -> Expected;
+
+fn interpret(image: &ArmImage, initial: &[(usize, u32)], want: Stop) -> Expected {
+    let mut e = Expected::from_image(image);
+    for &(index, value) in initial {
+        e.cpu.r[index] = value;
+    }
+    let stop = (0..BLOCK_LIMIT).find_map(|_| e.step(&image.permissions));
+    assert_eq!(stop, Some(want), "at {:#010x}", e.pc);
+    e
 }
 
 #[test]
@@ -353,7 +369,7 @@ fn thumb_data_offsets_and_stack_locals() {
 #[ignore = "requires an active WHP hypervisor"]
 fn invalid_calls_lists_and_thumb_service_calls() {
     for h in [
-        0xb400, 0xbc00, 0xc001, 0x4781, 0x47f8, 0xde00, 0xe800, 0xf800,
+        0xb400, 0xbc00, 0xc000, 0xc800, 0xc103, 0x4781, 0x47f8, 0xde00, 0xe800, 0xf800,
     ] {
         check(&thumb(&[h]), &[], Stop::Instruction(h.into()));
     }
@@ -370,7 +386,11 @@ fn invalid_calls_lists_and_thumb_service_calls() {
         0xe92d_8000,
         0xe8bd_2000,
         0xe8bd_c000,
-        0xe8b1_0001,
+        0xe8b1_0003, // LDM with base in list and writeback
+        0xe8a1_0003, // STM with writeback and another register before base
+        0xe89f_0001, // PC base
+        0xe8d1_0001, // user register bank
+        0xe8f1_8000, // exception return
     ] {
         check(&program(&[word]), &[], Stop::Instruction(word));
     }

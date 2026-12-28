@@ -172,6 +172,25 @@ skipped conditional stack operations and faults partway through a transfer.
 The [guest contract](README.md#arm-guest-contract) lists supported forms
 and explains which updates survive a fault.
 
+## v0.5.3 — General multiple-register transfers and ARMv5TE DSP (complete)
+
+The [runner](README.md#arm-guest-contract) supports all four ARM
+`LDM`/`STM` addressing modes, Thumb `LDMIA`/`STMIA` and ARMv5TE signed
+DSP arithmetic. Run `cargo run --locked --release -- run tests/fixtures/arm-dsp.elf --backend all`.
+The [example](tests/fixtures/arm-dsp.S) copies two vectors in Thumb state
+and computes their dot product in ARM state. The doubling step in `QDSUB`
+sets the sticky Q flag. Both backends returned `0x8000002b` with SP
+restored, three executed blocks, three translations and four WHP returns.
+Rebuilding all four ARM ELFs with Rust 1.100.1 reproduced identical bytes.
+
+The [transfer tests](src/arm/program/tests/multiple.rs) checked writeback,
+base overlap, conditional execution and faults after partial transfers.
+The [DSP tests](src/arm/program/tests/dsp.rs) checked signed products,
+saturation, accumulation overflow and Q across cached blocks. Shadow and
+TLB256 matched the interpreter with memory-backed registers and with
+r0–r7 pinned. The [quick register comparison](README.md#compare-armv5te-register-mappings)
+also verified all 300 measured trials.
+
 ## ARMv5TE guest support
 
 The milestones below are proposed. Keep register placement, helper calls,
@@ -192,16 +211,7 @@ spills on unseen inputs with identical guest results. Use the compiled
 ELF workloads to check whether the trace results generalize before
 choosing a default. Guest bring-up can proceed independently.
 
-### Next — General multiple-register transfers and ARMv5TE DSP
-
-Extend the JIT and interpreter with general ARM `LDM`/`STM`, Thumb
-`LDMIA`/`STMIA` and ARMv5TE DSP operations.
-
-**Done when** both backends agree with the interpreter on transfer order,
-writeback, skipped predicates and partial faults. Check saturation, signed
-multiply-accumulate results and the sticky Q flag across cached blocks.
-
-### Deliver exceptions and translate guest addresses
+### Next — Deliver exceptions and translate guest addresses
 
 Choose a reference CPU and document its alignment and abort behavior.
 Add banked registers, saved status registers, exception entry and return,

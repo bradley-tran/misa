@@ -128,11 +128,25 @@ pub(in crate::arm) fn block(
                 if h & 256 != 0 {
                     list |= 1 << if pop { 15 } else { 14 };
                 }
-                let ok = stack(&mut code, plan, backend, key, list, pop);
+                let ok = multiple(&mut code, plan, backend, key, Multiple::stack(list, pop));
                 if ok && list & 0x8000 != 0 {
                     return code;
                 }
                 ok
+            }
+            0xc000..=0xcfff => {
+                let rn = (h >> 8 & 7) as usize;
+                let list = h & 255;
+                let load = h & 0x800 != 0;
+                let op = Multiple {
+                    rn,
+                    list,
+                    load,
+                    up: true,
+                    before: false,
+                    writeback: !load || list & (1 << rn) == 0,
+                };
+                multiple(&mut code, plan, backend, key, op)
             }
             0xd000..=0xddff | 0xe000..=0xe7ff => {
                 let skip = if h < 0xe000 {

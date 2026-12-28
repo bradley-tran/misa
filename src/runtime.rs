@@ -20,6 +20,7 @@ global_asm!(
 vectors:
     .quad dispatch, page_fault, trap, soft_refill, page_fault_full, clear_shadow, instruction, linux_dispatch, reuse_dispatch
     .quad legacy_dispatch, native_dispatch, legacy_fault, native_fault, flat_refill, exit_trap
+    .quad mapped_fault, mapped_refill
 trap:
     // Reached from the JIT, a redirected #PF, or a host fetch failure.
     // A data miss can instead request host MMIO. In both cases unwind
@@ -175,6 +176,8 @@ legacy_fault:
     handle_page_fault flat_fault
 native_fault:
     handle_page_fault flat_fault, 1
+mapped_fault:
+    handle_page_fault protected_fault, 1
 "#,
     exec_key = const core::mem::offset_of!(Execution, key),
     exec_left = const core::mem::offset_of!(Execution, left),
@@ -201,32 +204,50 @@ fn stop<const PORT: u8>() -> ! {
 
 // Fixed, identity-mapped data RAM for translation experiments. No guest
 // page tables, devices or guest-specific exception delivery are involved.
-fn flat_access(va: u32, store: bool, shadow: bool) -> Option<u32> {
+fn flat_access<const MAPPED: bool>(va: u32, store: bool, shadow: bool) -> Option<(u32, bool)> {
     // SAFETY: the flat-memory VP has sole access to its execution prefix.
     let ctx = unsafe { &mut *((HIGH + STATE) as *mut Execution) };
     if shadow != (ctx.tlb_mask == 0) {
         stop::<BUG>();
     }
     ctx.faults += u32::from(shadow);
-    if va as usize >= RAM_SIZE {
+    let perms = if va as usize >= RAM_SIZE {
+        0
+    } else if MAPPED {
+        // SAFETY: one byte for each page in RAM, installed before entry.
+        unsafe { *((HIGH + FLAT_PERMS + va as usize / PAGE) as *const u8) }
+    } else {
+        FLAT_R | FLAT_W
+    };
+    if perms & (if store { FLAT_W } else { FLAT_R }) == 0 {
         ctx.fault_va = va;
         ctx.fault_kind = if store { WRITE_FAULT } else { READ_FAULT };
         return None;
     }
     ctx.refills += 1;
-    Some(ctx.tlb_mask)
+    Some((ctx.tlb_mask, perms & FLAT_W != 0))
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn flat_fault(address: u64, error: u64) -> u32 {
-    if address > u32::MAX as u64 || error & !2 != 0 {
+    flat_shadow::<false>(address, error)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn protected_fault(address: u64, error: u64) -> u32 {
+    flat_shadow::<true>(address, error)
+}
+
+fn flat_shadow<const MAPPED: bool>(address: u64, error: u64) -> u32 {
+    // A store after a successful read of an immutable page has P=1, W=1.
+    if address > u32::MAX as u64 || !(matches!(error, 0 | 2) || (MAPPED && error == 3)) {
         stop::<BUG>();
     }
-    if flat_access(address as u32, error != 0, true).is_none() {
+    let Some((_, writable)) = flat_access::<MAPPED>(address as u32, error & 2 != 0, true) else {
         return 1;
-    }
+    };
     let page = address as usize / PAGE;
-    let pte = (1u64 << 63) | (RAM + page * PAGE) as u64 | 3;
+    let pte = (1u64 << 63) | (RAM + page * PAGE) as u64 | if writable { 3 } else { 1 };
     // SAFETY: the address is in flat RAM and each VP owns its shadow table.
     unsafe {
         ((HIGH + SHADOW) as *mut u64).add(page).write_volatile(pte);
@@ -237,7 +258,16 @@ extern "C" fn flat_fault(address: u64, error: u64) -> u32 {
 
 #[unsafe(no_mangle)]
 extern "C" fn flat_refill(va: u32, store: u32) -> u64 {
-    let Some(mask) = flat_access(va, store != 0, false) else {
+    flat_soft::<false>(va, store)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn mapped_refill(va: u32, store: u32) -> u64 {
+    flat_soft::<true>(va, store)
+}
+
+fn flat_soft<const MAPPED: bool>(va: u32, store: u32) -> u64 {
+    let Some((mask, writable)) = flat_access::<MAPPED>(va, store != 0, false) else {
         return 0;
     };
     let index = ((va >> 12) & mask) as usize;
@@ -245,7 +275,11 @@ extern "C" fn flat_refill(va: u32, store: u32) -> u64 {
         stop::<BUG>();
     }
     // SAFETY: a bounded index within the VP's private software TLB.
-    unsafe { ((HIGH + TLB) as *mut Entry).add(index).write(Entry::new(va, va as usize, true)) };
+    unsafe {
+        ((HIGH + TLB) as *mut Entry)
+            .add(index)
+            .write(Entry::new(va, va as usize, writable))
+    };
     (HIGH + RAM + va as usize) as u64
 }
 

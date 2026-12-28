@@ -1,0 +1,190 @@
+//! Freestanding ARM ELF execution with immutable code and fixed permissions.
+use super::*;
+use crate::elf::{ARM_SP, ArmImage};
+use std::fmt;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stop {
+    Result(u32),
+    Fetch,
+    Read(u32),
+    Write(u32),
+    Alignment(u32),
+    Target(u32),
+    Instruction(u32),
+    Svc(u32),
+    Budget,
+}
+
+impl fmt::Display for Stop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Result(value) => write!(f, "result = {value:#010x}"),
+            Self::Fetch => write!(f, "instruction fetch denied"),
+            Self::Read(addr) => write!(f, "read denied at {addr:#010x}"),
+            Self::Write(addr) => write!(f, "write denied at {addr:#010x}"),
+            Self::Alignment(addr) => write!(f, "unaligned word access at {addr:#010x}"),
+            Self::Target(addr) => write!(f, "invalid ARM-state target {addr:#010x}"),
+            Self::Instruction(word) => write!(f, "unsupported instruction {word:#010x}"),
+            Self::Svc(imm) => write!(f, "unexpected SVC #{imm:#x}"),
+            Self::Budget => write!(f, "guest block limit reached"),
+        }
+    }
+}
+
+struct Machine<'a> {
+    vm: FlatVm,
+    image: &'a ArmImage,
+    backend: Backend,
+    plan: Plan,
+    translations: usize,
+    returns: usize,
+}
+
+impl<'a> Machine<'a> {
+    fn new(image: &'a ArmImage, backend: Backend, plan: Plan) -> Result<Self, String> {
+        let mut vm = FlatVm::mapped(backend, &plan, &image.permissions)?;
+        vm.ram().copy_from_slice(&image.ram);
+        state(&mut vm).r[13] = ARM_SP;
+        vm.prepare(image.entry.into(), BLOCK_LIMIT)?;
+        Ok(Self {
+            vm,
+            image,
+            backend,
+            plan,
+            translations: 0,
+            returns: 0,
+        })
+    }
+
+    // Fetch from the immutable image. Executable pages cannot be written
+    // or aliased, so neither fetch nor cached dispatch needs invalidation.
+    fn translate(&mut self, pc: u32, limit: usize) -> Result<bool, String> {
+        let at = pc as usize;
+        if at >= RAM_SIZE || pc & 3 != 0 || self.image.permissions[at / PAGE] & FLAT_X == 0 {
+            return Ok(false);
+        }
+        let n = limit.min((PAGE - at % PAGE) / 4);
+        let mut words = [0; BLOCK_WORDS];
+        for (word, chunk) in words
+            .iter_mut()
+            .zip(self.image.ram[at..at + n * 4].as_chunks::<4>().0)
+        {
+            *word = u32::from_le_bytes(*chunk);
+        }
+        let (code, _) = jit::block(&words[..n], pc, &self.plan, self.backend, false)?;
+        self.vm.install(pc.into(), &code)?;
+        self.translations += 1;
+        Ok(true)
+    }
+
+    fn execute(&mut self, limit: usize) -> Result<Stop, String> {
+        loop {
+            self.returns += 1;
+            let port = self.vm.run()?;
+            let ctx = *self.vm.context();
+            let pc = ctx.key as u32;
+            let instruction = || {
+                let i = pc as usize;
+                u32::from_le_bytes(self.image.ram[i..i + 4].try_into().unwrap())
+            };
+            return Ok(match port {
+                TRANSLATE => {
+                    if self.translate(pc, limit)? {
+                        continue;
+                    }
+                    self.vm.context().left -= 1;
+                    Stop::Fetch
+                }
+                RESULT => {
+                    let imm = instruction() & 0xff_ffff;
+                    let r = &state(&mut self.vm).r;
+                    if imm == 0 && r[7] == RESULT_CALL {
+                        Stop::Result(r[0])
+                    } else {
+                        Stop::Svc(imm)
+                    }
+                }
+                BUDGET => Stop::Budget,
+                TRAP => match ctx.fault_kind {
+                    READ_FAULT => Stop::Read(ctx.fault_va),
+                    WRITE_FAULT => Stop::Write(ctx.fault_va),
+                    ALIGN_FAULT => Stop::Alignment(ctx.fault_va),
+                    TARGET_FAULT => Stop::Target(ctx.fault_va),
+                    INSTRUCTION_FAULT => Stop::Instruction(instruction()),
+                    kind => return Err(format!("unexpected ARM runtime fault {kind}")),
+                },
+                _ => {
+                    return Err(format!(
+                        "unexpected ARM runtime exit {port:#x} at {pc:#010x}"
+                    ));
+                }
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn step(&mut self) -> Result<Option<Stop>, String> {
+        self.vm.context().left = 1;
+        self.vm.resume()?;
+        let stop = self.execute(1)?;
+        Ok((stop != Stop::Budget).then_some(stop))
+    }
+}
+
+fn backends(selection: &[Backend]) -> Result<&[Backend], String> {
+    if selection == Backend::ALL {
+        Ok(&BACKENDS)
+    } else if matches!(selection, [Backend::Shadow | Backend::Tlb256]) {
+        Ok(selection)
+    } else {
+        Err("ARM supports --backend shadow, tlb256 or all".into())
+    }
+}
+
+pub fn run_elf(bytes: &[u8], selection: &[Backend]) -> Result<(), String> {
+    let backends = backends(selection)?;
+    let image = ArmImage::load(bytes)?;
+    let mut first = None;
+    for &backend in backends {
+        let mut machine = Machine::new(&image, backend, Plan::new(false, &[]))?;
+        let stop = machine.execute(BLOCK_WORDS)?;
+        let vm = &mut machine.vm;
+        let cpu = *state(vm);
+        let ctx = *vm.context();
+        let pc = ctx.key;
+        if let Some((prev_stop, prev_pc, prev_cpu, ref ram)) = first {
+            if (stop, pc, cpu) != (prev_stop, prev_pc, prev_cpu) {
+                return Err(format!(
+                    "{}: ARM state mismatch at PC {pc:#010x}",
+                    backend.name()
+                ));
+            }
+            if let Some(i) = vm.ram().iter().zip(ram).position(|(a, b)| a != b) {
+                return Err(format!("{}: ARM RAM mismatch at {i:#010x}", backend.name()));
+            }
+        } else {
+            first = Some((stop, pc, cpu, vm.ram().to_vec()));
+        }
+        if matches!(stop, Stop::Result(_)) {
+            println!("{:7} {stop}", backend.name());
+        } else {
+            println!("{:7} trap at PC {pc:#010x}, {stop}", backend.name());
+        }
+        println!(
+            "        {} blocks executed, {} translated ({} bytes), {} cache flushes, {} WHP returns",
+            BLOCK_LIMIT - ctx.left,
+            machine.translations,
+            vm.code_bytes,
+            vm.flushes,
+            machine.returns
+        );
+    }
+    if !matches!(first, Some((Stop::Result(_), ..))) {
+        return Err("ARM guest stopped without a result".into());
+    }
+    Ok(())
+}

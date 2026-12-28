@@ -22,7 +22,7 @@ fn traces_decode_and_model_expected_traffic() {
         let e = reference::run(&trace, BLOCK_WORDS);
         assert_eq!(e.port, BREAK);
         assert_eq!(e.blocks, if name == "empty" { 1 } else { 1025 });
-        for backend in measure::BACKENDS {
+        for backend in BACKENDS {
             for variant in VARIANTS {
                 let blocks =
                     translate(&trace.words, &variant.plan(), backend, BLOCK_WORDS).unwrap();
@@ -34,14 +34,14 @@ fn traces_decode_and_model_expected_traffic() {
             assert_eq!(e.refills(Backend::Tlb256), [1024, 1024]);
         }
     }
-    for word in [0xffff_ffff, 0xe08f_0001, 0xe491_1004, 0xe59f_0000] {
+    for word in [0xffff_ffff, 0xe08f_0001, 0xe491_1004, 0xe59f_f000] {
         assert!(translate(&[word], &VARIANTS[0].plan(), Backend::Shadow, 1).is_err());
     }
 }
 
 fn compare(trace: &traces::Trace, limit: usize) {
     let expected = reference::run(trace, limit);
-    for backend in measure::BACKENDS {
+    for backend in BACKENDS {
         for variant in VARIANTS {
             let plan = variant.plan();
             let code = translate(&trace.words, &plan, backend, limit).unwrap();

@@ -1,4 +1,4 @@
-//! x64 block ABI for pretranslated programs. No guest register numbers here.
+//! x64 block ABI for pretranslated and demand-translated programs.
 //! R15 addresses Execution followed by guest state, R14 is the dispatcher.
 //! Pinning lasts from the entry stub through any number of cached blocks.
 use crate::{
@@ -56,7 +56,7 @@ impl Plan {
         } else {
             code.emit(&[0xb8]); // mov eax,key (zero-extend)
             code.imm(key);
-            code.emit(&[0x49, 0x89, 0x47, offset_of!(Execution, key) as u8]); // mov [r15+key],rax
+            code.key_from_ax();
         }
     }
 
@@ -135,17 +135,13 @@ impl Plan {
     pub fn address32(&self, code: &mut Code, backend: Backend, store: bool) {
         code.emit(&[0xf6, 0xc1, 3]); // test cl,3
         let aligned = code.jcc(4);
-        code.transfer(
-            Field {
-                offset: offset_of!(Execution, fault_va),
-                width: Width::W32,
-            },
-            Scratch::Cx as u8,
-            false,
-        );
-        code.put32(offset_of!(Execution, fault_kind), ALIGN_FAULT);
+        code.fault(Scratch::Cx, ALIGN_FAULT);
         self.trap(code);
         code.patch(aligned);
+        self.byte_address(code, backend, store);
+    }
+
+    pub fn byte_address(&self, code: &mut Code, backend: Backend, store: bool) {
         if backend.is_shadow() {
             return;
         }
@@ -187,6 +183,23 @@ impl Plan {
 pub struct Code(Vec<u8>);
 
 impl Code {
+    // EAX was written with a 32-bit target, zero-extending the full key.
+    pub fn key_from_ax(&mut self) {
+        self.emit(&[0x49, 0x89, 0x47, offset_of!(Execution, key) as u8]);
+    }
+
+    pub fn fault(&mut self, address: Scratch, kind: u32) {
+        self.transfer(
+            Field {
+                offset: offset_of!(Execution, fault_va),
+                width: Width::W32,
+            },
+            address as u8,
+            false,
+        );
+        self.put32(offset_of!(Execution, fault_kind), kind);
+    }
+
     pub fn emit(&mut self, bytes: &[u8]) {
         self.0.extend_from_slice(bytes);
     }
@@ -252,17 +265,41 @@ impl Code {
 pub struct FlatVm {
     vm: Vm,
     entry: u64,
+    first_free: usize,
+    next: usize,
     pub code_bytes: usize,
+    pub flushes: usize,
 }
 
 impl FlatVm {
     pub fn new(backend: Backend, plan: &Plan, blocks: &[(u64, Code)]) -> Result<Self, String> {
+        Self::start(backend, plan, blocks, None)
+    }
+
+    pub fn mapped(
+        backend: Backend,
+        plan: &Plan,
+        permissions: &[u8; FLAT_PAGES],
+    ) -> Result<Self, String> {
+        assert!(!plan.legacy);
+        Self::start(backend, plan, &[], Some(permissions))
+    }
+
+    fn start(
+        backend: Backend,
+        plan: &Plan,
+        blocks: &[(u64, Code)],
+        permissions: Option<&[u8; FLAT_PAGES]>,
+    ) -> Result<Self, String> {
         let mut vm = Vm::new(RAM_SIZE, CacheMode::Classic)?;
         let v = whp::vectors();
-        let (dispatch, handler) = if plan.legacy {
-            (v.legacy_dispatch, v.legacy_fault)
+        let (dispatch, handler, refill) = if let Some(perms) = permissions {
+            vm.memory()[FLAT_PERMS..FLAT_PERMS + FLAT_PAGES].copy_from_slice(perms);
+            (v.native_dispatch, v.mapped_fault, v.mapped_refill)
+        } else if plan.legacy {
+            (v.legacy_dispatch, v.legacy_fault, v.flat_refill)
         } else {
-            (v.native_dispatch, v.native_fault)
+            (v.native_dispatch, v.native_fault, v.flat_refill)
         };
         let mem = vm.memory();
         whp::install_x64(mem, handler);
@@ -294,20 +331,47 @@ impl FlatVm {
             }
             whp::publish(mem, key, target);
         }
-        vm.start(dispatch, v.exit_trap, v.flat_refill, 0)?;
+        vm.start(dispatch, v.exit_trap, refill, 0)?;
         let mut machine = Self {
             vm,
             entry,
+            first_free: next,
+            next,
             code_bytes: next - CODE_CACHE,
+            flushes: 0,
         };
         *machine.context() = Execution {
             tlb_mask: backend.entries().saturating_sub(1) as u32,
             trap: v.exit_trap,
-            refill: v.flat_refill,
+            refill,
             leave,
             ..Default::default()
         };
         Ok(machine)
+    }
+
+    // Only the stopped VP's host may replace a slot or recycle the arena.
+    // Entry and leave stubs stay resident below the first generated block.
+    pub fn install(&mut self, key: u64, code: &Code) -> Result<(), String> {
+        let len = code.0.len();
+        if len > SHADOW - self.first_free {
+            return Err("translated block exceeds code cache".into());
+        }
+        let mem = self.vm.memory();
+        if self.next + len > SHADOW {
+            mem[DISPATCH_TABLE..DISPATCH_TABLE + DISPATCH_SLOTS * SLOT_SIZE].fill(0);
+            self.next = self.first_free;
+            self.flushes += 1;
+        }
+        mem[self.next..self.next + len].copy_from_slice(&code.0);
+        whp::publish(mem, key, (HIGH + self.next) as u64);
+        self.next += len;
+        self.code_bytes += len;
+        self.resume()
+    }
+
+    pub fn resume(&mut self) -> Result<(), String> {
+        self.vm.redispatch(self.entry)
     }
 
     pub fn context(&mut self) -> &mut Execution {
@@ -331,7 +395,7 @@ impl FlatVm {
         ctx.faults = 0;
         ctx.fault_kind = 0;
         ctx.fault_va = 0;
-        self.vm.redispatch(self.entry)
+        self.resume()
     }
 
     pub fn run(&mut self) -> Result<u8, String> {

@@ -1,8 +1,8 @@
 # Misa roadmap
 
 Misa boots a single-hart RV32 Linux system from a writable ext2 disk
-and runs built-in ARM-state traces. The [ARMv5TE plan](#armv5te-guest-support)
-starts with a freestanding ELF and works toward a persistent Linux shell.
+and runs [freestanding ARM-state programs](README.md#run-an-arm-program).
+The [ARMv5TE plan](#armv5te-guest-support) works toward a persistent Linux shell.
 The [RV32 measurements](benchmarks/v0.4.1/report.md) compare Linux boot,
 memory access and disk I/O with and without translated block reuse on
 shadow paging and three software TLB sizes.
@@ -141,6 +141,22 @@ r0/r1 loop from 18.27 to 6.42 ns per iteration. Moving the same arithmetic
 to r4/r5 required the six-register plan to recover that gain. These results
 cover built-in ARM-state traces on flat RAM.
 
+## v0.5.1 — Run a freestanding ARM ELF (complete)
+
+Run `cargo run --locked --release -- run tests/fixtures/arm-checksum.elf --backend all`.
+The [runner](src/arm/program.rs) loads static, little-endian ARM ELF32
+programs into 4 MiB of RAM with immutable code and a guarded stack.
+It translates ARM-state blocks on demand and reports a result through
+`SVC #0`. See the [guest contract](README.md#arm-guest-contract) for the
+supported instructions and memory layout.
+
+The [Rust fixture](tests/fixtures/arm-checksum.rs) returned `0x6b5ad6ad`
+on shadow and TLB256. Each run executed 259 blocks with five translations
+and six WHP returns. Rebuilding with Rust 1.100.1 produced a byte-identical
+ELF. The [differential tests](src/arm/program/tests.rs) checked registers,
+flags, PC, faults and RAM against the [interpreter](src/arm/reference.rs)
+after each instruction and at the end of cached execution.
+
 ## ARMv5TE guest support
 
 The milestones below are proposed. Keep register placement, helper calls,
@@ -149,19 +165,6 @@ Keep ARM instruction semantics, exception state and address translation in
 the guest implementation. Retain the tests for 64-bit keys and register
 values so a future AArch64 frontend can reuse the backend. The current
 32-bit memory window remains a separate constraint.
-
-### Next — Run a freestanding ARM ELF
-
-Load a static, little-endian [ARM ELF32 executable](https://github.com/ARM-software/abi-aa/blob/main/aaelf32/aaelf32.rst)
-with an ARM-state entry, immutable code and a guarded stack. Translate
-on demand across pages. Add the arithmetic, shifts, byte transfers,
-PC-relative loads, calls and returns needed by a compiled checksum
-fixture. Define a result convention and report the PC on a fault.
-
-**Done when** an ARM port of the [checksum fixture](tests/fixtures/checksum.rs)
-returns `0x6b5ad6ad` on shadow and TLB256. Check registers, flags, PC,
-faults and RAM against the [interpreter](src/arm/reference.rs) in
-single-instruction and cached-block runs, including a stack guard fault.
 
 ### Parallel experiment — Profile-guided register selection
 
@@ -174,7 +177,7 @@ spills on unseen inputs with identical guest results. Use the compiled
 ELF workloads to check whether the trace results generalize before
 choosing a default. Guest bring-up can proceed independently.
 
-### Run mixed ARM and Thumb programs
+### Next — Run mixed ARM and Thumb programs
 
 Extend the integer decoder and interpreter with Thumb, ARM/Thumb calls
 and returns, multiple-register transfers and the ARMv5TE DSP operations.

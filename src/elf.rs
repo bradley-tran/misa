@@ -1,5 +1,4 @@
-//! Static RV32 ELF loading. Fixed guests use virtual pages, while supervisor
-//! guests start with an identity-linked physical image and no page tables.
+//! Static ELF32 validation and loading for RV32 and ARM guests.
 use crate::{
     abi::*,
     sv32::{MODE, R, V, W, X},
@@ -14,6 +13,140 @@ use std::collections::BTreeMap;
 const SP: u32 = 0x8000_0000;
 const STACK: u32 = 64 << 10;
 const MASK: u32 = PAGE as u32 - 1;
+
+fn header(bytes: &[u8]) -> Result<&FileHeader32<LE>, String> {
+    let header = FileHeader32::<LE>::parse(bytes).map_err(|e| e.to_string())?;
+    if !header.is_little_endian()
+        || header.e_type(LE) != ET_EXEC
+        || header.e_version(LE) != EV_CURRENT as u32
+        || header.e_ehsize(LE) as usize != size_of::<FileHeader32<LE>>()
+    {
+        return Err("expected a static little-endian ELF32 executable".into());
+    }
+    Ok(header)
+}
+
+pub fn is_arm(bytes: &[u8]) -> Result<bool, String> {
+    Ok(header(bytes)?.e_machine(LE) == EM_ARM)
+}
+
+fn load_segments(
+    header: &FileHeader32<LE>,
+    bytes: &[u8],
+    supervisor: bool,
+    mut install: impl FnMut(u32, u32, u32, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let entry = header.e_entry(LE);
+    let mut ranges = BTreeMap::new();
+    let mut executable_entry = false;
+    for ph in header
+        .program_headers(LE, bytes)
+        .map_err(|e| e.to_string())?
+    {
+        match ph.p_type(LE) {
+            PT_INTERP | PT_DYNAMIC | PT_TLS => {
+                return Err("dynamic loading and TLS are unsupported".into());
+            }
+            PT_GNU_STACK if ph.p_flags(LE) & PF_X != 0 => {
+                return Err("executable stacks are unsupported".into());
+            }
+            PT_LOAD => {}
+            _ => continue,
+        }
+        let va = ph.p_vaddr(LE);
+        let size = ph.p_memsz(LE);
+        let align = ph.p_align(LE);
+        let offset = ph.p_offset(LE);
+        if ph.p_filesz(LE) > size
+            || (align > 1 && (!align.is_power_of_two() || va % align != offset % align))
+            || (!supervisor && va & MASK != offset & MASK)
+        {
+            return Err(format!("invalid segment size or alignment at {va:#010x}"));
+        }
+        let data = ph
+            .data(LE, bytes)
+            .map_err(|_| format!("segment at {va:#010x} exceeds file"))?;
+        if size == 0 {
+            continue;
+        }
+        let flags = ph.p_flags(LE);
+        if ![PF_X, PF_R, PF_R | PF_X, PF_R | PF_W].contains(&flags)
+            && !(supervisor && flags == PF_R | PF_W | PF_X)
+        {
+            return Err(format!("unsupported segment permissions at {va:#010x}"));
+        }
+        if supervisor {
+            let end = va as u64 + size as u64;
+            if ph.p_paddr(LE) != va || end > RAM_SIZE as u64 {
+                return Err(format!(
+                    "expected identity-linked segment inside RAM at {va:#010x}"
+                ));
+            }
+            // In Bare mode disjoint segments may share a physical page.
+            if ranges
+                .range(..end)
+                .next_back()
+                .is_some_and(|(_, &limit)| limit > va as u64)
+            {
+                return Err(format!("overlapping physical segment at {va:#010x}"));
+            }
+            ranges.insert(va as u64, end);
+        }
+        install(va, size, flags, data)?;
+        if flags & PF_X != 0 && entry >= va && (entry - va) as u64 + 4 <= data.len() as u64 {
+            executable_entry = true;
+        }
+    }
+    if !executable_entry || entry & 3 != 0 {
+        return Err(format!("invalid executable entry point {:#010x}", entry));
+    }
+    Ok(())
+}
+
+pub const ARM_SP: u32 = RAM_SIZE as u32;
+pub const ARM_GUARD: u32 = ARM_SP - STACK - PAGE as u32;
+
+pub struct ArmImage {
+    pub entry: u32,
+    pub ram: Vec<u8>,
+    pub permissions: [u8; FLAT_PAGES],
+}
+
+impl ArmImage {
+    pub fn load(bytes: &[u8]) -> Result<Self, String> {
+        let header = header(bytes)?;
+        let flags = header.e_flags(LE);
+        if header.e_machine(LE) != EM_ARM || flags & !EF_ARM_ABI_FLOAT_SOFT != EF_ARM_EABI_VER5 {
+            return Err("expected an ARM EABI5 soft-float executable".into());
+        }
+        let mut image = Self {
+            entry: header.e_entry(LE),
+            ram: vec![0; RAM_SIZE],
+            permissions: [0; FLAT_PAGES],
+        };
+        image.permissions[(ARM_SP - STACK) as usize / PAGE..].fill(FLAT_R | FLAT_W);
+        load_segments(header, bytes, false, |va, size, flags, data| {
+            let start = va as usize;
+            if u64::from(va) + u64::from(size) > u64::from(ARM_GUARD) {
+                return Err(format!(
+                    "segment at {va:#010x} exceeds ARM RAM or overlaps stack or guard"
+                ));
+            }
+            let end = start + size as usize;
+            let pages = &mut image.permissions[start / PAGE..end.div_ceil(PAGE)];
+            if pages.iter().any(|&p| p != 0) {
+                return Err(format!("overlapping ARM segment at {va:#010x}"));
+            }
+            const {
+                assert!(FLAT_R as u32 == PF_R && FLAT_W as u32 == PF_W && FLAT_X as u32 == PF_X);
+            }
+            pages.fill(flags as u8);
+            image.ram[start..start + data.len()].copy_from_slice(data);
+            Ok(())
+        })?;
+        Ok(image)
+    }
+}
 
 #[derive(Clone)]
 pub struct Page {
@@ -39,14 +172,8 @@ impl Image {
     }
 
     fn parse(bytes: &[u8], supervisor: bool) -> Result<Self, String> {
-        let header = FileHeader32::<LE>::parse(bytes).map_err(|e| e.to_string())?;
-        if !header.is_little_endian()
-            || header.e_machine(LE) != EM_RISCV
-            || header.e_type(LE) != ET_EXEC
-            || header.e_flags(LE) != 0
-            || header.e_version(LE) != EV_CURRENT as u32
-            || header.e_ehsize(LE) as usize != size_of::<FileHeader32<LE>>()
-        {
+        let header = header(bytes)?;
+        if header.e_machine(LE) != EM_RISCV || header.e_flags(LE) != 0 {
             return Err("expected a little-endian RV32IMA static executable (ELF32, ILP32)".into());
         }
         let entry = header.e_entry(LE);
@@ -55,77 +182,15 @@ impl Image {
         } else {
             Self::new(entry)
         };
-        let mut ranges = BTreeMap::new();
-        let mut executable_entry = false;
-        for ph in header
-            .program_headers(LE, bytes)
-            .map_err(|e| e.to_string())?
-        {
-            match ph.p_type(LE) {
-                PT_INTERP | PT_DYNAMIC | PT_TLS => {
-                    return Err("dynamic loading and TLS are unsupported".into());
+        load_segments(header, bytes, supervisor, |va, size, flags, data| {
+            let mut pte = 0;
+            for (flag, bit) in [(PF_R, R), (PF_W, W), (PF_X, X)] {
+                if flags & flag != 0 {
+                    pte |= bit;
                 }
-                PT_GNU_STACK if ph.p_flags(LE) & PF_X != 0 => {
-                    return Err("executable stacks are unsupported".into());
-                }
-                PT_LOAD => {}
-                _ => continue,
             }
-            let va = ph.p_vaddr(LE);
-            let size = ph.p_memsz(LE);
-            let align = ph.p_align(LE);
-            let offset = ph.p_offset(LE);
-            if ph.p_filesz(LE) > size
-                || (align > 1 && (!align.is_power_of_two() || va % align != offset % align))
-                || (!supervisor && va & MASK != offset & MASK)
-            {
-                return Err(format!("invalid segment size or alignment at {va:#010x}"));
-            }
-            let data = ph
-                .data(LE, bytes)
-                .map_err(|_| format!("segment at {va:#010x} exceeds file"))?;
-            if size == 0 {
-                continue;
-            }
-            let flags = match ph.p_flags(LE) {
-                PF_X => X,
-                PF_R => R,
-                f if f == PF_R | PF_X => R | X,
-                f if f == PF_R | PF_W => R | W,
-                f if supervisor && f == PF_R | PF_W | PF_X => R | W | X,
-                _ => return Err(format!("unsupported segment permissions at {va:#010x}")),
-            };
-            if supervisor {
-                let end = va as u64 + size as u64;
-                if ph.p_paddr(LE) != va || end > RAM_SIZE as u64 {
-                    return Err(format!(
-                        "expected identity-linked segment inside RAM at {va:#010x}"
-                    ));
-                }
-                // In Bare mode disjoint segments may share a physical page.
-                if ranges
-                    .range(..end)
-                    .next_back()
-                    .is_some_and(|(_, &limit)| limit > va as u64)
-                {
-                    return Err(format!("overlapping physical segment at {va:#010x}"));
-                }
-                ranges.insert(va as u64, end);
-            }
-            image.segment(va, size, flags, data)?;
-            if flags & X != 0
-                && image.entry >= va
-                && (image.entry - va) as u64 + 4 <= data.len() as u64
-            {
-                executable_entry = true;
-            }
-        }
-        if !executable_entry || image.entry & 3 != 0 {
-            return Err(format!(
-                "invalid executable entry point {:#010x}",
-                image.entry
-            ));
-        }
+            image.segment(va, size, pte, data)
+        })?;
         Ok(image)
     }
 
@@ -257,6 +322,66 @@ mod tests {
     const ELF: &[u8] = include_bytes!("../tests/fixtures/checksum.elf");
     const TEXT: usize = 52;
     const DATA: usize = TEXT + 32;
+    const ARM: &[u8] = include_bytes!("../tests/fixtures/arm-checksum.elf");
+
+    #[test]
+    fn arm_pages_stack_and_detection() {
+        assert!(is_arm(ARM).unwrap());
+        assert!(!is_arm(ELF).unwrap());
+        assert!(Image::load(ARM).is_err());
+        assert!(Image::load_supervisor(ARM).is_err());
+        assert!(ArmImage::load(ELF).is_err());
+        let image = ArmImage::load(ARM).unwrap();
+        assert_eq!(image.entry, 0x10000);
+        assert_eq!(image.ram.len(), RAM_SIZE);
+        assert_eq!(image.ram[0x120ff], 255);
+        assert_eq!(&image.ram[0x12100..0x12104], &[0; 4]);
+        assert_eq!(image.permissions[0x10..0x12], [FLAT_R | FLAT_X; 2]);
+        assert_eq!(image.permissions[0x12], FLAT_R | FLAT_W);
+        let guard = ARM_GUARD as usize / PAGE;
+        assert!(image.permissions[0x13..=guard].iter().all(|&p| p == 0));
+        assert_eq!(image.permissions[guard + 1..], [FLAT_R | FLAT_W; 16]);
+    }
+
+    #[test]
+    fn arm_rejects_bad_headers_segments_and_entry() {
+        for len in [0, 51, 52, 112, 0x2000, 0x30ff] {
+            assert!(ArmImage::load(&ARM[..len]).is_err());
+        }
+        for (offset, value) in [
+            (0, 0),
+            (4, 0x010102),
+            (4, 0x010201),
+            (16, 0x0028_0003),
+            (24, 0x10001),
+            (24, 0x10002),
+            (24, 0x11024),
+            (24, 0x12000),
+            (36, EF_ARM_EABI_VER4),
+            (36, EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD),
+            (36, EF_ARM_EABI_VER5 | EF_ARM_BE8),
+            (TEXT + 24, PF_R | PF_W | PF_X),
+            (DATA, PT_INTERP),
+            (DATA, PT_DYNAMIC),
+            (DATA, PT_TLS),
+            (DATA + 8, 0x11000),
+            (DATA + 8, ARM_GUARD),
+            (DATA + 8, ARM_GUARD + PAGE as u32),
+            (DATA + 8, ARM_SP),
+            (DATA + 8, 0xffff_f000),
+            (DATA + 20, 255),
+            (DATA + 20, u32::MAX),
+            (DATA + 28, 3),
+            (DATA + 4, 0xffff_f000),
+        ] {
+            let mut bytes = ARM.to_vec();
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(
+                ArmImage::load(&bytes).is_err(),
+                "offset {offset}, value {value:#x}"
+            );
+        }
+    }
 
     fn changed(offset: usize, value: u32) -> Vec<u8> {
         let mut bytes = ELF.to_vec();

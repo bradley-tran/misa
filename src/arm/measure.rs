@@ -2,8 +2,6 @@ use super::{reference::Expected, traces::Trace, *};
 use crate::bench::{host_info, stats::quartiles};
 use std::{fmt::Write, fs, path::Path, time::Instant};
 
-pub(super) const BACKENDS: [Backend; 2] = [Backend::Shadow, Backend::Tlb256];
-
 struct Trial {
     ns: [u64; 2],
     bytes: usize,

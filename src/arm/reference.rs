@@ -1,6 +1,8 @@
-//! Independent scalar interpretation of the benchmark encodings. Count
+//! Independent scalar interpretation of ARM words. Count
 //! register accesses and record page visits here, outside timed code.
-use super::{traces::Trace, *};
+use super::{program::Stop, traces::Trace, *};
+
+#[derive(Default)]
 
 pub struct Expected {
     pub cpu: State,
@@ -65,18 +67,257 @@ impl Expected {
     }
 }
 
+// The encoding checks and flag calculations here are independent of the
+// emitter. Benchmarks use the same operations with unrestricted data RAM.
+fn passes(s: &State, cond: u32) -> bool {
+    match cond {
+        0 => s.z == 1,
+        1 => s.z == 0,
+        2 => s.c == 1,
+        3 => s.c == 0,
+        4 => s.n == 1,
+        5 => s.n == 0,
+        6 => s.v == 1,
+        7 => s.v == 0,
+        8 => s.c == 1 && s.z == 0,
+        9 => s.c == 0 || s.z == 1,
+        10 => s.n == s.v,
+        11 => s.n != s.v,
+        12 => s.z == 0 && s.n == s.v,
+        13 => s.z == 1 || s.n != s.v,
+        _ => true,
+    }
+}
+
+fn shifted(value: u32, kind: u32, n: u32, carry: u8) -> (u32, u8) {
+    let bit = |i: u32| ((value >> i) & 1) as u8;
+    match (kind, n) {
+        (0, 0) => (value, carry),
+        (0, _) => (value << n, bit(32 - n)),
+        (1, 0) => (0, bit(31)),
+        (1, _) => (value >> n, bit(n - 1)),
+        (2, 0) => (((value as i32) >> 31) as u32, bit(31)),
+        (2, _) => (((value as i32) >> n) as u32, bit(n - 1)),
+        (_, 0) => ((u32::from(carry) << 31) | (value >> 1), bit(0)),
+        _ => (value.rotate_right(n), bit(n - 1)),
+    }
+}
+
+impl Expected {
+    #[cfg(test)]
+    pub fn from_image(image: &crate::elf::ArmImage) -> Self {
+        let mut cpu = State::default();
+        cpu.r[13] = crate::elf::ARM_SP;
+        Self {
+            cpu,
+            pc: image.entry,
+            ram: image.ram.clone(),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn step(&mut self, permissions: &[u8; FLAT_PAGES]) -> Option<Stop> {
+        let i = self.pc as usize;
+        if !i.is_multiple_of(4) || i >= self.ram.len() || permissions[i / PAGE] & FLAT_X == 0 {
+            return Some(Stop::Fetch);
+        }
+        let word = u32::from_le_bytes(self.ram[i..i + 4].try_into().unwrap());
+        self.instruction(word, permissions).err()
+    }
+
+    fn instruction(&mut self, word: u32, perms: &[u8; FLAT_PAGES]) -> Result<(), Stop> {
+        self.instructions += 1;
+        let invalid = Stop::Instruction(word);
+        if word >> 28 == 15 {
+            return Err(invalid);
+        }
+        let mut next = self.pc + 4;
+        if passes(&self.cpu, word >> 28) {
+            let src = (word >> 16 & 15) as usize;
+            let dest = (word >> 12 & 15) as usize;
+            let rm = (word & 15) as usize;
+            match word >> 25 & 7 {
+                0 if word & 0x0fff_fff0 == 0x012f_ff10 && rm < 15 => {
+                    next = self.cpu.r[rm];
+                    if next & 3 != 0 {
+                        return Err(Stop::Target(next));
+                    }
+                }
+                0 | 1 => self.compute(word, src, dest, rm)?,
+                2 | 3 => self.memory(word, src, dest, rm, perms)?,
+                5 => {
+                    let offset = ((word & 0xff_ffff) as i32 ^ 0x80_0000) - 0x80_0000;
+                    if word & 0x0100_0000 != 0 {
+                        self.cpu.r[14] = next;
+                    }
+                    next = (self.pc + 8).wrapping_add_signed(offset * 4);
+                }
+                7 if word & 0x0100_0000 != 0 => {
+                    let imm = word & 0xff_ffff;
+                    return Err(if imm == 0 && self.cpu.r[7] == RESULT_CALL {
+                        Stop::Result(self.cpu.r[0])
+                    } else {
+                        Stop::Svc(imm)
+                    });
+                }
+                _ => return Err(invalid),
+            }
+        }
+        self.pc = next;
+        Ok(())
+    }
+
+    fn compute(&mut self, word: u32, src: usize, dest: usize, rm: usize) -> Result<(), Stop> {
+        let invalid = Stop::Instruction(word);
+        let op = word >> 21 & 15;
+        let update = word & 0x0010_0000 != 0;
+        if src == 15 || dest == 15 {
+            return Err(invalid);
+        }
+        let s = &mut self.cpu;
+        let lhs = match op {
+            13 | 15 if src != 0 => return Err(invalid),
+            13 | 15 => 0,
+            8 | 10 if !update || dest != 0 => return Err(invalid),
+            _ => {
+                self.reads[src] += 1;
+                s.r[src]
+            }
+        };
+        let (rhs, mut carry) = if word & 0x0200_0000 != 0 {
+            let n = (word >> 7) & 30;
+            let val = (word & 255).rotate_right(n);
+            (val, if n == 0 { s.c } else { (val >> 31) as u8 })
+        } else {
+            if rm == 15 || word & 16 != 0 {
+                return Err(invalid);
+            }
+            self.reads[rm] += 1;
+            shifted(s.r[rm], word >> 5 & 3, word >> 7 & 31, s.c)
+        };
+        let mut overflow = s.v;
+        let result = match op {
+            0 | 8 => lhs & rhs,
+            1 => lhs ^ rhs,
+            2 | 10 => {
+                carry = u8::from(lhs >= rhs);
+                overflow = u8::from((lhs as i32).checked_sub(rhs as i32).is_none());
+                lhs.wrapping_sub(rhs)
+            }
+            4 => {
+                carry = u8::from(lhs.checked_add(rhs).is_none());
+                overflow = u8::from((lhs as i32).checked_add(rhs as i32).is_none());
+                lhs.wrapping_add(rhs)
+            }
+            12 => lhs | rhs,
+            13 => rhs,
+            14 => lhs & !rhs,
+            15 => !rhs,
+            _ => return Err(invalid),
+        };
+        if update {
+            s.n = (result >> 31) as u8;
+            s.z = u8::from(result == 0);
+            s.c = carry;
+            s.v = overflow;
+        }
+        if op != 8 && op != 10 {
+            self.writes[dest] += 1;
+            s.r[dest] = result;
+        }
+        Ok(())
+    }
+
+    fn memory(
+        &mut self,
+        word: u32,
+        src: usize,
+        dest: usize,
+        rm: usize,
+        perms: &[u8; FLAT_PAGES],
+    ) -> Result<(), Stop> {
+        let invalid = Stop::Instruction(word);
+        let load = word & 0x0010_0000 != 0;
+        let byte = word & 0x0040_0000 != 0;
+        let pre = word & 0x0100_0000 != 0;
+        let writeback = match (pre, word & 0x0020_0000 != 0) {
+            (false, true) => return Err(invalid),
+            (true, false) => false,
+            _ => true,
+        };
+        if dest == 15 || (writeback && (src == dest || src == 15)) {
+            return Err(invalid);
+        }
+        let r = &mut self.cpu.r;
+        let offset = if word & 0x0200_0000 == 0 {
+            word & 0xfff
+        } else {
+            if writeback || src == 15 || word & 0xff0 != 0 || rm == 15 {
+                return Err(invalid);
+            }
+            self.reads[rm] += 1;
+            r[rm]
+        };
+        let base = if src == 15 {
+            if !load {
+                return Err(invalid);
+            }
+            self.pc + 8
+        } else {
+            self.reads[src] += 1;
+            r[src]
+        };
+        let adjusted = if word & 0x0080_0000 == 0 {
+            base.wrapping_sub(offset)
+        } else {
+            base.wrapping_add(offset)
+        };
+        let addr = if pre { adjusted } else { base };
+        if !byte && addr & 3 != 0 {
+            return Err(Stop::Alignment(addr));
+        }
+        let pos = addr as usize;
+        let page = pos / PAGE;
+        let flags = perms.get(page).copied().unwrap_or(0);
+        if load && flags & FLAT_R == 0 {
+            return Err(Stop::Read(addr));
+        }
+        if !load && flags & FLAT_W == 0 {
+            return Err(Stop::Write(addr));
+        }
+        self.pages.push(page);
+        if load {
+            self.writes[dest] += 1;
+            r[dest] = if byte {
+                self.ram[pos].into()
+            } else {
+                u32::from_le_bytes(self.ram[pos..pos + 4].try_into().unwrap())
+            };
+        } else {
+            self.reads[dest] += 1;
+            if byte {
+                self.ram[pos] = r[dest] as u8;
+            } else {
+                self.ram[pos..pos + 4].copy_from_slice(&r[dest].to_le_bytes());
+            }
+        }
+        if writeback {
+            self.reads[src] += 1; // generated update re-reads the base
+            self.writes[src] += 1;
+            r[src] = adjusted;
+        }
+        Ok(())
+    }
+}
+
 pub fn run(trace: &Trace, limit: usize) -> Expected {
     let mut e = Expected {
         cpu: trace.input,
         ram: trace.ram.clone(),
         pc: BASE,
         port: BREAK,
-        fault: (0, 0),
-        blocks: 0,
-        instructions: 0,
-        reads: [0; 15],
-        writes: [0; 15],
-        pages: Vec::new(),
+        ..Expected::default()
     };
     let mut remaining = 0;
     loop {
@@ -90,97 +331,18 @@ pub fn run(trace: &Trace, limit: usize) -> Expected {
         if instr == STOP {
             return e;
         }
-        e.instructions += 1;
-        let mut next = e.pc + 4;
-        let pass = match instr >> 28 {
-            0 => e.cpu.z == 1,
-            1 => e.cpu.z == 0,
-            2 => e.cpu.c == 1,
-            3 => e.cpu.c == 0,
-            14 => true,
-            _ => panic!("unsupported predicate"),
-        };
         if (instr >> 25) & 7 == 5 {
             remaining = 0;
         }
-        if pass {
-            let a = (instr >> 16 & 15) as usize;
-            let d = (instr >> 12 & 15) as usize;
-            let b = (instr & 15) as usize;
-            let s = &mut e.cpu;
-            match instr >> 26 & 3 {
-                0 => {
-                    let x = s.r[a];
-                    e.reads[a] += 1;
-                    let opcode = (instr >> 21) & 15;
-                    let y = if instr & (1 << 25) == 0 {
-                        e.reads[b] += 1;
-                        s.r[b]
-                    } else {
-                        instr & 255
-                    };
-                    if opcode == 8 {
-                        let result = x & y;
-                        s.n = (result >> 31) as u8;
-                        s.z = u8::from(result == 0);
-                    } else {
-                        s.r[d] = match opcode {
-                            1 => x ^ y,
-                            2 => {
-                                let result = x.wrapping_sub(y);
-                                s.n = (result >> 31) as u8;
-                                s.z = u8::from(result == 0);
-                                s.c = u8::from(x >= y);
-                                s.v = u8::from((x as i32).checked_sub(y as i32).is_none());
-                                result
-                            }
-                            4 => x.wrapping_add(y),
-                            _ => panic!("unsupported ALU"),
-                        };
-                        e.writes[d] += 1;
-                    }
-                }
-                1 => {
-                    let addr = s.r[a];
-                    let load = instr & (1 << 20) != 0;
-                    e.reads[a] += 1;
-                    if addr & 3 != 0 || addr as usize >= RAM_SIZE {
-                        e.fault = (
-                            if addr & 3 != 0 {
-                                ALIGN_FAULT
-                            } else if load {
-                                READ_FAULT
-                            } else {
-                                WRITE_FAULT
-                            },
-                            addr,
-                        );
-                        e.port = TRAP;
-                        return e;
-                    }
-                    let pos = addr as usize;
-                    e.pages.push(pos / PAGE);
-                    let word = &mut e.ram[pos..pos + 4];
-                    if load {
-                        s.r[d] = u32::from_le_bytes(word.try_into().unwrap());
-                        e.writes[d] += 1;
-                    } else {
-                        word.copy_from_slice(&s.r[d].to_le_bytes());
-                        e.reads[d] += 1;
-                    }
-                    if instr & (1 << 24) == 0 {
-                        s.r[a] = addr.wrapping_add(instr & 0xfff);
-                        e.reads[a] += 1; // generated post-index update re-reads base
-                        e.writes[a] += 1;
-                    }
-                }
-                2 => {
-                    let offset = ((instr & 0xff_ffff) as i32 ^ 0x80_0000) - 0x80_0000;
-                    next = (e.pc + 8).wrapping_add_signed(offset * 4);
-                }
-                _ => panic!("unsupported encoding"),
-            }
+        if let Err(stop) = e.instruction(instr, &[FLAT_R | FLAT_W; FLAT_PAGES]) {
+            e.fault = match stop {
+                Stop::Read(va) => (READ_FAULT, va),
+                Stop::Write(va) => (WRITE_FAULT, va),
+                Stop::Alignment(va) => (ALIGN_FAULT, va),
+                _ => panic!("unexpected trace stop {stop}"),
+            };
+            e.port = TRAP;
+            return e;
         }
-        e.pc = next;
     }
 }

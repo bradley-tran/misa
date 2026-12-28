@@ -5,10 +5,11 @@ translation and Windows Hypervisor Platform (WHP). The long-term goal is to run
 non-native Linux distributions on Windows.
 
 Misa boots [RV32 Linux into a persistent BusyBox shell](#boot-linux) and
-runs freestanding RV32IMA ELF programs on one emulated hart. Use
-`misa run` for a fixed memory layout or [`misa run-s`](#run-a-supervisor-program)
-to manage page tables, run user code and handle exceptions in the guest.
-Misa translates RISC-V instructions to x64 and executes the generated code
+runs freestanding RV32IMA and [ARMv5TE](#run-an-arm-program) programs.
+`misa run` detects the architecture from the ELF header. The RV32
+[`misa run-s`](#run-a-supervisor-program) command also lets the guest
+manage page tables, run user code and handle exceptions.
+Misa translates guest instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
 whether the x64 MMU can accelerate RISC-V Sv32 data accesses.
 
@@ -228,6 +229,8 @@ Compare both image digests before and after.
 
 ## Run a program with fixed mappings
 
+For RV32, run the bundled checksum on all four backends.
+
 ```powershell
 cargo run --release -- run tests/fixtures/checksum.elf --backend all
 ```
@@ -240,7 +243,7 @@ each byte from 0 through 255, then returns and reports the result.
 Use `misa run program.elf` for the default shadow backend or add
 `--backend tlb64`, `tlb256`, `tlb1024` or `all`. With `all`, Misa checks the
 outcome, registers, PC, privilege, CSRs, reservation and all 4 MiB of RAM
-across fresh partitions. Both ELF commands accept the same backend options.
+across fresh partitions. Both RV32 ELF commands accept the same backend options.
 
 ### Guest contract
 
@@ -261,6 +264,53 @@ across fresh partitions. Both ELF commands accept the same backend options.
   Other environment calls, breakpoints and faults stop the program, report
   the guest PC, `scause` and `stval`, and return a failing process status.
 
+## Run an ARM program
+
+```powershell
+cargo run --locked --release -- run tests/fixtures/arm-checksum.elf --backend all
+```
+
+Expect `result = 0x6b5ad6ad` twice. The [Rust fixture](tests/fixtures/arm-checksum.rs)
+reads a zero-initialized seed, saves it on the stack and calls a checksum
+function on a second page. The loop loads each byte from 0 through 255,
+rotates the accumulator left by five bits and adds the byte.
+
+ARM defaults to `shadow`. Use `--backend tlb256` for the software TLB or
+`--backend all` to compare the outcome, r0–r14, PC, NZCV and all 4 MiB of
+RAM in fresh partitions. The [runner](src/arm/program.rs) translates up to
+64 instructions at a time, stopping at control transfers and page boundaries.
+It uses the memory-backed register plan. The [register experiment](#compare-armv5te-register-mappings)
+remains available separately.
+
+### ARM guest contract
+
+- Supply a static, little-endian ARM ELF32 `ET_EXEC` with EABI5 flags
+  (`0x05000000` or `0x05000200`). The entry must be a word-aligned ARM
+  instruction in executable file data. Dynamic loading, TLS, executable
+  stacks, runtime relocations and Linux system calls are unsupported.
+- Link `PT_LOAD` virtual addresses below `0x003ef000`. Use separate 4 KiB
+  pages for each segment with matching file and virtual page offsets.
+  Permissions may be R, RW, X or RX. The loader zero-fills the remainder
+  of each segment. Unmapped pages and the guard page at `0x003ef000` fault.
+- The 64 KiB stack grows down from `sp = 0x00400000`. All other general
+  registers and NZCV start at zero. Code is immutable and word accesses
+  must be aligned. The guest has no MMU or exception handler.
+- Put the unsigned result in `r0`, set `r7 = 0x4d495341` and execute
+  `SVC #0`. Other service calls, unsupported instructions, invalid targets,
+  memory faults and exhaustion of the 100,000-block budget stop execution
+  with a failing status and a diagnostic at the guest PC.
+
+The [translator](src/arm/jit.rs) supports this ARM-state integer subset.
+
+| Operation | Supported forms |
+| --- | --- |
+| Conditions | All ordinary conditions from EQ through AL, with NZCV updates |
+| Data processing | `AND`, `EOR`, `SUB`, `ADD`, `TST`, `CMP`, `ORR`, `MOV`, `BIC`, `MVN` on r0–r14. Rotated immediates, immediate shifts (`LSL`, `LSR`, `ASR`, `ROR`) and `RRX` |
+| Transfers | `LDR`, `STR`, `LDRB`, `STRB` with signed immediate offsets, pre/post indexing or unshifted register offsets without writeback. PC-relative literal loads read PC + 8 |
+| Control | `B`, `BL`, word-aligned ARM-state `BX` and the result `SVC` |
+
+Thumb, DSP instructions, privileged execution and AArch64 are outside this subset.
+
 ## Run a supervisor program
 
 ```powershell
@@ -278,7 +328,7 @@ executes `FENCE.I` and repeats the calculation with 3. The fixture reports
 
 ### Supervisor guest contract
 
-- Use the same static ELF32 format. Link each nonempty `PT_LOAD` with
+- Use the [RV32 static ELF32 format](#guest-contract). Link each nonempty `PT_LOAD` with
   `p_vaddr == p_paddr` inside `0x00000000..0x00400000` (end exclusive).
   Segments may share a page if their byte ranges are disjoint. RWX is
   also accepted. The aligned entry must lie in executable file data.
@@ -303,9 +353,8 @@ executes `FENCE.I` and repeats the calculation with 3. The fixture reports
 
 ## Rebuild the examples
 
-Both [checksum.elf](tests/fixtures/checksum.elf) and
-[supervisor.elf](tests/fixtures/supervisor.elf) are included for normal builds
-and tests. The [build script](tests/fixtures/build.ps1) uses Rust's bundled
+All three ELFs are included for normal builds and tests.
+The [RV32 build script](tests/fixtures/build.ps1) uses Rust's bundled
 assembler and linker. It enables M, A, Zicsr and Zifencei for the supervisor
 example. To regenerate both binaries with Rust 1.100.1, run these commands
 from the repository root.
@@ -314,6 +363,19 @@ from the repository root.
 rustup target add riscv32i-unknown-none-elf
 .\tests\fixtures\build.ps1
 ```
+
+To regenerate [arm-checksum.elf](tests/fixtures/arm-checksum.elf) with
+Rust 1.100.1, run the following from the repository root.
+
+```powershell
+rustup target add armv5te-unknown-linux-gnueabi
+.\tests\fixtures\build-arm.ps1
+```
+
+The [ARM build script](tests/fixtures/build-arm.ps1) uses the target's
+`core` library to compile a `no_std` object. Rust's bundled `rust-lld` links
+it directly using the [freestanding layout](tests/fixtures/arm-checksum.ld).
+The executable has no Linux startup code or libc dependency.
 
 ## Run the demos
 
@@ -396,12 +458,13 @@ against an [independent interpreter](src/arm/reference.rs). Find
 or its `quick/` subdirectory. The [report](benchmarks/arm-registers/report.md)
 explains the timing boundaries and how spill counts are derived.
 
-The [ARM translator](src/arm.rs) accepts only the encodings used by these
-traces, with immutable code and aligned word accesses to flat data RAM.
-ARM ELF loading, Thumb, privileged operation, an ARM MMU and AArch64
-execution remain outside the experiment.
+The benchmark pretranslates immutable trace words and uses separate flat
+data RAM. The [ARM ELF runner](#run-an-arm-program) shares the instruction
+emitter and checks the loaded image's page permissions on demand.
 
 ## How the prototype works
+
+The RV32 execution path works as follows.
 
 1. The [host](src/machine.rs) sets up one x64 virtual processor in long mode.
    The low 4 GiB of its linear address space are reserved for RV32 virtual
@@ -455,7 +518,7 @@ use the original single-level dispatcher and 1 MiB of code storage.
 
 ## Scope
 
-Both runners support RV32IMA and `FENCE.I`. Misaligned instruction targets,
+Both RV32 runners support RV32IMA and `FENCE.I`. Misaligned instruction targets,
 halfwords and words trap. The JIT emits native multiply and divide sequences.
 The partition runtime executes LR/SC and all nine word AMOs through the
 guest page walker. One reservation covers an aligned physical word. A new
@@ -487,8 +550,9 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The first command runs host-side tests, including both ELFs in an
-[independent Rust interpreter](src/reference.rs) with its own Sv32 walker.
+The first command runs host-side tests, including both RV32 ELFs in an
+[independent Rust interpreter](src/reference.rs) with its own Sv32 walker
+and the ARM checksum in the [ARM interpreter](src/arm/reference.rs).
 The second also creates WHP
 partitions. [Differential tests](src/reference/whp.rs) compare the JIT with the
 interpreter after each instruction on all four backends and the full-clear
@@ -500,3 +564,9 @@ eviction, traps, selective invalidation and the demo and benchmark counters.
 The [Linux dispatcher tests](src/reference/whp/linux.rs) also exercise
 cache hits across remaps and fences, execute permission changes, patches
 to the final word of a block, MMIO and timer delivery.
+
+The [ARM differential tests](src/arm/program/tests.rs) cover shadow and
+TLB256 with memory-backed registers and with r0–r7 pinned. They compare
+each instruction and the final cached execution with the interpreter,
+including failed predicates, stack guard faults and writes to code.
+Separate tests force dispatch collisions and code-cache eviction.

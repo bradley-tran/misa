@@ -16,6 +16,12 @@ pub fn dispatch_slot(key: u64) -> usize {
 }
 pub const TLB: usize = 0x9_0000;
 pub const TRACKER: usize = 0x9_4000;
+// One ELF permission byte per identity-mapped page, outside guest RAM.
+pub const FLAT_PERMS: usize = TRACKER + PAGE;
+pub const FLAT_PAGES: usize = RAM_SIZE / PAGE;
+pub const FLAT_X: u8 = 1;
+pub const FLAT_W: u8 = 2;
+pub const FLAT_R: u8 = 4;
 pub const CODE_CACHE: usize = 0x10_0000;
 pub const SHADOW: usize = 0x20_0000;
 // One 8-byte x64 leaf entry for each of the 2^20 RV32 virtual pages.
@@ -43,6 +49,8 @@ pub struct Vectors {
     pub native_fault: u64,
     pub flat_refill: u64,
     pub exit_trap: u64,
+    pub mapped_fault: u64,
+    pub mapped_refill: u64,
 }
 
 // Common prefix of an execution context. Guest registers and flags follow
@@ -219,7 +227,8 @@ const _: () = {
     assert!(DISPATCH_TABLE + DISPATCH_SLOTS * SLOT_SIZE <= TLB);
     assert!(TLB + Backend::Tlb1024.entries() * size_of::<Entry>() <= TRACKER);
     assert!(TRACKER.is_multiple_of(PAGE));
-    assert!(TRACKER + size_of::<ShadowTracker>() <= CODE_CACHE);
+    assert!(TRACKER + size_of::<ShadowTracker>() <= FLAT_PERMS);
+    assert!(FLAT_PERMS + FLAT_PAGES <= CODE_CACHE);
     assert!(SHADOW_TABLES == 32 * 64);
     assert!(SHADOW_TABLES * SHADOW_SPAN == HIGH);
 };

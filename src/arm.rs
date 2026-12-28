@@ -1,4 +1,4 @@
-//! ARM-state guests and the register-mapping traces share the x64 emitter.
+//! ARM and Thumb guests and the register-mapping traces share the x64 emitter.
 mod jit;
 mod measure;
 mod program;
@@ -18,6 +18,7 @@ use std::mem::offset_of;
 
 const TARGET_FAULT: u32 = 4;
 const INSTRUCTION_FAULT: u32 = 5;
+const FETCH_FAULT: u32 = 6;
 const BACKENDS: [Backend; 2] = [Backend::Shadow, Backend::Tlb256];
 
 const BASE: u32 = 0x8000_0000;

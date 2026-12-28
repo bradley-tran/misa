@@ -6,6 +6,7 @@ non-native Linux distributions on Windows.
 
 Misa boots [RV32 Linux into a persistent BusyBox shell](#boot-linux) and
 runs freestanding RV32IMA and [ARMv5TE](#run-an-arm-program) programs.
+ARM programs can mix ARM and Thumb functions.
 `misa run` detects the architecture from the ELF header. The RV32
 [`misa run-s`](#run-a-supervisor-program) command also lets the guest
 manage page tables, run user code and handle exceptions.
@@ -275,18 +276,34 @@ reads a zero-initialized seed, saves it on the stack and calls a checksum
 function on a second page. The loop loads each byte from 0 through 255,
 rotates the accumulator left by five bits and adds the byte.
 
+To try calls between ARM and Thumb, run the same [assembly program](tests/fixtures/arm-mixed.S)
+from each entry point.
+
+```powershell
+cargo run --locked --release -- run tests/fixtures/arm-mixed-arm.elf --backend all
+cargo run --locked --release -- run tests/fixtures/arm-mixed-thumb.elf --backend all
+```
+
+Each command prints `result = 0x0000002a` twice. A Thumb loop sums 6 down
+to 1 and calls an ARM function on another page to double the sum. Both
+paths check that r4 survives the nested calls and return through the stack.
+
 ARM defaults to `shadow`. Use `--backend tlb256` for the software TLB or
-`--backend all` to compare the outcome, r0–r14, PC, NZCV and all 4 MiB of
-RAM in fresh partitions. The [runner](src/arm/program.rs) translates up to
-64 instructions at a time, stopping at control transfers and page boundaries.
-It uses the memory-backed register plan. The [register experiment](#compare-armv5te-register-mappings)
+`--backend all` to compare the outcome, r0–r14, PC, instruction set, NZCV
+and all 4 MiB of RAM in fresh partitions. The [runner](src/arm/program.rs)
+translates up to 64 instructions at a time, stopping at control transfers
+and page boundaries. The dispatch key includes the instruction set so the
+same address can execute in both states. The runner uses the memory-backed
+register plan. The [register experiment](#compare-armv5te-register-mappings)
 remains available separately.
 
 ### ARM guest contract
 
 - Supply a static, little-endian ARM ELF32 `ET_EXEC` with EABI5 flags
-  (`0x05000000` or `0x05000200`). The entry must be a word-aligned ARM
-  instruction in executable file data. Dynamic loading, TLS, executable
+  (`0x05000000` or `0x05000200`). In the [ELF entry point](https://github.com/ARM-software/abi-aa/blob/main/aaelf32/aaelf32.rst),
+  bit 0 selects Thumb when set. Clear this bit to get the instruction
+  address. Executable file data must contain the first halfword for Thumb
+  or a word-aligned four-byte instruction for ARM. Dynamic loading, TLS, executable
   stacks, runtime relocations and Linux system calls are unsupported.
 - Link `PT_LOAD` virtual addresses below `0x003ef000`. Use separate 4 KiB
   pages for each segment with matching file and virtual page offsets.
@@ -298,7 +315,7 @@ remains available separately.
 - Put the unsigned result in `r0`, set `r7 = 0x4d495341` and execute
   `SVC #0`. Other service calls, unsupported instructions, invalid targets,
   memory faults and exhaustion of the 100,000-block budget stop execution
-  with a failing status and a diagnostic at the guest PC.
+  with a failing status and a diagnostic showing the guest PC and instruction set.
 
 The [translator](src/arm/jit.rs) supports this ARM-state integer subset.
 
@@ -307,9 +324,35 @@ The [translator](src/arm/jit.rs) supports this ARM-state integer subset.
 | Conditions | All ordinary conditions from EQ through AL, with NZCV updates |
 | Data processing | `AND`, `EOR`, `SUB`, `ADD`, `TST`, `CMP`, `ORR`, `MOV`, `BIC`, `MVN` on r0–r14. Rotated immediates, immediate shifts (`LSL`, `LSR`, `ASR`, `ROR`) and `RRX` |
 | Transfers | `LDR`, `STR`, `LDRB`, `STRB` with signed immediate offsets, pre/post indexing or unshifted register offsets without writeback. PC-relative literal loads read PC + 8 |
-| Control | `B`, `BL`, word-aligned ARM-state `BX` and the result `SVC` |
+| Stack | `STMDB sp!`, `LDMIA sp!`, single-register saves and restores, including `LDR pc,[sp],#4` |
+| Control | `B`, `BL`, `BX`, immediate and register `BLX`, and `SVC` |
 
-Thumb, DSP instructions, privileged execution and AArch64 are outside this subset.
+The [Thumb decoder](src/arm/jit/thumb.rs) supports small functions and loops.
+
+| Operation | Supported forms |
+| --- | --- |
+| Arithmetic | Low-register `MOVS`, `ADDS`, `SUBS` and `CMP` with register or immediate operands. High-register `MOV`, `ADD` and `CMP` excluding PC |
+| Transfers | Word and byte loads and stores with immediate or register offsets. Literal `LDR` uses PC + 4 rounded down to a word boundary |
+| Stack | SP-relative word loads and stores, `ADD Rd,sp,#imm`, immediate SP adjustment, `PUSH` and `POP` of r0–r7 with optional LR on push or PC on pop |
+| Control | Conditional and unconditional `B`, `BL`, `BX`, immediate and register `BLX`, and `SVC` |
+
+For [calls between instruction sets](https://developer.arm.com/community/arm-community-blogs/b/architectures-and-processors-blog/posts/branch-and-call-sequences-explained),
+use `BLX`. Immediate `BLX` switches state and `BL` preserves it. Register
+`BX`, register `BLX` and stack returns through PC use bit 0 of the target,
+just like the entry point. A target ending in binary `10` stops execution.
+A Thumb immediate call counts as one instruction. If its second halfword
+is on a non-executable page, the fault points to the first halfword and
+LR stays unchanged.
+
+Stack lists must be nonempty. ARM lists exclude SP, stores of PC and loads
+of LR and PC together. Misa transfers registers in ascending order at
+ascending addresses. A failed ARM condition skips the entire transfer.
+If a word faults, earlier transfers remain visible, SP stays unchanged
+and the diagnostic identifies the failing address. An invalid return
+target also leaves SP unchanged and preserves earlier loads.
+
+General multiple-register transfers, DSP instructions, Thumb-2,
+privileged execution and AArch64 remain outside this subset.
 
 ## Run a supervisor program
 
@@ -353,7 +396,7 @@ executes `FENCE.I` and repeats the calculation with 3. The fixture reports
 
 ## Rebuild the examples
 
-All three ELFs are included for normal builds and tests.
+All five ELFs are included for normal builds and tests.
 The [RV32 build script](tests/fixtures/build.ps1) uses Rust's bundled
 assembler and linker. It enables M, A, Zicsr and Zifencei for the supervisor
 example. To regenerate both binaries with Rust 1.100.1, run these commands
@@ -364,8 +407,8 @@ rustup target add riscv32i-unknown-none-elf
 .\tests\fixtures\build.ps1
 ```
 
-To regenerate [arm-checksum.elf](tests/fixtures/arm-checksum.elf) with
-Rust 1.100.1, run the following from the repository root.
+To regenerate the ARM checksum and both mixed-state ELFs with Rust
+1.100.1, run the following from the repository root.
 
 ```powershell
 rustup target add armv5te-unknown-linux-gnueabi
@@ -373,9 +416,9 @@ rustup target add armv5te-unknown-linux-gnueabi
 ```
 
 The [ARM build script](tests/fixtures/build-arm.ps1) uses the target's
-`core` library to compile a `no_std` object. Rust's bundled `rust-lld` links
-it directly using the [freestanding layout](tests/fixtures/arm-checksum.ld).
-The executable has no Linux startup code or libc dependency.
+`core` library and Rust's bundled `rust-lld`. It links the [checksum](tests/fixtures/arm-checksum.ld)
+once and the [mixed program](tests/fixtures/arm-mixed.ld) twice with
+different entry symbols. None of the ELFs require Linux startup code or libc.
 
 ## Run the demos
 
@@ -552,7 +595,7 @@ cargo fmt --all -- --check
 
 The first command runs host-side tests, including both RV32 ELFs in an
 [independent Rust interpreter](src/reference.rs) with its own Sv32 walker
-and the ARM checksum in the [ARM interpreter](src/arm/reference.rs).
+and all three ARM ELFs in the [ARM interpreter](src/arm/reference.rs).
 The second also creates WHP
 partitions. [Differential tests](src/reference/whp.rs) compare the JIT with the
 interpreter after each instruction on all four backends and the full-clear
@@ -568,5 +611,6 @@ to the final word of a block, MMIO and timer delivery.
 The [ARM differential tests](src/arm/program/tests.rs) cover shadow and
 TLB256 with memory-backed registers and with r0–r7 pinned. They compare
 each instruction and the final cached execution with the interpreter,
-including failed predicates, stack guard faults and writes to code.
+including both instruction sets at one address, calls spanning pages,
+failed predicates, partial stack transfers and writes to code.
 Separate tests force dispatch collisions and code-cache eviction.

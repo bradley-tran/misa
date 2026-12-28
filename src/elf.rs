@@ -37,6 +37,9 @@ fn load_segments(
     mut install: impl FnMut(u32, u32, u32, &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     let entry = header.e_entry(LE);
+    let thumb = header.e_machine(LE) == EM_ARM && entry & 1 != 0;
+    let pc = if thumb { entry & !1 } else { entry };
+    let width = if thumb { 2 } else { 4 };
     let mut ranges = BTreeMap::new();
     let mut executable_entry = false;
     for ph in header
@@ -93,11 +96,11 @@ fn load_segments(
             ranges.insert(va as u64, end);
         }
         install(va, size, flags, data)?;
-        if flags & PF_X != 0 && entry >= va && (entry - va) as u64 + 4 <= data.len() as u64 {
+        if flags & PF_X != 0 && pc >= va && (pc - va) as u64 + width <= data.len() as u64 {
             executable_entry = true;
         }
     }
-    if !executable_entry || entry & 3 != 0 {
+    if !executable_entry || (!thumb && entry & 3 != 0) {
         return Err(format!("invalid executable entry point {:#010x}", entry));
     }
     Ok(())
@@ -107,6 +110,7 @@ pub const ARM_SP: u32 = RAM_SIZE as u32;
 pub const ARM_GUARD: u32 = ARM_SP - STACK - PAGE as u32;
 
 pub struct ArmImage {
+    /// ELF code pointer and initial dispatch key. Bit zero selects Thumb.
     pub entry: u32,
     pub ram: Vec<u8>,
     pub permissions: [u8; FLAT_PAGES],
@@ -344,6 +348,21 @@ mod tests {
     }
 
     #[test]
+    fn arm_entry_checks_the_untagged_instruction_in_file_data() {
+        let mut bytes = ARM.to_vec();
+        for entry in [0x10001u32, 0x10003, 0x11023] {
+            bytes[24..28].copy_from_slice(&entry.to_le_bytes());
+            assert_eq!(ArmImage::load(&bytes).unwrap().entry, entry);
+        }
+        // One byte of the final halfword is now in zero-filled memory.
+        bytes[TEXT + 16..TEXT + 20].copy_from_slice(&0x1023u32.to_le_bytes());
+        assert!(ArmImage::load(&bytes).is_err());
+        for load in [Image::load, Image::load_supervisor] {
+            assert!(load(&changed(24, 0x10001)).is_err());
+        }
+    }
+
+    #[test]
     fn arm_rejects_bad_headers_segments_and_entry() {
         for len in [0, 51, 52, 112, 0x2000, 0x30ff] {
             assert!(ArmImage::load(&ARM[..len]).is_err());
@@ -353,7 +372,7 @@ mod tests {
             (4, 0x010102),
             (4, 0x010201),
             (16, 0x0028_0003),
-            (24, 0x10001),
+            (24, 0x11025),
             (24, 0x10002),
             (24, 0x11024),
             (24, 0x12000),

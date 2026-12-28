@@ -1,7 +1,7 @@
 # Misa roadmap
 
 Misa boots a single-hart RV32 Linux system from a writable ext2 disk
-and runs [freestanding ARM-state programs](README.md#run-an-arm-program).
+and runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program).
 The [ARMv5TE plan](#armv5te-guest-support) works toward a persistent Linux shell.
 The [RV32 measurements](benchmarks/v0.4.1/report.md) compare Linux boot,
 memory access and disk I/O with and without translated block reuse on
@@ -157,6 +157,21 @@ ELF. The [differential tests](src/arm/program/tests.rs) checked registers,
 flags, PC, faults and RAM against the [interpreter](src/arm/reference.rs)
 after each instruction and at the end of cached execution.
 
+## v0.5.2 — ARM and Thumb interworking (complete)
+
+Run the [mixed-state program](README.md#run-an-arm-program) from its ARM
+or Thumb entry point. Both variants returned `0x0000002a` on shadow and
+TLB256. The ARM entry executed 11 blocks with seven translations and the
+Thumb entry executed 14 with ten translations. Both restored SP and r4.
+Rebuilding all three ARM ELFs with Rust 1.100.1 reproduced identical bytes.
+
+The [differential tests](src/arm/program/tests.rs) checked the JIT against
+the interpreter after each instruction and after cached execution. They
+covered both instruction sets at one address, calls split across pages,
+skipped conditional stack operations and faults partway through a transfer.
+The [guest contract](README.md#arm-guest-contract) lists supported forms
+and explains which updates survive a fault.
+
 ## ARMv5TE guest support
 
 The milestones below are proposed. Keep register placement, helper calls,
@@ -177,16 +192,14 @@ spills on unseen inputs with identical guest results. Use the compiled
 ELF workloads to check whether the trace results generalize before
 choosing a default. Guest bring-up can proceed independently.
 
-### Next — Run mixed ARM and Thumb programs
+### Next — General multiple-register transfers and ARMv5TE DSP
 
-Extend the integer decoder and interpreter with Thumb, ARM/Thumb calls
-and returns, multiple-register transfers and the ARMv5TE DSP operations.
-Track execution state in the dispatch key and test saturation and the Q flag.
+Extend the JIT and interpreter with general ARM `LDM`/`STM`, Thumb
+`LDMIA`/`STMIA` and ARMv5TE DSP operations.
 
-**Done when** a mixed-state fixture enters from either instruction set,
-calls across a page boundary and returns the same result. Exercise the
-same address in both states and verify that a skipped conditional
-transfer leaves memory and its base register unchanged.
+**Done when** both backends agree with the interpreter on transfer order,
+writeback, skipped predicates and partial faults. Check saturation, signed
+multiply-accumulate results and the sticky Q flag across cached blocks.
 
 ### Deliver exceptions and translate guest addresses
 

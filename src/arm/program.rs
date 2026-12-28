@@ -62,21 +62,38 @@ impl<'a> Machine<'a> {
 
     // Fetch from the immutable image. Executable pages cannot be written
     // or aliased, so neither fetch nor cached dispatch needs invalidation.
-    fn translate(&mut self, pc: u32, limit: usize) -> Result<bool, String> {
+    fn translate(&mut self, key: u32, limit: usize) -> Result<bool, String> {
+        let pc = key & !1;
         let at = pc as usize;
-        if at >= RAM_SIZE || pc & 3 != 0 || self.image.permissions[at / PAGE] & FLAT_X == 0 {
+        if at >= RAM_SIZE || key & 3 == 2 || self.image.permissions[at / PAGE] & FLAT_X == 0 {
             return Ok(false);
         }
-        let n = limit.min((PAGE - at % PAGE) / 4);
-        let mut words = [0; BLOCK_WORDS];
-        for (word, chunk) in words
-            .iter_mut()
-            .zip(self.image.ram[at..at + n * 4].as_chunks::<4>().0)
-        {
-            *word = u32::from_le_bytes(*chunk);
-        }
-        let (code, _) = jit::block(&words[..n], pc, &self.plan, self.backend, false)?;
-        self.vm.install(pc.into(), &code)?;
+        let remaining = PAGE - at % PAGE;
+        let code = if key & 1 != 0 {
+            // Only a call suffix may extend beyond the block or page.
+            let n = limit.min(remaining / 2);
+            let end = at + n * 2;
+            let extra = self
+                .image
+                .permissions
+                .get(end / PAGE)
+                .is_some_and(|p| p & FLAT_X != 0);
+            let halves = self.image.ram[at..end + 2 * usize::from(extra)]
+                .as_chunks::<2>()
+                .0;
+            jit::thumb::block(halves, n, pc, &self.plan, self.backend)
+        } else {
+            let n = limit.min(remaining / 4);
+            let mut words = [0; BLOCK_WORDS];
+            for (word, chunk) in words
+                .iter_mut()
+                .zip(self.image.ram[at..at + n * 4].as_chunks::<4>().0)
+            {
+                *word = u32::from_le_bytes(*chunk);
+            }
+            jit::block(&words[..n], pc, &self.plan, self.backend, false)?.0
+        };
+        self.vm.install(key.into(), &code)?;
         self.translations += 1;
         Ok(true)
     }
@@ -86,21 +103,32 @@ impl<'a> Machine<'a> {
             self.returns += 1;
             let port = self.vm.run()?;
             let ctx = *self.vm.context();
-            let pc = ctx.key as u32;
+            let key = ctx.key as u32;
+            let pc = key & !1;
             let instruction = || {
                 let i = pc as usize;
-                u32::from_le_bytes(self.image.ram[i..i + 4].try_into().unwrap())
+                let bytes = &self.image.ram[i..];
+                if key & 1 == 0 {
+                    return u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                }
+                let first = u16::from_le_bytes([bytes[0], bytes[1]]) as u32;
+                if first >> 11 == 0b11110 {
+                    // Missing suffixes exit via FETCH_FAULT instead.
+                    first << 16 | u16::from_le_bytes([bytes[2], bytes[3]]) as u32
+                } else {
+                    first
+                }
             };
             return Ok(match port {
                 TRANSLATE => {
-                    if self.translate(pc, limit)? {
+                    if self.translate(key, limit)? {
                         continue;
                     }
                     self.vm.context().left -= 1;
                     Stop::Fetch
                 }
                 RESULT => {
-                    let imm = instruction() & 0xff_ffff;
+                    let imm = instruction() & if key & 1 != 0 { 0xff } else { 0xff_ffff };
                     let r = &state(&mut self.vm).r;
                     if imm == 0 && r[7] == RESULT_CALL {
                         Stop::Result(r[0])
@@ -115,6 +143,7 @@ impl<'a> Machine<'a> {
                     ALIGN_FAULT => Stop::Alignment(ctx.fault_va),
                     TARGET_FAULT => Stop::Target(ctx.fault_va),
                     INSTRUCTION_FAULT => Stop::Instruction(instruction()),
+                    FETCH_FAULT => Stop::Fetch,
                     kind => return Err(format!("unexpected ARM runtime fault {kind}")),
                 },
                 _ => {
@@ -155,11 +184,12 @@ pub fn run_elf(bytes: &[u8], selection: &[Backend]) -> Result<(), String> {
         let vm = &mut machine.vm;
         let cpu = *state(vm);
         let ctx = *vm.context();
-        let pc = ctx.key;
-        if let Some((prev_stop, prev_pc, prev_cpu, ref ram)) = first {
-            if (stop, pc, cpu) != (prev_stop, prev_pc, prev_cpu) {
+        let pc = ctx.key & !1;
+        let mode = if ctx.key & 1 != 0 { "Thumb" } else { "ARM" };
+        if let Some((prev_stop, prev_key, prev_cpu, ref ram)) = first {
+            if (stop, ctx.key, cpu) != (prev_stop, prev_key, prev_cpu) {
                 return Err(format!(
-                    "{}: ARM state mismatch at PC {pc:#010x}",
+                    "{}: ARM state mismatch at PC {pc:#010x} ({mode})",
                     backend.name()
                 ));
             }
@@ -167,12 +197,15 @@ pub fn run_elf(bytes: &[u8], selection: &[Backend]) -> Result<(), String> {
                 return Err(format!("{}: ARM RAM mismatch at {i:#010x}", backend.name()));
             }
         } else {
-            first = Some((stop, pc, cpu, vm.ram().to_vec()));
+            first = Some((stop, ctx.key, cpu, vm.ram().to_vec()));
         }
         if matches!(stop, Stop::Result(_)) {
             println!("{:7} {stop}", backend.name());
         } else {
-            println!("{:7} trap at PC {pc:#010x}, {stop}", backend.name());
+            println!(
+                "{:7} trap at PC {pc:#010x} ({mode}), {stop}",
+                backend.name()
+            );
         }
         println!(
             "        {} blocks executed, {} translated ({} bytes), {} cache flushes, {} WHP returns",

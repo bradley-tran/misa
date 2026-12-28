@@ -1,6 +1,7 @@
-//! A32 translation. Each instruction either completes or leaves its own PC
+//! ARM and Thumb translation. Faults leave the instruction's PC and mode
 //! in the execution key. Only the trace harness treats BKPT as success.
 use super::*;
+pub(super) mod thumb;
 
 // Skip the entire instruction, including address checks and writeback.
 // N, Z, C and V are always individual bytes containing 0 or 1.
@@ -98,37 +99,47 @@ fn alu(code: &mut Code, plan: &Plan, w: u32) -> bool {
             plan.read(code, Cx, reg(rm));
             shift(code, w, shifter_carry);
         }
-        match op {
-            0 | 8 => code.emit(&[0x21, 0xc8]),  // AND, TST
-            1 => code.emit(&[0x31, 0xc8]),      // EOR
-            2 | 10 => code.emit(&[0x29, 0xc8]), // SUB, CMP
-            4 => code.emit(&[0x01, 0xc8]),      // ADD
-            12 => code.emit(&[0x09, 0xc8]),     // ORR
-            13 | 15 => {
-                code.emit(&[0x89, 0xc8]); // MOV
-                if op == 15 {
-                    code.emit(&[0xf7, 0xd0]);
-                } // MVN
-                if flags {
-                    code.emit(&[0x85, 0xc0]);
-                }
-            }
-            14 => code.emit(&[0xf7, 0xd1, 0x21, 0xc8]), // BIC
-            _ => unreachable!(),
-        }
+        operation(code, op, flags);
     }
-    if !test {
+    finish_alu(code, plan, op, rd, flags);
+    true
+}
+
+// Both encodings use the ARM data-processing opcode here. Operands are
+// in EAX and ECX. The result and x64 condition codes feed finish_alu.
+fn operation(code: &mut Code, op: u32, flags: bool) {
+    match op {
+        0 | 8 => code.emit(&[0x21, 0xc8]),  // AND, TST
+        1 => code.emit(&[0x31, 0xc8]),      // EOR
+        2 | 10 => code.emit(&[0x29, 0xc8]), // SUB, CMP
+        4 => code.emit(&[0x01, 0xc8]),      // ADD
+        12 => code.emit(&[0x09, 0xc8]),     // ORR
+        13 | 15 => {
+            code.emit(&[0x89, 0xc8]); // MOV
+            if op == 15 {
+                code.emit(&[0xf7, 0xd0]);
+            } // MVN
+            if flags {
+                code.emit(&[0x85, 0xc0]);
+            }
+        }
+        14 => code.emit(&[0xf7, 0xd1, 0x21, 0xc8]), // BIC
+        _ => unreachable!(),
+    }
+}
+
+fn finish_alu(code: &mut Code, plan: &Plan, op: u32, rd: usize, flags: bool) {
+    if !matches!(op, 8 | 10) {
         plan.write(code, reg(rd), Ax);
     }
     if flags {
         set_flag(code, N, 8);
         set_flag(code, Z, 4);
-        if arithmetic {
+        if matches!(op, 2 | 4 | 10) {
             set_flag(code, C, if op == 4 { 2 } else { 3 }); // no borrow on SUB
             set_flag(code, V, 0);
         }
     }
-    true
 }
 
 // Register offsets use simple indexing. With immediate writeback, recompute
@@ -169,6 +180,23 @@ fn transfer(code: &mut Code, plan: &Plan, backend: Backend, pc: u32, w: u32) -> 
         code.emit(&[0x81, 0xc1]);
         code.imm(delta);
     }
+    access(code, plan, backend, rd, store, byte);
+    if writeback {
+        plan.read(code, Ax, reg(rn));
+        if let Ok(small) = i8::try_from(delta as i32) {
+            code.emit(&[0x83, 0xc0, small as u8]);
+        } else {
+            code.emit(&[0x05]);
+            code.imm(delta);
+        }
+        plan.write(code, reg(rn), Ax);
+    }
+    true
+}
+
+// ECX holds the guest address. A load into PC leaves its value in EAX
+// for target validation before the caller commits the stack update.
+fn access(code: &mut Code, plan: &Plan, backend: Backend, rd: usize, store: bool, byte: bool) {
     if byte {
         plan.byte_address(code, backend, store);
     } else {
@@ -186,20 +214,78 @@ fn transfer(code: &mut Code, plan: &Plan, backend: Backend, pc: u32, w: u32) -> 
         (true, false) => code.emit(&[0x89, 0x01]),
         (false, false) => code.emit(&[0x8b, 0x01]),
     }
-    if !store {
+    if !store && rd != 15 {
         plan.write(code, reg(rd), Ax);
     }
-    if writeback {
-        plan.read(code, Ax, reg(rn));
-        if let Ok(small) = i8::try_from(delta as i32) {
-            code.emit(&[0x83, 0xc0, small as u8]);
-        } else {
-            code.emit(&[0x05]);
-            code.imm(delta);
+}
+
+fn link(code: &mut Code, plan: &Plan, return_key: u32) {
+    code.emit(&[0xb8]);
+    code.imm(return_key);
+    plan.write(code, reg(14), Ax);
+}
+
+// The code pointer in EAX is already a dispatch key. Only low bits 10
+// would select ARM at a non-word-aligned address.
+fn exchange(code: &mut Code) {
+    code.emit(&[0xa8, 1]); // test al,1
+    let thumb = code.jcc(5);
+    code.emit(&[0xa8, 2]);
+    let arm = code.jcc(4);
+    code.fault(Ax, TARGET_FAULT);
+    code.stop(TRAP);
+    code.patch(thumb);
+    code.patch(arm);
+    code.key_from_ax();
+}
+
+fn branch_register(code: &mut Code, plan: &Plan, key: u32, rm: usize, call: bool) {
+    plan.key32(code, key);
+    plan.read(code, Ax, reg(rm));
+    exchange(code);
+    if call {
+        // BLX LR must branch to the old LR.
+        link(code, plan, key + if key & 1 == 0 { 4 } else { 2 });
+    }
+    code.dispatch();
+}
+
+fn stack(code: &mut Code, plan: &Plan, backend: Backend, key: u32, list: u32, pop: bool) -> bool {
+    if list == 0 || list & (1 << 13) != 0 || (list & 0x8000 != 0 && (!pop || list & 0x4000 != 0)) {
+        return false;
+    }
+    plan.key32(code, key);
+    let size = 4 * list.count_ones() as i8;
+    let mut offset = if pop { 0 } else { -size };
+    // Recompute each address from the original SP. Each successful word
+    // commits independently, even when the next word faults on another page.
+    for rd in 0..16 {
+        if list & (1 << rd) == 0 {
+            continue;
         }
-        plan.write(code, reg(rn), Ax);
+        plan.read(code, Cx, reg(13));
+        if offset != 0 {
+            code.emit(&[0x83, 0xc1, offset as u8]);
+        }
+        access(code, plan, backend, rd, !pop, false);
+        if rd == 15 {
+            exchange(code);
+        }
+        offset += 4;
+    }
+    plan.read(code, Ax, reg(13));
+    code.emit(&[0x83, 0xc0, (if pop { size } else { -size }) as u8]);
+    plan.write(code, reg(13), Ax);
+    if list & 0x8000 != 0 {
+        code.dispatch();
     }
     true
+}
+
+fn fault(code: &mut Code, plan: &Plan, key: u32, kind: u32) {
+    plan.key32(code, key);
+    code.put32(offset_of!(Execution, fault_kind), kind);
+    code.stop(TRAP);
 }
 
 pub(super) fn block(
@@ -219,7 +305,16 @@ pub(super) fn block(
         let w = word & 0x0fff_ffff;
         let mut end = true;
         let supported = match w {
-            _ if cond == 15 => false, // unconditional extension space
+            _ if !trace && cond == 15 && w >> 25 == 5 => {
+                // BLX immediate uses bit 24 as target bit 1.
+                let delta = ((word << 8) as i32) >> 6;
+                let target = (pc + 8).wrapping_add_signed(delta) | ((w >> 23) & 2) | 1;
+                link(&mut code, plan, next);
+                plan.key32(&mut code, target);
+                code.dispatch();
+                true
+            }
+            _ if cond == 15 => false,
             _ if trace && word == STOP => {
                 plan.key32(&mut code, pc);
                 code.stop(BREAK);
@@ -227,27 +322,22 @@ pub(super) fn block(
             }
             _ if w >> 25 == 5 => {
                 if w & (1 << 24) != 0 {
-                    code.emit(&[0xb8]);
-                    code.imm(next);
-                    plan.write(&mut code, reg(14), Ax);
+                    link(&mut code, plan, next);
                 }
                 let delta = ((word << 8) as i32) >> 6;
                 plan.key32(&mut code, (pc + 8).wrapping_add_signed(delta));
                 code.dispatch();
                 true
             }
-            _ if !trace && w & !15 == 0x012f_ff10 && w & 15 != 15 => {
-                plan.key32(&mut code, pc);
-                plan.read(&mut code, Ax, reg((w & 15) as usize));
-                code.emit(&[0xa8, 3]); // only word-aligned ARM-state BX targets
-                let valid = code.jcc(4);
-                code.fault(Ax, TARGET_FAULT);
-                code.stop(TRAP);
-                code.patch(valid);
-                code.key_from_ax();
-                code.dispatch();
+            _ if !trace && w & !0x2f == 0x012f_ff10 && w & 15 != 15 => {
+                branch_register(&mut code, plan, pc, (w & 15) as usize, w & 0x20 != 0);
                 true
             }
+            _ if !trace && matches!(w >> 16, 0x092d | 0x08bd) => {
+                end = w & 0x8000 != 0;
+                stack(&mut code, plan, backend, pc, w & 0xffff, w >> 16 == 0x08bd)
+            }
+            0x049d_f004 if !trace => stack(&mut code, plan, backend, pc, 1 << 15, true),
             _ if !trace && w >> 24 == 15 => {
                 plan.key32(&mut code, pc);
                 code.stop(RESULT); // host validates the immediate and r7 after sync
@@ -268,9 +358,7 @@ pub(super) fn block(
                 return Err(format!("unsupported trace word {word:#010x} at {pc:#010x}"));
             }
             // Defer the exception until execution reaches the offending word.
-            plan.key32(&mut code, pc);
-            code.put32(offset_of!(Execution, fault_kind), INSTRUCTION_FAULT);
-            code.stop(TRAP);
+            fault(&mut code, plan, pc, INSTRUCTION_FAULT);
             end = true;
         }
         if let Some(at) = skip {

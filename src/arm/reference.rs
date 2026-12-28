@@ -1,13 +1,16 @@
-//! Independent scalar interpretation of ARM words. Count
+//! Independent scalar interpretation of ARM and Thumb instructions. Count
 //! register accesses and record page visits here, outside timed code.
 use super::{program::Stop, traces::Trace, *};
 
-#[derive(Default)]
+#[cfg(test)]
+mod thumb;
 
+#[derive(Default)]
 pub struct Expected {
     pub cpu: State,
     pub ram: Vec<u8>,
     pub pc: u32,
+    pub thumb: bool,
     pub port: u8,
     pub fault: (u32, u32),
     pub blocks: u32,
@@ -44,7 +47,7 @@ impl Expected {
         let ctx = *vm.context();
         let cpu = *state(vm);
         if self.cpu != cpu
-            || self.pc as u64 != ctx.key
+            || u64::from(self.pc | u32::from(self.thumb)) != ctx.key
             || self.port != port
             || (ctx.fault_kind, ctx.fault_va) != self.fault
             || ctx.left != 0
@@ -110,7 +113,8 @@ impl Expected {
         cpu.r[13] = crate::elf::ARM_SP;
         Self {
             cpu,
-            pc: image.entry,
+            pc: image.entry & !1,
+            thumb: image.entry & 1 != 0,
             ram: image.ram.clone(),
             ..Self::default()
         }
@@ -119,17 +123,42 @@ impl Expected {
     #[cfg(test)]
     pub fn step(&mut self, permissions: &[u8; FLAT_PAGES]) -> Option<Stop> {
         let i = self.pc as usize;
-        if !i.is_multiple_of(4) || i >= self.ram.len() || permissions[i / PAGE] & FLAT_X == 0 {
+        let alignment = if self.thumb { 2 } else { 4 };
+        if !i.is_multiple_of(alignment)
+            || i >= self.ram.len()
+            || permissions[i / PAGE] & FLAT_X == 0
+        {
             return Some(Stop::Fetch);
+        }
+        if self.thumb {
+            let half = u16::from_le_bytes(self.ram[i..i + 2].try_into().unwrap());
+            return self.thumb_instruction(half, permissions).err();
         }
         let word = u32::from_le_bytes(self.ram[i..i + 4].try_into().unwrap());
         self.instruction(word, permissions).err()
     }
 
+    fn exchange(&mut self, target: u32) -> Result<u32, Stop> {
+        if target & 3 == 2 {
+            return Err(Stop::Target(target));
+        }
+        self.thumb = target & 1 != 0;
+        Ok(target & !1)
+    }
+
+    fn svc(&self, imm: u32) -> Stop {
+        if imm == 0 && self.cpu.r[7] == RESULT_CALL {
+            Stop::Result(self.cpu.r[0])
+        } else {
+            Stop::Svc(imm)
+        }
+    }
+
     fn instruction(&mut self, word: u32, perms: &[u8; FLAT_PAGES]) -> Result<(), Stop> {
         self.instructions += 1;
         let invalid = Stop::Instruction(word);
-        if word >> 28 == 15 {
+        // BLX immediate is the only supported unconditional extension.
+        if word >> 28 == 15 && word >> 25 & 7 != 5 {
             return Err(invalid);
         }
         let mut next = self.pc + 4;
@@ -138,29 +167,34 @@ impl Expected {
             let dest = (word >> 12 & 15) as usize;
             let rm = (word & 15) as usize;
             match word >> 25 & 7 {
-                0 if word & 0x0fff_fff0 == 0x012f_ff10 && rm < 15 => {
-                    next = self.cpu.r[rm];
-                    if next & 3 != 0 {
-                        return Err(Stop::Target(next));
+                0 if matches!(word & 0x0fff_fff0, 0x012f_ff10 | 0x012f_ff30) && rm < 15 => {
+                    let target = self.exchange(self.cpu.r[rm])?;
+                    if word & 32 != 0 {
+                        self.cpu.r[14] = next;
                     }
+                    next = target;
                 }
                 0 | 1 => self.compute(word, src, dest, rm)?,
+                2 if word & 0x0fff_ffff == 0x049d_f004 => {
+                    self.stack(word, 1 << 15, true, perms, &mut next)?;
+                }
                 2 | 3 => self.memory(word, src, dest, rm, perms)?,
+                4 if src == 13 && matches!(word >> 20 & 31, 0x12 | 0x0b) => {
+                    self.stack(word, word as u16, word & (1 << 20) != 0, perms, &mut next)?;
+                }
                 5 => {
                     let offset = ((word & 0xff_ffff) as i32 ^ 0x80_0000) - 0x80_0000;
-                    if word & 0x0100_0000 != 0 {
+                    let blx = word >> 28 == 15;
+                    if blx || word & 0x0100_0000 != 0 {
                         self.cpu.r[14] = next;
                     }
                     next = (self.pc + 8).wrapping_add_signed(offset * 4);
+                    if blx {
+                        self.thumb = true;
+                        next += (word >> 24 & 1) * 2;
+                    }
                 }
-                7 if word & 0x0100_0000 != 0 => {
-                    let imm = word & 0xff_ffff;
-                    return Err(if imm == 0 && self.cpu.r[7] == RESULT_CALL {
-                        Stop::Result(self.cpu.r[0])
-                    } else {
-                        Stop::Svc(imm)
-                    });
-                }
+                7 if word & 0x0100_0000 != 0 => return Err(self.svc(word & 0xff_ffff)),
                 _ => return Err(invalid),
             }
         }
@@ -274,6 +308,22 @@ impl Expected {
             base.wrapping_add(offset)
         };
         let addr = if pre { adjusted } else { base };
+        self.access(perms, addr, load, byte, dest)?;
+        if writeback {
+            self.reads[src] += 1; // generated update re-reads the base
+            self.writes[src] += 1;
+            self.cpu.r[src] = adjusted;
+        }
+        Ok(())
+    }
+
+    fn checked_address(
+        &mut self,
+        perms: &[u8; FLAT_PAGES],
+        addr: u32,
+        load: bool,
+        byte: bool,
+    ) -> Result<usize, Stop> {
         if !byte && addr & 3 != 0 {
             return Err(Stop::Alignment(addr));
         }
@@ -287,6 +337,19 @@ impl Expected {
             return Err(Stop::Write(addr));
         }
         self.pages.push(page);
+        Ok(pos)
+    }
+
+    fn access(
+        &mut self,
+        perms: &[u8; FLAT_PAGES],
+        addr: u32,
+        load: bool,
+        byte: bool,
+        dest: usize,
+    ) -> Result<(), Stop> {
+        let pos = self.checked_address(perms, addr, load, byte)?;
+        let r = &mut self.cpu.r;
         if load {
             self.writes[dest] += 1;
             r[dest] = if byte {
@@ -302,11 +365,44 @@ impl Expected {
                 self.ram[pos..pos + 4].copy_from_slice(&r[dest].to_le_bytes());
             }
         }
-        if writeback {
-            self.reads[src] += 1; // generated update re-reads the base
-            self.writes[src] += 1;
-            r[src] = adjusted;
+        Ok(())
+    }
+
+    fn stack(
+        &mut self,
+        word: u32,
+        mut list: u16,
+        pop: bool,
+        perms: &[u8; FLAT_PAGES],
+        next: &mut u32,
+    ) -> Result<(), Stop> {
+        if list == 0
+            || list & 0x2000 != 0
+            || list & 0xc000 == 0xc000
+            || (!pop && list & 0x8000 != 0)
+        {
+            return Err(Stop::Instruction(word));
         }
+        let sp = self.cpu.r[13];
+        let bottom = if pop {
+            sp
+        } else {
+            sp.wrapping_sub(list.count_ones() * 4)
+        };
+        let mut addr = bottom;
+        while list != 0 {
+            let rd = list.trailing_zeros() as usize;
+            list &= list - 1;
+            if rd == 15 {
+                let pos = self.checked_address(perms, addr, true, false)?;
+                let target = u32::from_le_bytes(self.ram[pos..pos + 4].try_into().unwrap());
+                *next = self.exchange(target)?;
+            } else {
+                self.access(perms, addr, pop, false, rd)?;
+            }
+            addr = addr.wrapping_add(4);
+        }
+        self.cpu.r[13] = if pop { addr } else { bottom };
         Ok(())
     }
 }

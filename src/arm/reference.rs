@@ -112,7 +112,6 @@ fn shifted(value: u32, kind: u32, n: u32, carry: u8) -> (u32, u8) {
 }
 
 impl Expected {
-    #[cfg(test)]
     pub fn from_image(image: &crate::elf::ArmImage) -> Self {
         let mut cpu = State::default();
         cpu.r[13] = crate::elf::ARM_SP;
@@ -186,22 +185,29 @@ impl Expected {
             let rm = (word & 15) as usize;
             match word >> 25 & 7 {
                 0 if matches!(word & 0x0fff_fff0, 0x012f_ff10 | 0x012f_ff30) && rm < 15 => {
+                    self.reads[rm] += 1;
                     let target = self.exchange(self.cpu.r[rm])?;
                     if word & 32 != 0 {
+                        self.writes[14] += 1;
                         self.cpu.r[14] = next;
                     }
                     next = target;
                 }
                 0 if word & 0x0fff_0ff0 == 0x016f_0f10 && rm != 15 && dest != 15 => {
+                    self.reads[rm] += 1;
+                    self.writes[dest] += 1;
                     self.cpu.r[dest] = self.cpu.r[rm].leading_zeros();
                 }
                 0 if matches!(word >> 20 & 255, 0x10 | 0x14) && word & 0xff0 == 0x90 => {
                     if [src, dest, rm].contains(&15) || src == dest || src == rm {
                         return Err(invalid);
                     }
+                    self.reads[src] += 1;
                     let addr = self.cpu.r[src];
                     let byte = word & 0x00400000 != 0;
                     let at = self.checked_address(perms, addr, false, byte)?;
+                    self.reads[rm] += 1;
+                    self.writes[dest] += 1;
                     let value = self.cpu.r[rm];
                     self.cpu.r[dest] = if byte {
                         std::mem::replace(&mut self.ram[at], value as u8).into()
@@ -218,7 +224,7 @@ impl Expected {
                     self.memory(word, perms, &mut next)?;
                 }
                 0 if matches!(word >> 20 & 255, 0x10 | 0x12 | 0x14 | 0x16) => {
-                    self.cpu.dsp(word)?;
+                    self.dsp(word)?;
                 }
                 0 | 1 => self.compute(word, src, dest, rm, &mut next)?,
                 2 | 3 => self.memory(word, perms, &mut next)?,
@@ -227,6 +233,7 @@ impl Expected {
                     let offset = ((word & 0xff_ffff) as i32 ^ 0x80_0000) - 0x80_0000;
                     let blx = word >> 28 == 15;
                     if blx || word & 0x0100_0000 != 0 {
+                        self.writes[14] += 1;
                         self.cpu.r[14] = next;
                     }
                     next = self.pc.wrapping_add(8).wrapping_add_signed(offset * 4);
@@ -259,14 +266,20 @@ impl Expected {
                 v as u64
             }
         };
+        self.reads[rs] += 1;
+        self.reads[rm] += 1;
         let mut value = extend(s.r[rs]).wrapping_mul(extend(s.r[rm]));
         if add {
+            self.reads[low] += 1;
             value = value.wrapping_add(s.r[low] as u64);
             if wide {
+                self.reads[high] += 1;
                 value = value.wrapping_add((s.r[high] as u64) << 32);
             }
         }
+        self.writes[high] += 1;
         if wide {
+            self.writes[low] += 1;
             s.r[low] = value as u32;
             s.r[high] = (value >> 32) as u32;
         } else {
@@ -324,6 +337,7 @@ impl Expected {
                 if word & 128 != 0 || rs == 15 {
                     return Err(invalid);
                 }
+                self.reads[rs] += 1;
                 let n = s.r[rs] & 255;
                 match (kind, n) {
                     (_, 0) => (value, s.c),
@@ -445,6 +459,11 @@ impl Expected {
             base.wrapping_add(offset)
         };
         let addr = if pre { adjusted } else { base };
+        // Indexed post-increment saves the adjusted address and reloads
+        // the unadjusted base for the memory operation.
+        if indexed && !pre {
+            self.reads[src] += 1;
+        }
         if addr & (bytes - 1) != 0 {
             return Err(Stop::Alignment(addr));
         }
@@ -453,6 +472,13 @@ impl Expected {
             self.access(perms, addr + 4, load, false, dest + 1)?;
         } else if dest == 15 || bytes == 2 || signed {
             let pos = self.checked_address(perms, addr, load, true)?;
+            if dest != 15 {
+                if load {
+                    self.writes[dest] += 1;
+                } else {
+                    self.reads[dest] += 1;
+                }
+            }
             if dest == 15 {
                 *next = self.exchange(u32::from_le_bytes(
                     self.ram[pos..pos + 4].try_into().unwrap(),
@@ -601,6 +627,12 @@ impl Expected {
             return Err(Stop::Instruction(word));
         }
         let base = self.cpu.r[rn];
+        // A base overwritten before the last load is saved once in a
+        // temporary. Otherwise each transfer reads the original register.
+        let saved = load && list & base_bit != 0 && list >> (rn + 1) != 0;
+        if saved {
+            self.reads[rn] += 1;
+        }
         let size = list.count_ones() * 4;
         let bottom = base.wrapping_sub(size);
         let mut addr = match mode {
@@ -611,6 +643,9 @@ impl Expected {
             _ => unreachable!(),
         };
         while list != 0 {
+            if !saved {
+                self.reads[rn] += 1;
+            }
             let rd = list.trailing_zeros() as usize;
             list &= list - 1;
             let transfer = if rd == 15 {
@@ -635,6 +670,8 @@ impl Expected {
             addr = addr.wrapping_add(4);
         }
         if update {
+            self.reads[rn] += 1;
+            self.writes[rn] += 1;
             self.cpu.r[rn] = if mode & 1 != 0 {
                 base.wrapping_add(size)
             } else {
@@ -642,6 +679,51 @@ impl Expected {
             };
         }
         Ok(())
+    }
+}
+
+// The three benchmark ELFs are ARM-state only. Independently count block
+// boundaries, including untaken conditional branches and page boundaries.
+pub fn run_image(image: &crate::elf::ArmImage) -> Result<Expected, String> {
+    let mut e = Expected::from_image(image);
+    let mut remaining = 0;
+    loop {
+        let at = e.pc as usize;
+        if e.thumb
+            || !at.is_multiple_of(4)
+            || at >= RAM_SIZE
+            || image.permissions[at / PAGE] & FLAT_X == 0
+        {
+            return Err(format!("invalid benchmark ARM fetch at {at:#x}"));
+        }
+        if remaining == 0 {
+            if e.blocks == BLOCK_LIMIT {
+                return Err(format!("interpreter block limit at {at:#x}"));
+            }
+            e.blocks += 1;
+            remaining = BLOCK_WORDS.min((PAGE - at % PAGE) / 4);
+        }
+        remaining -= 1;
+        let word = u32::from_le_bytes(e.ram[at..at + 4].try_into().unwrap());
+        match e.instruction(word, &image.permissions) {
+            Ok(()) => {}
+            Err(Stop::Result(_)) => {
+                e.port = RESULT;
+                return Ok(e);
+            }
+            Err(stop) => return Err(format!("benchmark at {at:#x}: {stop}")),
+        }
+        let branch = match word >> 25 & 7 {
+            5 => true,
+            4 => word & 0x8000 != 0,
+            0..=3 => {
+                word >> 12 & 15 == 15 || matches!(word & 0x0fff_fff0, 0x012f_ff10 | 0x012f_ff30)
+            }
+            _ => false,
+        };
+        if branch {
+            remaining = 0;
+        }
     }
 }
 

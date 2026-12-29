@@ -7,6 +7,8 @@ It runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
 and [ARM supervisors](README.md#arm-supervisor-guest-contract).
 The [v0.7.0 checks](#v070--boot-a-persistent-arm-linux-system-complete)
 verified ARM file persistence across reboots and backend changes.
+The [v0.7.2 experiment](benchmarks/v0.7.2/report.md) compares fixed and
+profile-guided register mappings on ARM traces and compiled Rust programs.
 The [v0.7.1 measurements](benchmarks/v0.7.1/report.md) compare complete
 ARM disk sessions with direct-mapped and four-way translation caches.
 The [ARM RAM measurements](benchmarks/v0.6.3/report.md) compare time to the
@@ -361,6 +363,26 @@ per session. Two ARM rebuilds reproduced all ten artifact digests.
 All 191 release tests including WHP, both Linux smoke suites and the
 quick ARM RAM and disk comparisons passed.
 
+## v0.7.2 — Profile-guided ARM register selection (complete)
+
+Run `cargo run --locked --release -- bench arm --profile-guided`.
+The [benchmark](README.md#profile-guided-arm-register-selection) ranks
+registers by reads and writes in one Rust statistics loop. It freezes
+the mapping before evaluating ten traces and two other Rust ELFs on
+shadow and TLB256.
+
+The [paired report](benchmarks/v0.7.2/report.md) shows why one ranking
+did not generalize. The four-register plan pinned r7, r5, r6 and r4.
+It beat fixed4 in all 22 warm comparisons on the r4/r5 dependency chain
+and lost all 22 on r0/r1. No guided plan cleared both the memory and
+same-sized fixed comparisons on both compiled workloads and backends.
+ARM ELF and Linux defaults remain memory-backed.
+
+All 4,512 phases including warm-ups matched the interpreter. Two rebuilds
+reproduced all eight ARM ELFs byte for byte. All 197 release tests
+including WHP, both Linux smoke suites and both quick ARM register
+comparisons passed.
+
 ## ARMv5TE guest support
 
 Keep register placement, helper calls, dispatch and state synchronization
@@ -369,14 +391,3 @@ Keep ARM instruction semantics, exception state and address translation in
 the guest implementation. Retain the tests for 64-bit keys and register
 values so a future AArch64 frontend can reuse the backend. The current
 32-bit memory window remains a separate constraint.
-
-### Parallel experiment — Profile-guided register selection
-
-Choose bindings from register use on a training set, then freeze the plan
-before running separate evaluation programs. Keep the [five existing
-variants](benchmarks/arm-registers/report.md) as controls.
-
-**Done when** a paired report compares execution time, code size and
-spills on unseen inputs with identical guest results. Use the compiled
-ELF workloads to check whether the trace results generalize before
-choosing a default. Guest bring-up can proceed independently.

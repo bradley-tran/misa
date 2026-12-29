@@ -1,5 +1,21 @@
 use super::*;
 
+#[test]
+fn register_counts_follow_executed_operands_and_writeback() {
+    let image = program(&[
+        0x0035_4291, // skipped MLAS r5,r1,r2,r4 (Z clear)
+        0xe025_4191, // MLA r5,r1,r1,r4
+        0xe92d_0030, // PUSH {r4,r5}
+        0xe8bd_0044, // POP {r2,r6}
+        0xe1a0_0312, // MOV r0,r2,LSL r3
+        SVC,
+    ]);
+    let e = interpret(&image, &[(7, RESULT_CALL)], Stop::Result(0));
+    // PUSH and POP each read SP twice for addresses and once for writeback.
+    assert_eq!(e.reads, [0, 2, 1, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 6, 0]);
+    assert_eq!(e.writes, [1, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 2, 0]);
+}
+
 fn arithmetic(run: Runner) {
     let mut words = vec![
         0xe351_0001, // CMP r1,#1

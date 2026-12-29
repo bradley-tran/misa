@@ -7,17 +7,20 @@ $out = Join-Path $PSScriptRoot '../../target/misa-fixtures'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 # Use the distributed ARMv5TE core library, without Linux startup or libc.
-foreach ($name in 'arm-checksum', 'arm-mixed', 'arm-dsp', 'arm-supervisor') {
+$programs = 'arm-checksum', 'arm-reg-train', 'arm-reg-filter', 'arm-reg-stride'
+foreach ($name in $programs + @('arm-mixed', 'arm-dsp', 'arm-supervisor')) {
     rustc --edition=2024 --target armv5te-unknown-linux-gnueabi --emit=obj `
         -C panic=abort -C opt-level=s -C relocation-model=static `
         "$PSScriptRoot/$name.rs" -o "$out/$name.o"
     if ($LASTEXITCODE -ne 0) { throw "Failed to compile $name.rs" }
 }
 
-& $linker -flavor gnu -m armelf -static --gc-sections --strip-all `
-    -z max-page-size=4096 -T "$PSScriptRoot/arm-checksum.ld" `
-    "$out/arm-checksum.o" -o "$PSScriptRoot/arm-checksum.elf"
-if ($LASTEXITCODE -ne 0) { throw 'Failed to link arm-checksum.elf' }
+foreach ($name in $programs) {
+    & $linker -flavor gnu -m armelf -static --gc-sections --strip-all `
+        -z max-page-size=4096 -T "$PSScriptRoot/arm-checksum.ld" `
+        "$out/$name.o" -o "$PSScriptRoot/$name.elf"
+    if ($LASTEXITCODE -ne 0) { throw "Failed to link $name.elf" }
+}
 
 & $linker -flavor gnu -m armelf -static --gc-sections --strip-all `
     -z max-page-size=4096 -T "$PSScriptRoot/arm-supervisor.ld" `

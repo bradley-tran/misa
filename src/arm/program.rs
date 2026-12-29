@@ -38,13 +38,13 @@ impl fmt::Display for Stop {
     }
 }
 
-struct Machine<'a> {
-    vm: FlatVm,
+pub(super) struct Machine<'a> {
+    pub(super) vm: FlatVm,
     image: Option<&'a ArmImage>,
     backend: Backend,
     plan: Plan,
-    translations: usize,
-    returns: usize,
+    pub(super) translations: usize,
+    pub(super) returns: usize,
 }
 
 impl<'a> Machine<'a> {
@@ -68,7 +68,7 @@ impl<'a> Machine<'a> {
         Self::new(image, backend, Self::services(plan, None))
     }
 
-    fn new(image: &'a ArmImage, backend: Backend, plan: Plan) -> Result<Self, String> {
+    pub(super) fn new(image: &'a ArmImage, backend: Backend, plan: Plan) -> Result<Self, String> {
         let mut vm = if plan.managed() {
             let mut vm = FlatVm::new(backend, &plan, &[])?;
             context(&mut vm).sys = System::initial();
@@ -157,7 +157,7 @@ impl<'a> Machine<'a> {
         Ok(true)
     }
 
-    fn execute(&mut self, limit: usize) -> Result<Stop, String> {
+    pub(super) fn execute(&mut self, limit: usize) -> Result<Stop, String> {
         loop {
             self.returns += 1;
             let port = self.vm.run()?;

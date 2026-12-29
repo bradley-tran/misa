@@ -6,7 +6,7 @@ mod reference;
 #[cfg(test)]
 mod tests;
 mod traces;
-pub use measure::run;
+pub use measure::{run, run_guided};
 pub use program::{run_elf, run_linux};
 
 use crate::{
@@ -50,42 +50,54 @@ const V: u8 = (size_of::<Execution>() + offset_of!(State, v)) as u8;
 const Q: u8 = (size_of::<Execution>() + offset_of!(State, q)) as u8;
 
 #[derive(Clone, Copy)]
-struct Variant {
+struct Variant<'a> {
     name: &'static str,
     legacy: bool,
-    pinned: usize,
+    pinned: &'a [usize],
 }
 
-const VARIANTS: [Variant; 5] = [
+const VARIANTS: [Variant<'static>; 5] = [
     Variant {
         name: "legacy",
         legacy: true,
-        pinned: 0,
+        pinned: &[],
     },
     Variant {
         name: "memory",
         legacy: false,
-        pinned: 0,
+        pinned: &[],
     },
     Variant {
         name: "fixed4",
         legacy: false,
-        pinned: 4,
+        pinned: &[0, 1, 2, 3],
     },
     Variant {
         name: "fixed6",
         legacy: false,
-        pinned: 6,
+        pinned: &[0, 1, 2, 3, 4, 5],
     },
     Variant {
         name: "fixed8",
         legacy: false,
-        pinned: 8,
+        pinned: &[0, 1, 2, 3, 4, 5, 6, 7],
     },
 ];
 
-impl Variant {
+impl Variant<'_> {
     fn plan(self) -> Plan {
-        Plan::new(self.legacy, &(0..self.pinned).map(reg).collect::<Vec<_>>())
+        Plan::new(
+            self.legacy,
+            &self.pinned.iter().copied().map(reg).collect::<Vec<_>>(),
+        )
+    }
+
+    fn unpinned(self, counts: &[u64; 15]) -> u64 {
+        counts
+            .iter()
+            .enumerate()
+            .filter(|(r, _)| !self.pinned.contains(r))
+            .map(|(_, count)| count)
+            .sum()
     }
 }

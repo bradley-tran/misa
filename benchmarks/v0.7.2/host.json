@@ -1,0 +1,15 @@
+{
+    "misa":  "0.7.2",
+    "started_utc":  "2026-12-29T19:25:40.8733735Z",
+    "cpu":  "AMD Ryzen 7 4800H with Radeon Graphics",
+    "windows_build":  "26300.10251",
+    "rustc":  "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "profile":  "release",
+    "experiment":  "arm-profile-guided",
+    "training":  "arm-reg-train",
+    "trace_iterations":  65536,
+    "elf_iterations":  32768,
+    "warmup_rounds":  1,
+    "measured_rounds":  11,
+    "quick":  false
+}

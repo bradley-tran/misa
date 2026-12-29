@@ -16,6 +16,10 @@ Misa translates guest instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
 whether the x64 MMU can accelerate RISC-V Sv32 and ARMv5TE data accesses.
 
+The [v0.7.2 experiment](benchmarks/v0.7.2/report.md) tests whether the
+registers used most often by one compiled ARM program also speed up
+other programs. [Run the comparison](#profile-guided-arm-register-selection)
+on ten traces and two Rust ELFs.
 The [v0.7.1 measurements](benchmarks/v0.7.1/report.md) compare ARM disk
 sessions with the original and four-way translation caches. The workload
 writes and syncs a file, reboots, checks the file and powers off.
@@ -793,7 +797,7 @@ suffix. CP15 operations, refills and exception delivery run inside WHP.
 
 ## Rebuild the examples
 
-All seven ELFs are included for normal builds and tests.
+All ten ELFs are included for normal builds and tests.
 The [RV32 build script](tests/fixtures/build.ps1) uses Rust's bundled
 assembler and linker. It enables M, A, Zicsr and Zifencei for the supervisor
 example. To regenerate both binaries with Rust 1.100.1, run these commands
@@ -804,8 +808,9 @@ rustup target add riscv32i-unknown-none-elf
 .\tests\fixtures\build.ps1
 ```
 
-To regenerate the ARM checksum, both interworking ELFs, the DSP example
-and the supervisor ELF with Rust 1.100.1, run these commands from the repository root.
+To regenerate the ARM checksum, both interworking ELFs, the DSP example,
+the supervisor ELF and the three register experiment ELFs with Rust 1.100.1,
+run these commands from the repository root.
 
 ```powershell
 rustup target add armv5te-unknown-linux-gnueabi
@@ -813,8 +818,9 @@ rustup target add armv5te-unknown-linux-gnueabi
 ```
 
 The [ARM build script](tests/fixtures/build-arm.ps1) uses the target's
-`core` library and Rust's bundled `rust-lld`. The [checksum](tests/fixtures/arm-checksum.ld)
-and [supervisor](tests/fixtures/arm-supervisor.ld) have their own linker scripts.
+`core` library and Rust's bundled `rust-lld`. The three register workloads share
+the [checksum layout](tests/fixtures/arm-checksum.ld). The
+[supervisor](tests/fixtures/arm-supervisor.ld) has its own linker script.
 The other examples use the [mixed-state layout](tests/fixtures/arm-mixed.ld).
 The interworking example links twice
 with different entry symbols. None of the ELFs require Linux startup code or libc.
@@ -903,6 +909,36 @@ explains the timing boundaries and how spill counts are derived.
 The benchmark pretranslates immutable trace words and uses separate flat
 data RAM. The [ARM ELF runner](#run-an-arm-program) shares the instruction
 emitter and checks the loaded image's page permissions on demand.
+
+### Profile-guided ARM register selection
+
+```powershell
+cargo run --locked --release -- bench arm --profile-guided --quick
+cargo run --locked --release -- bench arm --profile-guided
+```
+
+The [benchmark](src/arm/measure/guided.rs) first interprets a Rust
+[statistics loop](tests/fixtures/arm-reg-train.rs). It ranks r0–r14 by
+executed reads plus writes, breaking ties by lower register number.
+It freezes the ranking before running any evaluation workload.
+`guided4`, `guided6` and `guided8` bind the first four, six and eight
+registers in that order on both backends. Normal ELF and Linux runs
+keep memory-backed registers.
+
+All ten traces use the five original controls and the three guided plans.
+The [integer filters](tests/fixtures/arm-reg-filter.rs) and
+[strided memory updates](tests/fixtures/arm-reg-stride.rs) use the four
+controls compatible with mapped ELFs and the same guided plans.
+Both Rust programs run 32,768 iterations. The cold ELF time includes
+on-demand translation. The warm run restores the initial registers and RAM
+and must finish without any new translations. Both runs check the result,
+CPU state, block count, fault and refill counters and all 4 MiB of RAM.
+
+One warm-up precedes 11 measured rounds, or three with `--quick`.
+Find `training.csv`, `samples.csv`, `summary.csv` and `host.json` in
+`target/misa-bench/arm/profile-guided/` or its `quick/` subdirectory.
+The [report](benchmarks/v0.7.2/report.md) compares each guided plan
+with memory-backed registers and the fixed plan of the same size.
 
 ## How the prototype works
 
@@ -994,7 +1030,7 @@ cargo fmt --all -- --check
 
 The first command runs host-side tests, including both RV32 ELFs in an
 [independent Rust interpreter](src/reference.rs) with its own Sv32 walker
-and all five ARM ELFs in the [ARM interpreter](src/arm/reference.rs).
+and all eight ARM ELFs in the [ARM interpreter](src/arm/reference.rs).
 The second also creates WHP
 partitions. [Differential tests](src/reference/whp.rs) compare the JIT with the
 interpreter after each instruction on all four backends and the full-clear
@@ -1016,6 +1052,9 @@ check base overlap, writeback and partial faults. The [DSP cases](src/arm/progra
 check saturation, signed products, accumulation overflow and Q across
 refills, instruction-set switches and cached loops.
 Separate tests force dispatch collisions and code-cache eviction.
+The [profile tests](src/arm/measure/guided/tests.rs) check the training
+ranking, noncontiguous bindings, paired comparisons, register preservation
+on exits and warm ELF execution.
 
 The [ARM supervisor tests](src/arm/program/tests/supervisor.rs) compare
 banked registers, saved status, CP15 state and RAM with an

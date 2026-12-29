@@ -2,11 +2,33 @@ use super::{reference::Expected, traces::Trace, *};
 use crate::bench::{host_info, stats::quartiles};
 use std::{fmt::Write, fs, path::Path, time::Instant};
 
+mod guided;
+pub use guided::run_guided;
+
 struct Trial {
     ns: [u64; 2],
     bytes: usize,
     translation_ns: u64,
     spills: [usize; 2],
+    pretranslated: usize,
+    translations: [usize; 2],
+    returns: [usize; 2],
+}
+
+fn verify_phase(
+    vm: &mut FlatVm,
+    expected: &Expected,
+    port: u8,
+    backend: Backend,
+    refills: u32,
+) -> Result<(), String> {
+    expected.verify(vm, port)?;
+    let ctx = vm.context();
+    let faults = if backend.is_shadow() { refills } else { 0 };
+    if ctx.refills != refills || ctx.faults != faults {
+        return Err(format!("unexpected refill counters {ctx:?}"));
+    }
+    Ok(())
 }
 
 // Translation, backing-page touches, input resets, WHP register setup and
@@ -36,25 +58,19 @@ fn trial(
         let start = Instant::now();
         let port = vm.run()?;
         ns[phase] = start.elapsed().as_nanos() as u64;
-        expected.verify(&mut vm, port)?;
-        let ctx = vm.context();
-        let faults = if backend.is_shadow() {
-            refills[phase]
-        } else {
-            0
-        };
-        if ctx.refills != refills[phase] || ctx.faults != faults {
-            return Err(format!("unexpected refill counters {ctx:?}"));
-        }
+        verify_phase(&mut vm, expected, port, backend, refills[phase])?;
         // Both paths save the volatile bindings on a miss. Shadow does so
         // inside the fixed seven-register #PF frame, even with zero pins.
-        spills[phase] = plan.volatile_count() * ctx.refills as usize;
+        spills[phase] = plan.volatile_count() * refills[phase] as usize;
     }
     Ok(Trial {
         ns,
         bytes: vm.code_bytes,
         translation_ns,
         spills,
+        pretranslated: blocks.len(),
+        translations: [0; 2],
+        returns: [1; 2],
     })
 }
 
@@ -96,9 +112,9 @@ pub fn run(quick: bool) -> Result<(), String> {
                     if round == 0 {
                         continue;
                     }
-                    let pins = variant.pinned;
-                    let reads = expected.reads[pins..].iter().sum::<u64>();
-                    let writes = expected.writes[pins..].iter().sum::<u64>();
+                    let pins = variant.pinned.len();
+                    let reads = variant.unpinned(&expected.reads);
+                    let writes = variant.unpinned(&expected.writes);
                     for (p, phase) in ["cold", "warm"].into_iter().enumerate() {
                         let faults = if backend.is_shadow() { refills[p] } else { 0 };
                         let saves = t.spills[p];
@@ -129,8 +145,8 @@ pub fn run(quick: bool) -> Result<(), String> {
                     };
                     let memory = paired(1);
                     let legacy = paired(0);
-                    let reads = expected.reads[variant.pinned..].iter().sum::<u64>();
-                    let writes = expected.writes[variant.pinned..].iter().sum::<u64>();
+                    let reads = variant.unpinned(&expected.reads);
+                    let writes = variant.unpinned(&expected.writes);
                     let saves = ts[0].spills[p];
                     writeln!(
                         summary,

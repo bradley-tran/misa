@@ -36,7 +36,8 @@ fn run() -> Result<(), String> {
        misa linux <Image> --arch arm [--shell|--timer|--smoke] [--ram-only] [--ram 128] [--backend shadow|tlb256|all]
        misa linux <Image> --arch arm --bench [--quick] [--compare-cache]
        misa bench [--quick]
-       misa bench arm [--quick]";
+       misa bench arm [--quick]
+       misa bench arm --profile-guided [--quick]";
     let args: Vec<_> = std::env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let (command, selection) = match args.as_slice() {
@@ -45,6 +46,9 @@ fn run() -> Result<(), String> {
         ["bench", "--quick"] => return bench::run(true),
         ["bench", "arm"] => return arm::run(false),
         ["bench", "arm", "--quick"] => return arm::run(true),
+        ["bench", "arm", "--profile-guided"] => return arm::run_guided(false),
+        ["bench", "arm", "--profile-guided", "--quick"]
+        | ["bench", "arm", "--quick", "--profile-guided"] => return arm::run_guided(true),
         ["bench", ..] => return Err(USAGE.into()),
         ["-h" | "--help"] => {
             println!("{USAGE}");

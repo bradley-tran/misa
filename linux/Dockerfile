@@ -81,16 +81,34 @@ RUN grep -Fxq 'CONFIG_INITRAMFS_SOURCE="/initramfs.list"' .config && \
     cp arch/arm/boot/Image System.map /out/ && cp .config /out/kernel.config && \
     cd /out && sha256sum Image System.map kernel.config buildroot.config busybox.config busybox busybox.elf.txt > SHA256SUMS
 
-FROM busybox AS arm-disk
+FROM busybox AS arm-disk-base
 RUN apt-get install -y --no-install-recommends genext2fs e2fsprogs
 COPY initramfs.list init rootfs.sh /
 COPY arm-inittab /inittab
 RUN sed -i 's/\r$//' /init /initramfs.list /inittab /rootfs.sh && \
-    mkdir /out && cp /guest/busybox /busybox && sh /rootfs.sh
+    mkdir /out && cp /guest/busybox /busybox
+
+FROM arm-disk-base AS arm-disk
+RUN sh /rootfs.sh
+
+FROM arm-disk-base AS arm-benchmark
+COPY workload.c /
+RUN set -eu; cross=output/host/bin/arm-buildroot-linux-musleabi-; \
+    "$cross"gcc -O2 -static -s -Wall -Werror -DMISA_FILE_ONLY /workload.c -o /workload; \
+    "$cross"readelf -hlA /workload > /out/workload.elf.txt; \
+    grep -Eq 'Class: +ELF32' /out/workload.elf.txt; \
+    grep -Eq 'Data: .*little endian' /out/workload.elf.txt; \
+    grep -Eq 'Machine: +ARM' /out/workload.elf.txt; \
+    grep -Eq 'Type: +EXEC ' /out/workload.elf.txt; \
+    grep -Eq 'Flags: .*Version5 EABI, soft-float ABI' /out/workload.elf.txt; \
+    grep -Eq 'Tag_CPU_arch: v5TEJ?$' /out/workload.elf.txt; \
+    if grep -Eq 'INTERP|DYNAMIC|Tag_FP_arch|Tag_ABI_VFP_args' /out/workload.elf.txt; then exit 1; fi; \
+    sh /rootfs.sh; mv /out/rootfs.ext2 /out/benchmark.ext2
 
 FROM arm-kernel AS arm-images
 COPY --from=arm-disk /out/rootfs.ext2 /out/
-RUN cd /out && sha256sum rootfs.ext2 >> SHA256SUMS
+COPY --from=arm-benchmark /out/ /out/
+RUN cd /out && sha256sum rootfs.ext2 benchmark.ext2 workload.elf.txt >> SHA256SUMS
 
 FROM scratch AS arm-artifacts
 COPY --from=arm-images /out/ /

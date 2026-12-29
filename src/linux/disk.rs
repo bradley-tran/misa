@@ -103,10 +103,12 @@ mod tests {
     #[test]
     fn missing_arm_seed_reports_path_and_build_command() {
         let dir = std::env::temp_dir().join(format!("misa-missing-{}", std::process::id()));
-        let seed = dir.join("rootfs.ext2");
-        let error = Platform::Arm.acquire(&seed, &dir, true).unwrap_err();
-        assert!(error.contains(&seed.display().to_string()));
-        assert!(error.contains(r".\linux\build.ps1 -Arch arm"));
+        for name in ["rootfs.ext2", "benchmark.ext2"] {
+            let seed = dir.join(name);
+            let error = Platform::Arm.acquire(&seed, &dir, true).unwrap_err();
+            assert!(error.contains(&seed.display().to_string()));
+            assert!(error.contains(r".\linux\build.ps1 -Arch arm"));
+        }
         assert!(!dir.exists());
     }
 

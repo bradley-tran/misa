@@ -16,6 +16,9 @@ Misa translates guest instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
 whether the x64 MMU can accelerate RISC-V Sv32 and ARMv5TE data accesses.
 
+The [v0.7.1 measurements](benchmarks/v0.7.1/report.md) compare ARM disk
+sessions with the original and four-way translation caches. The workload
+writes and syncs a file, reboots, checks the file and powers off.
 The [v0.6.3 measurements](benchmarks/v0.6.3/report.md) compare time to the
 ARM Linux prompt and time to run shell commands with and without block reuse.
 The [v0.4.1 measurements](benchmarks/v0.4.1/report.md) compare Linux
@@ -240,7 +243,8 @@ Compare both image digests before and after.
 **Rebuild when upgrading from v0.6.x for disk boots.** Build the kernel,
 embedded BusyBox and 32 MiB ext2 seed with Docker Buildx, then start the
 shell from a Windows console. The first build also compiles an ARM musl
-toolchain.
+toolchain. Existing v0.7.0 kernels, seeds and managed disks work unchanged.
+Rebuild to add the separate [disk benchmark](#measure-arm-linux-disk-sessions).
 
 ```powershell
 .\linux\build.ps1 -Arch arm
@@ -283,7 +287,8 @@ ARM uses 128 MiB of RAM and defaults to shadow paging. Select
 `--backend tlb256` to use the software TLB. The default mode and `--shell`
 both open the managed disk. `--smoke` uses a private copy of the seed
 for each backend. Add `--ram-only` to either mode for a disposable shell.
-The timer check and cache comparison always run without a disk.
+The timer check and `--bench --compare-cache` run without a disk.
+Use `--bench` alone for the paired disk benchmark.
 Use `--backend all` with `--timer` or `--smoke`. Both backends use
 [translated block reuse](#arm-linux-translation-cache) by default.
 
@@ -314,7 +319,8 @@ The script archives each attempt under `target/misa-linux/arm/smoke/`.
 Status includes CPU and fault state, translations, timer and UART activity,
 idle ticks, session progress, PIDs, reboot and poweroff flags, block IRQs,
 reads, writes, bytes, flush requests and I/O errors. The `cache`
-line reports L2 probes, hits, source mismatches and rejected fetches.
+line reports L2 probes, hits, source mismatches, rejected fetches, index
+replacements and flushes caused by full code or snapshot storage.
 Timer checks have 120 seconds. Automated sessions and live startup have
 300 seconds per boot.
 There is no time limit after the live prompt appears.
@@ -325,18 +331,26 @@ builds a static, little-endian ARMv5TE EABI5 BusyBox with software floating
 point. The [kernel](linux/arm.config) embeds the shared [initramfs](linux/initramfs.list)
 with an ARM [inittab](linux/arm-inittab). The [disk builder](linux/rootfs.sh)
 installs the same ARM userspace as a writable root with `/init`.
-Find `Image`, `rootfs.ext2`, `System.map`,
-BusyBox, its ELF report, resolved configurations and `SHA256SUMS` in
+Find `Image`, `rootfs.ext2`, `benchmark.ext2`, `System.map`, BusyBox,
+both ELF reports, resolved configurations and `SHA256SUMS` in
 `target/misa-linux/arm/`. Run `.\linux\build.ps1 -Arch arm -Rebuild`
 to regenerate the artifacts with cached toolchains and compare digests.
 
 ### ARM Linux translation cache
 
-ARM Linux uses 8 MiB of partition storage beyond the 128 MiB of guest RAM.
-The [cache](src/whp/cache.rs) holds a 65,536-entry index, 1 MiB of
-instruction snapshots and 6 MiB of generated x64 code. Each boot starts
-with empty caches. ARM ELF programs and register benchmarks keep their
-single-level dispatcher.
+Each ARM Linux boot starts with empty translation caches. The
+[second-level cache](src/whp/cache.rs) occupies partition storage outside
+the 128 MiB of guest RAM. Both layouts use 4,096 L1 slots and hash the
+virtual PC and instruction set into 65,536 L2 sets.
+
+| Mode | Ways per set | Index | Instruction snapshots | x64 code | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Disk shell and disk smoke | 4 | 4 MiB | 4 MiB | 24 MiB | 32 MiB |
+| RAM shell, RAM smoke and timer | 1 | 1 MiB | 1 MiB | 6 MiB | 8 MiB |
+
+The four-way index updates a matching entry in place. A new entry uses
+the first free way or replaces the oldest entry in a full set. ARM ELF
+programs and register benchmarks keep their single-level dispatcher.
 
 After an L1 miss, the [runtime](src/runtime/arm.rs) checks the full virtual
 PC and ARM or Thumb state. It walks the current mapping and compares
@@ -350,6 +364,36 @@ have different permissions or map to a noncontiguous physical address.
 Exception entry, mode changes and CP15 maintenance still clear L1 as
 before. Recycling code or snapshot storage clears both levels.
 
+### Measure ARM Linux disk sessions
+
+```powershell
+.\linux\build.ps1 -Arch arm
+cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --bench --quick
+cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --bench
+```
+
+The [paired benchmark](src/arm/program/linux/measure.rs) compares the
+v0.7.0 8 MiB cache with the 32 MiB four-way cache on shadow and TLB256.
+Each trial starts with a private copy of `benchmark.ext2` beside the
+kernel. Only this seed contains the ARM [workload helper](linux/workload.c).
+It writes 1 MiB in 4 KiB pieces, calls `fsync` and closes the file.
+After a guest reboot the helper reads it back and verifies every word.
+Neither managed disk is opened.
+
+Session time starts just before creating the first partition and ends
+after poweroff, host flush and clean ext2 verification. It includes both
+boots, the reboot and file verification. Separate timings cover each boot
+to the prompt, the write including sync, and the read before verification.
+Reboot clears the guest page cache. Windows can cache the backing file.
+
+One warm-up precedes 11 measured rounds with alternating backend and
+variant order. The full run reports an error if either backend misses
+the 20% median session time reduction. Use `--quick` for three measured
+rounds with the same correctness checks and no timing requirement.
+Find raw samples, quartiles, host metadata and per-boot logs under
+`target/misa-bench/linux/arm/disk/` or its `quick/` subdirectory.
+See the [reference results](benchmarks/v0.7.1/report.md).
+
 ### Measure ARM Linux block reuse
 
 ```powershell
@@ -357,8 +401,8 @@ cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --b
 cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --bench --compare-cache
 ```
 
-The [paired benchmark](src/arm/program/linux/measure.rs) runs shadow and
-TLB256 with the classic 1 MiB code cache and with reuse. It rotates the
+The [RAM benchmark](src/arm/program/linux/measure.rs) runs shadow and
+TLB256 with the classic 1 MiB code cache and with 8 MiB reuse. It rotates the
 backend order and reverses each pair every round. One warm-up precedes
 11 measured rounds, or three with `--quick`.
 
@@ -988,4 +1032,6 @@ exercise translated device accesses, IRQ masking, delivery inside cached
 loops, bank restoration, rearming, simultaneous timer and UART events,
 FIFO backpressure, idle wakeup and poweroff. The cache tests cover
 both instruction sets at one PC, discontiguous Thumb calls, remaps,
-permission changes, instruction patches and eviction.
+permission changes, instruction patches and eviction on both layouts.
+They also exercise four colliding keys, FIFO replacement, full code
+and snapshot arenas and the first fetch in a fresh partition.

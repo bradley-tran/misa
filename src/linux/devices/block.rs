@@ -17,7 +17,7 @@ const FEATURES_OK: u32 = 8;
 const IOERR: u8 = 1;
 const UNSUPP: u8 = 2;
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct Block {
     device_sel: u32,
     driver_sel: u32,
@@ -101,6 +101,7 @@ impl Block {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct Queue {
     size: usize,
     desc: Range<usize>,

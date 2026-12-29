@@ -58,6 +58,7 @@ pub struct Vectors {
     pub arm_instruction: u64,
     pub arm_linux_dispatch: u64,
     pub arm_reuse_dispatch: u64,
+    pub arm_disk_dispatch: u64,
 }
 
 // Common prefix of an execution context. Guest registers and flags follow
@@ -86,15 +87,59 @@ pub const BLOCK_WORDS: usize = 64;
 pub enum CacheMode {
     Classic,
     Reuse,
+    ArmDisk,
 }
 
-// Only the reuse configuration appends this region after guest RAM.
+// Both reuse configurations append a read-only index and source snapshots
+// followed by an executable arena after guest RAM.
 // Offsets in the index are relative to their respective arenas, in bytes.
 pub const L2_SLOTS: usize = 1 << 16;
 pub const L2_INDEX: usize = L2_SLOTS * size_of::<CachedBlock>();
 pub const L2_SOURCE: usize = 1 << 20;
 pub const L2_CODE: usize = 6 << 20;
 pub const L2_SIZE: usize = L2_INDEX + L2_SOURCE + L2_CODE;
+
+#[derive(Clone, Copy)]
+pub struct CacheLayout {
+    pub ways: usize,
+    pub source: usize,
+    pub code: usize,
+}
+
+impl CacheLayout {
+    pub const BASE: Self = Self {
+        ways: 1,
+        source: L2_SOURCE,
+        code: L2_CODE,
+    };
+    pub const ARM_DISK: Self = Self {
+        ways: 4,
+        source: 4 << 20,
+        code: 24 << 20,
+    };
+
+    pub const fn index(self) -> usize {
+        L2_INDEX * self.ways
+    }
+
+    pub const fn code_offset(self) -> usize {
+        self.index() + self.source
+    }
+
+    pub const fn size(self) -> usize {
+        self.code_offset() + self.code
+    }
+}
+
+impl CacheMode {
+    pub fn layout(self) -> Option<CacheLayout> {
+        match self {
+            Self::Classic => None,
+            Self::Reuse => Some(CacheLayout::BASE),
+            Self::ArmDisk => Some(CacheLayout::ARM_DISK),
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -111,27 +156,34 @@ impl CachedBlock {
     }
 
     pub fn matches(&self, pc: u32) -> bool {
-        pc & 3 == 0 && self.valid(pc, PAGE, 4, BLOCK_WORDS)
+        pc & 3 == 0 && self.valid(pc, PAGE, 4, BLOCK_WORDS, CacheLayout::BASE)
     }
 
-    pub fn matches_arm(&self, key: u32) -> bool {
+    pub fn matches_arm(&self, key: u32, layout: CacheLayout) -> bool {
         if key & 1 != 0 {
             // The last Thumb call may consume a lookahead halfword.
-            self.valid(key, 1024, 2, BLOCK_WORDS + 1)
+            self.valid(key, 1024, 2, BLOCK_WORDS + 1, layout)
         } else {
-            key & 3 == 0 && self.valid(key, 1024, 4, BLOCK_WORDS)
+            key & 3 == 0 && self.valid(key, 1024, 4, BLOCK_WORDS, layout)
         }
     }
 
-    fn valid(&self, key: u32, span: usize, width: usize, limit: usize) -> bool {
+    fn valid(
+        &self,
+        key: u32,
+        span: usize,
+        width: usize,
+        limit: usize,
+        layout: CacheLayout,
+    ) -> bool {
         let bytes = self.bytes as usize;
         self.pc == key
             && (width..=limit * width).contains(&bytes)
             && bytes.is_multiple_of(width)
             && (key as usize & !1) % span + bytes <= span
             && self.source & 3 == 0
-            && self.source as usize + bytes <= L2_SOURCE
-            && (self.code as usize) < L2_CODE
+            && self.source as usize + bytes <= layout.source
+            && (self.code as usize) < layout.code
     }
 }
 
@@ -242,6 +294,8 @@ impl Entry {
 const _: () = {
     assert!(size_of::<CachedBlock>() == 16);
     assert!(L2_SIZE == 8 << 20);
+    assert!(CacheLayout::BASE.size() == L2_SIZE);
+    assert!(CacheLayout::ARM_DISK.size() == 32 << 20);
     assert!(size_of::<Entry>() == 16);
     assert!(SLOT_SIZE == 16); // dispatch uses a scale of four on a byte PC
     assert!(DISPATCH_SLOTS.is_power_of_two());
@@ -434,7 +488,7 @@ mod tests {
                 bytes,
                 ..CachedBlock::default()
             }
-            .matches_arm(pc)
+            .matches_arm(pc, CacheLayout::BASE)
         };
         assert!(matches(0, 256));
         assert!(!matches(0, 258));
@@ -452,7 +506,29 @@ mod tests {
             bytes: 4,
             ..CachedBlock::default()
         };
-        assert!(!arm.matches_arm(1));
+        assert!(!arm.matches_arm(1, CacheLayout::BASE));
+    }
+
+    #[test]
+    fn arm_disk_cache_checks_its_own_arena_bounds() {
+        let layout = CacheLayout::ARM_DISK;
+        let last = CachedBlock {
+            pc: 0,
+            bytes: 4,
+            source: layout.source as u32 - 4,
+            code: layout.code as u32 - 1,
+        };
+        assert!(last.matches_arm(0, layout));
+        assert!(!last.matches_arm(0, CacheLayout::BASE));
+        assert!(!last.matches(0));
+        assert!(!CachedBlock { bytes: 8, ..last }.matches_arm(0, layout));
+        assert!(
+            !CachedBlock {
+                code: last.code + 1,
+                ..last
+            }
+            .matches_arm(0, layout)
+        );
     }
 
     #[test]

@@ -13,6 +13,11 @@ try {
             'rootfs.ext2' = '83a4510772e5d3a6e223e3bc1f735e8665b098e4551fbb1b4294e11b800e12cf'
             busybox = 'bf1e9f973e097c3a608fc25fbc13c038d5d29ad5771eef8864714336cbcde665'
         }
+        # Ordinary smoke sessions also support the v0.7.0 artifacts.
+        if (Test-Path -LiteralPath "$output/benchmark.ext2") {
+            $hashes['benchmark.ext2'] = 'b12481a9823741857ea3fc0b94fe9d030ed213588f1032494ebc2bece98e9469'
+            $hashes['workload.elf.txt'] = '3e94133ddff0667c7187c744538a229893c0d87aa6455ad0d1d9ed88d91cef82'
+        }
         foreach ($file in $hashes.Keys) {
             if ((Get-FileHash -Algorithm SHA256 -LiteralPath "$output/$file").Hash -ne $hashes[$file]) {
                 throw "Unexpected ARM $file. Rebuild with linux/build.ps1 -Arch arm."
@@ -36,13 +41,14 @@ try {
             return 'absent'
         }
         $before = @{}
-        foreach ($path in "$output/rootfs.ext2",'.misa/arm/rootfs.ext2','.misa/rootfs.ext2') {
+        foreach ($path in "$output/rootfs.ext2","$output/benchmark.ext2",'.misa/arm/rootfs.ext2','.misa/rootfs.ext2') {
             $before[$path] = Get-MisaDiskHash $path
         }
         $transcripts = @{}
         $savedFiles = @{}
         foreach ($case in 'timer/1','timer/2','ram/1','ram/2','disk/1','disk/2') {
             $kind = $case.Split('/')[0]
+            $cache = if ($kind -eq 'disk') { 'ArmDisk' } else { 'Reuse' }
             $flags = @('--smoke')
             $boots = @('')
             if ($kind -eq 'timer') { $flags = @('--timer') }
@@ -69,7 +75,7 @@ try {
                         $transcripts[$kind] = $digest
                     }
                     if (!$status -or !$serial -or !$status.StartsWith("PASS`n") -or
-                        $status -notmatch 'cache=Reuse l2_probes=[1-9]\d* l2_hits=[1-9]' -or
+                        $status -notmatch "cache=$cache l2_probes=[1-9]\d* l2_hits=[1-9]" -or
                         !$serial.Contains('Linux version 6.12.123 ') -or $serial.Contains('Kernel panic') -or
                         !$serial.Contains('clocksource: arm,sp804:') -or
                         $status -notmatch 'banner=true fetch_va=0xc[0-9a-f]{7} fetch_pa=0x0[0-7]' -or

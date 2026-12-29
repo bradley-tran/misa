@@ -26,7 +26,7 @@ vectors:
     .quad legacy_dispatch, native_dispatch, legacy_fault, native_fault, flat_refill, exit_trap
     .quad mapped_fault, mapped_refill
     .quad arm_dispatch, arm_fault, arm_refill, arm_trap, arm_instruction
-    .quad arm_linux_dispatch, arm_reuse_dispatch
+    .quad arm_linux_dispatch, arm_reuse_dispatch, arm_disk_dispatch
 trap:
     // Reached from the JIT, a redirected #PF, or a host fetch failure.
     // A data miss can instead request host MMIO. In both cases unwind
@@ -165,16 +165,21 @@ arm_event:
     pop r10
     pop r9
     .endm
-arm_reuse_dispatch:
+    .macro arm_cached helper
     arm_poll
-arm_retry:
-    lookup {arm_ticks}, arm_probe, {exec_key}, {exec_left}, 1
-arm_probe:
-    checked_fetch arm_reuse_fetch
+2:
+    lookup {arm_ticks}, 3f, {exec_key}, {exec_left}, 1
+3:
+    checked_fetch \helper
     // Rejoin after IRQ polling. Only lookup charges a tick for a hit.
     cmp eax, 2
-    je arm_retry
+    je 2b
     jmp arm_fetched
+    .endm
+arm_reuse_dispatch:
+    arm_cached arm_reuse_fetch
+arm_disk_dispatch:
+    arm_cached arm_disk_fetch
 arm_linux_dispatch:
     arm_poll
     lookup {arm_ticks}, arm_miss, {exec_key}, {exec_left}, 1

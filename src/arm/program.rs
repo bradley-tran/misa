@@ -53,6 +53,7 @@ impl<'a> Machine<'a> {
         plan.with_services(crate::execution::Services {
             dispatch: match linux {
                 Some(CacheMode::Reuse) => v.arm_reuse_dispatch,
+                Some(CacheMode::ArmDisk) => v.arm_disk_dispatch,
                 Some(CacheMode::Classic) => v.arm_linux_dispatch,
                 None => v.arm_dispatch,
             },

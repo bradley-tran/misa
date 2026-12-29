@@ -49,7 +49,7 @@ impl Plic {
     }
 }
 
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Counts {
     pub mmio: u64,
     pub reads: u64,

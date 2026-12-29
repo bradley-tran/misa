@@ -17,7 +17,7 @@ try {
     if ($Arch -eq 'arm') {
         $output += '/arm'
         $arguments += @('--target', 'arm-artifacts', '--build-arg', 'USER_CONFIG=arm-buildroot.config')
-        if ($Rebuild) { $arguments += @('--no-cache-filter', 'busybox,arm-kernel,arm-disk') }
+        if ($Rebuild) { $arguments += @('--no-cache-filter', 'busybox,arm-kernel,arm-disk,arm-benchmark') }
     } else {
         if ($Rebuild) { $arguments += @('--no-cache-filter', 'busybox,kernel,disk') }
     }

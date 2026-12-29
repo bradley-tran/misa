@@ -4,20 +4,22 @@ use super::*;
 use std::ops::Range;
 
 pub(crate) struct CodeCache {
-    index: Option<usize>,
+    index: Option<(usize, CacheLayout)>,
     base: usize,
     capacity: usize,
     next: usize,
     source: usize,
     pub flushes: usize,
+    pub source_flushes: usize,
+    pub replacements: usize,
 }
 
 impl CodeCache {
     // Classic code follows any permanent entry, trap and leave stubs.
     pub fn new(mode: CacheMode, ram_bytes: usize, first_free: usize) -> Self {
-        let index = (mode == CacheMode::Reuse).then_some(RAM + ram_bytes);
+        let index = mode.layout().map(|layout| (RAM + ram_bytes, layout));
         let (base, capacity) = match index {
-            Some(i) => (i + L2_INDEX + L2_SOURCE, L2_CODE),
+            Some((i, layout)) => (i + layout.code_offset(), layout.code),
             None => (first_free, SHADOW - first_free),
         };
         Self {
@@ -27,6 +29,8 @@ impl CodeCache {
             next: 0,
             source: 0,
             flushes: 0,
+            source_flushes: 0,
+            replacements: 0,
         }
     }
 
@@ -39,7 +43,7 @@ impl CodeCache {
         if code {
             self.next = self.capacity;
         } else {
-            self.source = L2_SOURCE;
+            self.source = self.index.unwrap().1.source;
         }
     }
 
@@ -56,18 +60,25 @@ impl CodeCache {
         }
         let bytes = snapshot.len();
         let padded = bytes.next_multiple_of(4);
-        if self.next + code.len() > self.capacity || self.source + padded > L2_SOURCE {
+        let code_full = self.next + code.len() > self.capacity;
+        if code_full
+            || self
+                .index
+                .is_some_and(|(_, l)| self.source + padded > l.source)
+        {
             mem[DISPATCH_TABLE..DISPATCH_TABLE + DISPATCH_SLOTS * SLOT_SIZE].fill(0);
-            if let Some(index) = self.index {
-                mem[index..index + L2_INDEX].fill(0);
+            if let Some((index, layout)) = self.index {
+                mem[index..index + layout.index()].fill(0);
             }
+            // Count a simultaneous overflow once, as code pressure.
+            self.source_flushes += usize::from(!code_full);
             self.next = 0;
             self.source = 0;
             self.flushes += 1;
         }
         let entry = self.base + self.next;
         mem[entry..entry + code.len()].copy_from_slice(code);
-        if let Some(index) = self.index
+        if let Some((index, layout)) = self.index
             && bytes != 0
         {
             let pc = u32::try_from(key).expect("Linux dispatch key exceeds 32 bits");
@@ -77,21 +88,27 @@ impl CodeCache {
                 source: self.source as u32,
                 bytes: bytes as u32,
             };
-            debug_assert!(block.matches(pc) || block.matches_arm(pc));
+            debug_assert!(block.matches(pc) || block.matches_arm(pc, layout));
             assert!(RAM + snapshot.end <= index);
             mem.copy_within(
                 RAM + snapshot.start..RAM + snapshot.end,
-                index + L2_INDEX + self.source,
+                index + layout.index() + self.source,
             );
-            let at = index + CachedBlock::slot(pc) * size_of::<CachedBlock>();
-            // SAFETY: the slice covers a complete record, with no padding.
-            // The VP is stopped and will read it through the read-only map.
-            unsafe {
-                mem[at..at + size_of::<CachedBlock>()]
-                    .as_mut_ptr()
-                    .cast::<CachedBlock>()
-                    .write_unaligned(block)
-            };
+            let stride = layout.ways * size_of::<CachedBlock>();
+            let at = index + CachedBlock::slot(pc) * stride;
+            // SAFETY: CachedBlock is four u32s without padding. The VP is
+            // stopped and has only a read-only mapping of the index.
+            let (_, set, _) = unsafe { mem[at..at + stride].align_to_mut::<CachedBlock>() };
+            assert_eq!(set.len(), layout.ways);
+            // Entries are packed oldest first. Replacing the source at the
+            // same PC leaves its FIFO position unchanged.
+            if let Some(slot) = set.iter_mut().find(|s| s.bytes == 0 || s.pc == pc) {
+                *slot = block;
+            } else {
+                set.rotate_left(1);
+                set[layout.ways - 1] = block;
+                self.replacements += 1;
+            }
             self.source += padded;
         }
         publish(mem, key, (HIGH + entry) as u64);

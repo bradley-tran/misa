@@ -21,30 +21,43 @@ unsafe fn memory<'a>() -> (&'a mut Context, &'a [u32]) {
 
 #[unsafe(no_mangle)]
 extern "C" fn arm_fetch() -> u32 {
-    fetch::<false>()
+    fetch(None)
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn arm_reuse_fetch() -> u32 {
-    fetch::<true>()
+    fetch(Some(CacheLayout::BASE))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn arm_disk_fetch() -> u32 {
+    fetch(Some(CacheLayout::ARM_DISK))
 }
 
 // One permissions walk serves both reuse and translation. A denied fetch
 // takes the ordinary abort path exactly once, even with a matching L2 tag.
-fn fetch<const REUSE: bool>() -> u32 {
+#[inline(always)]
+fn fetch(cache: Option<CacheLayout>) -> u32 {
     let (ctx, ram) = unsafe { memory() };
     let key = ctx.exec.key as u32;
     let pc = key & !1;
     let index = HIGH + RAM + core::mem::size_of_val(ram);
-    let candidate = if REUSE {
+    let candidate = cache.and_then(|layout| {
         ctx.reuse.probes += 1;
-        // SAFETY: only the reuse dispatcher has this read-only mapping
-        // following guest RAM. The slot hash yields a 16-bit index.
-        let block = unsafe { *(index as *const CachedBlock).add(CachedBlock::slot(key)) };
-        (ctx.exec.key == u64::from(key) && block.matches_arm(key)).then_some(block)
-    } else {
+        if ctx.exec.key != u64::from(key) {
+            return None;
+        }
+        let first = CachedBlock::slot(key) * layout.ways;
+        for way in 0..layout.ways {
+            // SAFETY: each dispatcher selects the layout mapped by the host.
+            // The 16-bit hash selects one complete read-only set.
+            let block = unsafe { *(index as *const CachedBlock).add(first + way) };
+            if block.matches_arm(key, layout) {
+                return Some((layout, block));
+            }
+        }
         None
-    };
+    });
     match mmu::walk(ram, &ctx.sys, pc, false) {
         Ok(hit) => {
             ctx.fetch_pa = hit.pa as u32;
@@ -56,9 +69,9 @@ fn fetch<const REUSE: bool>() -> u32 {
                 ctx.board.fetch_va = pc;
                 ctx.board.fetch_pa = ctx.fetch_pa;
             }
-            if let Some(block) = candidate {
-                if same_instructions(ram, hit.pa, index, block) {
-                    let target = index + L2_INDEX + L2_SOURCE + block.code as usize;
+            if let Some((layout, block)) = candidate {
+                if same_instructions(ram, hit.pa, index + layout.index(), block) {
+                    let target = index + layout.code_offset() + block.code as usize;
                     let slot = HIGH + dispatch_slot(ctx.exec.key);
                     // SAFETY: the single VP owns the aligned two-qword L1 slot.
                     unsafe { (slot as *mut [u64; 2]).write([ctx.exec.key, target as u64]) };
@@ -99,8 +112,8 @@ fn fetch<const REUSE: bool>() -> u32 {
 
 // The walker preserves the low 10 bits. matches_arm bounds the entire
 // block to that subpage and bounds the aligned read-only snapshot.
-fn same_instructions(ram: &[u32], pa: usize, index: usize, block: CachedBlock) -> bool {
-    let source = index + L2_INDEX + block.source as usize;
+fn same_instructions(ram: &[u32], pa: usize, snapshots: usize, block: CachedBlock) -> bool {
+    let source = snapshots + block.source as usize;
     if block.pc & 1 == 0 {
         for i in 0..block.bytes as usize / 4 {
             // SAFETY: each snapshot word lies inside the checked range.

@@ -326,7 +326,11 @@ pub(super) fn trial(
 pub fn run(options: Options<'_>) -> Result<(), String> {
     let path = options.path;
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let seed = Path::new(path).with_file_name("rootfs.ext2");
+    let seed = Path::new(path).with_file_name(if options.arm && options.mode == Mode::Bench {
+        "benchmark.ext2"
+    } else {
+        "rootfs.ext2"
+    });
     if options.arm {
         return crate::arm::run_linux(
             &bytes,

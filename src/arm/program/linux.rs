@@ -260,10 +260,9 @@ impl Output<'_> {
             if mode != Mode::Timer {
                 self.console.output.clear();
                 self.console.output.extend_from_slice(bytes);
-                // Use the RAM smoke script. The RV32 disk benchmark has
-                // a separate workload that is absent from the ARM image.
+                // Only the RAM comparison uses the shell smoke script.
                 self.session.observe(
-                    if mode == Mode::Bench {
+                    if mode == Mode::Bench && self.disk.is_none() {
                         Mode::Smoke
                     } else {
                         mode
@@ -302,7 +301,7 @@ fn boot(
     let start = Instant::now();
     let mut poll = start;
     if mode == Mode::Bench {
-        output.meter.start(m);
+        output.meter.start(m, output.counts);
     }
     while output.session.stage == Stage::Interactive || start.elapsed() < timeout {
         if let Some(input) = &mut terminal
@@ -338,7 +337,9 @@ fn boot(
         }
         output.drain(&mut m.vm, log, mode)?;
         if mode == Mode::Bench {
-            output.meter.observe(&output.session.stage, m);
+            output
+                .meter
+                .observe(&output.session, m, output.counts, &output.block)?;
         }
         let board = &mut context(&mut m.vm).board;
         board.event = 0;
@@ -358,11 +359,14 @@ fn boot(
                 return Err("no ARM UART input interrupts".into());
             }
             if board.reboot != 0 {
-                return output.session.reboot();
+                output.session.reboot()?;
+            } else {
+                output.session.shutdown()?;
             }
-            output.session.shutdown()?;
             if mode == Mode::Bench {
-                output.meter.finish(m)?;
+                output
+                    .meter
+                    .finish(&output.session, m, output.counts, &output.block)?;
             }
             return Ok(());
         }
@@ -386,6 +390,9 @@ fn run_one(
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut log = fs::File::create(dir.join("serial.log")).map_err(|e| e.to_string())?;
     let mut info = fs::File::create(dir.join("status.txt")).map_err(|e| e.to_string())?;
+    if mode == Mode::Bench && output.session.disk && !output.session.second {
+        output.meter.start_session();
+    }
     let mut m = match machine(backend, Plan::new(false, &[]), kernel, dtb, cache) {
         Ok(m) => m,
         Err(e) => {
@@ -393,13 +400,21 @@ fn run_one(
             return Err(e);
         }
     };
-    println!("--- ARM {} (128 MiB, {cache:?}) ---", backend.name());
+    if mode != Mode::Bench {
+        println!("--- ARM {} (128 MiB, {cache:?}) ---", backend.name());
+    }
     let result = boot(&mut m, output, &mut log, mode);
     let drained = output.drain(&mut m.vm, &mut log, mode);
     let result = result
         .and(drained)
         .and_then(|()| output.finish_disk(&context(&mut m.vm).board));
+    if result.is_ok() && mode == Mode::Bench && output.session.second {
+        output.meter.end_session();
+    }
     let (code_bytes, flushes) = (m.vm.code_bytes, m.vm.cache.flushes);
+    let source_full = m.vm.cache.source_flushes;
+    let code_full = flushes - source_full;
+    let replacements = m.vm.cache.replacements;
     let ctx = context(&mut m.vm);
     let cp = ctx.sys.cp;
     let b = &ctx.board;
@@ -416,7 +431,7 @@ fn run_one(
         idle_ticks={} uart_interrupts={} rx_bytes={} poweroff={} reboot={}\n\
         disk={} root_clean={} block_interrupts={} block_mmio={} reads={} writes={} read_bytes={} written_bytes={} flush_requests={} io_errors={}\n\
         mmio={} last_pa={:#010x} refills={} faults={} blocks={} translations={} bytes={} flushes={} whp_returns={}\n\
-        cache={cache:?} l2_probes={} l2_hits={} l2_source_mismatches={} l2_fetch_rejections={}\n",
+        cache={cache:?} l2_probes={} l2_hits={} l2_source_mismatches={} l2_fetch_rejections={} replacements={replacements} code_full={code_full} source_full={source_full}\n",
         result.as_ref().err().map_or("PASS", String::as_str),
         output.banner,
         b.fetch_va,
@@ -478,7 +493,7 @@ fn run_one(
     );
     info.write_all(status.as_bytes())
         .map_err(|e| e.to_string())?;
-    if result.is_ok() {
+    if result.is_ok() && mode != Mode::Bench {
         println!(
             "{}: ARM Linux {} ({})",
             backend.name(),
@@ -502,12 +517,18 @@ fn trial(
     mode: Mode,
     dir: &Path,
     seed: Option<&Path>,
-) -> Result<(), String> {
+    cache: CacheMode,
+) -> Result<measure::Meter, String> {
     // Hold the exclusive handle across resets, including the gap between VPs.
     let mut file = seed
         .map(|path| disk::Platform::Arm.acquire(path, dir, mode != Mode::Shell))
         .transpose()?;
-    let mut session = Session::first(file.is_some());
+    let mut session = if mode == Mode::Bench && file.is_some() {
+        Session::file_benchmark()
+    } else {
+        Session::first(file.is_some())
+    };
+    let mut meter = measure::Meter::default();
     for i in 1.. {
         let boot_dir = if i == 1 {
             dir.to_owned()
@@ -517,23 +538,17 @@ fn trial(
         // Each call owns a fresh partition, including RAM, caches and devices.
         let mut output = Output {
             session,
+            meter,
             disk: file.as_mut(),
             ..Output::default()
         };
-        if !run_one(
-            backend,
-            kernel,
-            dtb,
-            mode,
-            CacheMode::Reuse,
-            &boot_dir,
-            &mut output,
-        )? {
-            break;
+        if !run_one(backend, kernel, dtb, mode, cache, &boot_dir, &mut output)? {
+            return Ok(output.meter);
         }
         session = output.session.next(mode);
+        meter = output.meter;
     }
-    Ok(())
+    unreachable!()
 }
 
 pub fn run(
@@ -549,12 +564,17 @@ pub fn run(
         return Err("ARM device tree too large".into());
     }
     if mode == Mode::Bench {
-        return measure::run(kernel, &dtb, quick);
+        return measure::run(kernel, &dtb, quick, seed);
     }
+    let cache = if seed.is_some() {
+        CacheMode::ArmDisk
+    } else {
+        CacheMode::Reuse
+    };
     let mut errors = vec![];
     for &backend in backends(selection)? {
         let dir = Path::new("target/misa-linux/arm").join(backend.name());
-        if let Err(e) = trial(backend, kernel, &dtb, mode, &dir, seed) {
+        if let Err(e) = trial(backend, kernel, &dtb, mode, &dir, seed, cache) {
             errors.push(format!("{}: {e}", backend.name()));
         }
     }

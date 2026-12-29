@@ -78,12 +78,7 @@ pub struct Vm {
 impl Vm {
     pub fn new(ram_bytes: usize, cache: CacheMode) -> Result<Self, String> {
         let end = RAM + ram_bytes;
-        let size = end
-            + if cache == CacheMode::Reuse {
-                L2_SIZE
-            } else {
-                0
-            };
+        let size = end + cache.layout().map_or(0, CacheLayout::size);
         // One x64 page directory backs the runtime's direct mapping.
         assert!(size.is_multiple_of(2 << 20) && size <= 1 << 30);
         let mut present = 0u32;
@@ -139,9 +134,9 @@ impl Vm {
                 (CODE_CACHE, SHADOW, rx),
                 (SHADOW, end, rw),
             ];
-            if cache == CacheMode::Reuse {
+            if let Some(layout) = cache.layout() {
                 // Only the stopped VP's host can publish snapshots and code.
-                let code = end + L2_INDEX + L2_SOURCE;
+                let code = end + layout.code_offset();
                 ranges.extend([(end, code, WHvMapGpaRangeFlagRead), (code, size, rx)]);
             }
             for (start, end, flags) in ranges {

@@ -1,4 +1,4 @@
-/* Static RV32 userspace probe. Flush serial markers at the timing boundaries. */
+/* Static Linux userspace probe. Flush serial markers at timing boundaries. */
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -7,7 +7,9 @@
 
 #define PAGES 2048
 #define BYTES (1 << 20)
+#ifndef MISA_FILE_ONLY
 static volatile uint32_t pages[PAGES][1024];
+#endif
 static uint32_t data[BYTES / 4];
 
 static void marker(const char *s)
@@ -21,6 +23,7 @@ static uint32_t next(uint32_t x)
     return x * 1664525u + 1013904223u;
 }
 
+#ifndef MISA_FILE_ONLY
 static void memory(void)
 {
     unsigned order[PAGES];
@@ -48,6 +51,7 @@ static void memory(void)
         x = next(x ^ pages[i][0]);
     printf("MISA memory %08x\n", x);
 }
+#endif
 
 int main(int argc, char **argv)
 {
@@ -56,7 +60,9 @@ int main(int argc, char **argv)
         return 1;
     uint32_t x = 42;
     if (writing) {
+#ifndef MISA_FILE_ONLY
         memory();
+#endif
         for (unsigned i = 0; i < BYTES / 4; i++)
             data[i] = x = next(x);
     } else {

@@ -82,6 +82,7 @@ pub struct Session {
     file_hash: Option<String>,
     pub clean: bool,
     pub benchmark_step: usize,
+    file_only: bool,
     root: bool,
     pub shell: Option<u32>,
     pub child: Option<u32>,
@@ -95,6 +96,13 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn file_benchmark() -> Self {
+        Self {
+            file_only: true,
+            ..Self::first(true)
+        }
+    }
+
     pub fn first(disk: bool) -> Self {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -114,6 +122,7 @@ impl Session {
             second: mode != Mode::Shell,
             token: self.token,
             file_hash: self.file_hash,
+            file_only: self.file_only,
             ..Self::default()
         }
     }
@@ -198,6 +207,8 @@ impl Session {
             Stage::Workload => {
                 let lines: &[&str] = if self.second {
                     &["MISA read begin", "MISA read end", "MISA workload ok"]
+                } else if self.file_only {
+                    &["MISA write begin", "MISA write end", "MISA workload ok"]
                 } else {
                     &[
                         "MISA memory begin",
@@ -211,6 +222,8 @@ impl Session {
                 if lines.get(self.benchmark_step) == Some(&line) {
                     self.benchmark_step += 1;
                     self.passed = self.benchmark_step == lines.len();
+                } else if self.file_only && line.starts_with("MISA ") {
+                    return Err(format!("unexpected disk workload marker: {line}"));
                 }
             }
             Stage::Sleep if line == "sleeping" => {
@@ -487,6 +500,50 @@ mod tests {
         s.response("awake", sample).unwrap();
         s.prompt(Mode::Smoke, &mut console).unwrap();
         assert_eq!(s.stage, Stage::Poweroff);
+        s.shutdown().unwrap();
+    }
+
+    #[test]
+    fn file_benchmark_requires_ordered_markers_and_verification_across_reboot() {
+        let cpu = Cpu::default();
+        let start = format!("MISA root vda ext2 rw\n{START}misa-workload write\n");
+        let first = || {
+            let mut s = Session::file_benchmark();
+            send(&mut s, Mode::Bench, &start, &cpu).unwrap();
+            assert_eq!(s.stage, Stage::Workload);
+            s
+        };
+        for invalid in [
+            "MISA memory begin\n",
+            "MISA write end\n",
+            "MISA write begin\nMISA write begin\n",
+            "MISA write begin\nMISA write end\nmisa# ",
+            "misa-workload: not found\nmisa# ",
+        ] {
+            assert!(send(&mut first(), Mode::Bench, invalid, &cpu).is_err());
+        }
+        let second = || {
+            let mut s = first();
+            send(&mut s, Mode::Bench,
+                "MISA write begin\nMISA write end\nMISA workload ok\nmisa# reboot\nMISA root clean\n",
+                &cpu).unwrap();
+            s.reboot().unwrap();
+            assert!(s.clean);
+            let mut s = s.next(Mode::Bench);
+            assert!(!s.clean && s.second && s.disk);
+            send(&mut s, Mode::Bench, &start.replace("write", "read"), &cpu).unwrap();
+            send(
+                &mut s,
+                Mode::Bench,
+                "MISA read begin\nMISA read end\n",
+                &cpu,
+            )
+            .unwrap();
+            s
+        };
+        assert!(send(&mut second(), Mode::Bench, "misa# ", &cpu).is_err());
+        let mut s = second();
+        send(&mut s, Mode::Bench, "MISA workload ok\nmisa# ", &cpu).unwrap();
         s.shutdown().unwrap();
     }
 

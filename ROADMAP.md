@@ -7,7 +7,9 @@ It runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
 and [ARM supervisors](README.md#arm-supervisor-guest-contract).
 The [v0.7.0 checks](#v070--boot-a-persistent-arm-linux-system-complete)
 verified ARM file persistence across reboots and backend changes.
-The [ARM measurements](benchmarks/v0.6.3/report.md) compare time to the
+The [v0.7.1 measurements](benchmarks/v0.7.1/report.md) compare complete
+ARM disk sessions with direct-mapped and four-way translation caches.
+The [ARM RAM measurements](benchmarks/v0.6.3/report.md) compare time to the
 BusyBox prompt and time to run shell commands with and without block reuse.
 The [RV32 measurements](benchmarks/v0.4.1/report.md) compare Linux boot,
 memory access and disk I/O with and without translated block reuse on
@@ -332,7 +334,32 @@ verified that the file's SHA-256 digest matched.
 Two rebuilds reproduced all eight artifact digests. All 186 release tests
 including WHP, both Linux smoke suites and the quick
 [ARM cache comparison](README.md#measure-arm-linux-block-reuse) passed.
-ARM disk timings remain deferred.
+The next milestone measured ARM disk sessions.
+
+## v0.7.1 — Faster ARM Linux disk sessions (complete)
+
+[ARM disk boots](README.md#arm-linux-translation-cache) use a four-way
+translation cache with 32 MiB of storage outside guest RAM. Each reboot
+starts with empty caches. RAM sessions and timer checks keep the 8 MiB
+cache. Existing v0.7.0 kernels, seeds and managed disks work unchanged.
+
+Run `.\linux\build.ps1 -Arch arm` to build the separate benchmark seed,
+then `cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --bench`.
+The [paired comparison](benchmarks/v0.7.1/report.md) exceeded the 20%
+target on each backend over 11 measured rounds. Median host wall times
+include two boots, a synced 1 MiB write, reboot, readback, verification
+and clean poweroff.
+
+| Backend | v0.7.0 cache, ms | Four-way cache, ms | Reduction |
+| --- | ---: | ---: | ---: |
+| Shadow | 1698.54 | 1113.77 | 34.43% |
+| TLB256 | 2042.70 | 1074.43 | 47.40% |
+
+All 48 sessions matched their paired guest state and serial logs.
+The optimized cache had eight index replacements and no capacity flushes
+per session. Two ARM rebuilds reproduced all ten artifact digests.
+All 191 release tests including WHP, both Linux smoke suites and the
+quick ARM RAM and disk comparisons passed.
 
 ## ARMv5TE guest support
 

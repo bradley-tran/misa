@@ -464,22 +464,24 @@ fn put(m: &mut Machine<'_>, address: u32, words: &[u32]) {
     m.vm.ram()[address as usize..][..bytes.len()].copy_from_slice(bytes);
 }
 
-fn each_plan(mut test: impl FnMut(Backend, Variant)) {
+fn each_plan(mut test: impl FnMut(Backend, Variant, CacheMode)) {
     let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
     for backend in BACKENDS {
         for variant in [VARIANTS[1], VARIANTS[4]] {
-            test(backend, variant);
+            for cache in [CacheMode::Reuse, CacheMode::ArmDisk] {
+                test(backend, variant, cache);
+            }
         }
     }
 }
 
-fn reuse(backend: Backend, variant: Variant, words: &[u32]) -> Machine<'static> {
+fn cached(backend: Backend, variant: Variant, cache: CacheMode, words: &[u32]) -> Machine<'static> {
     machine(
         backend,
         variant.plan(),
         object::pod::bytes_of_slice(words),
         &[],
-        CacheMode::Reuse,
+        cache,
     )
     .unwrap()
 }
@@ -487,10 +489,11 @@ fn reuse(backend: Backend, variant: Variant, words: &[u32]) -> Machine<'static> 
 #[test]
 #[ignore = "requires an active WHP hypervisor"]
 fn virtio_refills_resume_inside_one_block_with_live_registers() {
-    each_plan(|backend, variant| {
-        let mut m = reuse(
+    each_plan(|backend, variant, cache| {
+        let mut m = cached(
             backend,
             variant,
+            cache,
             &[
                 0xe287_7001, // ADD r7,r7,#1
                 0xe581_7014, // STR r7,[r1,#0x14] select high features
@@ -537,10 +540,11 @@ fn virtio_refills_resume_inside_one_block_with_live_registers() {
 #[test]
 #[ignore = "requires an active WHP hypervisor"]
 fn masked_idle_wakes_and_guest_acknowledges_virtio_through_the_vic() {
-    each_plan(|backend, variant| {
-        let mut m = reuse(
+    each_plan(|backend, variant, cache| {
+        let mut m = cached(
             backend,
             variant,
+            cache,
             &[
                 0xee07_0f90, // wait with IRQ masked
                 0xe321_f053, // enable IRQ in SVC
@@ -590,14 +594,14 @@ fn masked_idle_wakes_and_guest_acknowledges_virtio_through_the_vic() {
 #[test]
 #[ignore = "requires an active WHP hypervisor"]
 fn virtio_requires_attachment_word_width_and_access_rights_before_host_exit() {
-    each_plan(|backend, variant| {
+    each_plan(|backend, variant, cache| {
         for (op, disk, fsr) in [
             (0xe591_0000, 0, 8),  // absent device
             (0xe5c1_0000, 1, 8),  // STRB
             (0xe101_2090, 1, 8),  // SWP
             (0xe4a1_0004, 1, 13), // STRT to privileged mapping
         ] {
-            let mut m = reuse(backend, variant, &[op, 0xeaff_fffe]);
+            let mut m = cached(backend, variant, cache, &[op, 0xeaff_fffe]);
             put(&mut m, 0x4000, &[0xc12]);
             put(&mut m, 0x5000, &[VIRTIO | 0x412]);
             let ctx = context(&mut m.vm);
@@ -623,8 +627,8 @@ fn l1_collisions_preserve_pins_and_charge_one_tick_per_block() {
     let alias = ENTRY + 0x4000;
     assert_eq!(dispatch_slot(ENTRY.into()), dispatch_slot(alias.into()));
     assert_ne!(CachedBlock::slot(ENTRY), CachedBlock::slot(alias));
-    each_plan(|backend, variant| {
-        let mut m = reuse(backend, variant, &[0xe287_7001, 0xe12f_ff11]); // ADD r7,#1; BX r1
+    each_plan(|backend, variant, cache| {
+        let mut m = cached(backend, variant, cache, &[0xe287_7001, 0xe12f_ff11]); // ADD r7,#1; BX r1
         put(&mut m, alias, &[0xe286_6001, 0xe12f_ff12]); // ADD r6,#1; BX r2
         warm(&mut m, ENTRY);
         warm(&mut m, alias);
@@ -645,24 +649,31 @@ fn l1_collisions_preserve_pins_and_charge_one_tick_per_block() {
 #[test]
 #[ignore = "requires an active WHP hypervisor"]
 fn l2_collisions_and_recycling_never_execute_stale_targets() {
-    let alias = (1..RAM_BYTES / 4)
+    let aliases: Vec<_> = (1..RAM_BYTES / 4)
         .map(|i| i * 4)
-        .find(|&pc| pc != ENTRY && CachedBlock::slot(pc) == CachedBlock::slot(ENTRY))
-        .unwrap();
-    each_plan(|backend, variant| {
+        .filter(|&pc| pc != ENTRY && CachedBlock::slot(pc) == CachedBlock::slot(ENTRY))
+        .take(4)
+        .collect();
+    each_plan(|backend, variant, cache| {
         for exhaust in [None, Some(true), Some(false)] {
-            let mut m = reuse(backend, variant, &[0xe3a0_702a, 0xeaff_fffe]);
+            let mut m = cached(backend, variant, cache, &[0xe3a0_702a, 0xeaff_fffe]);
             assert_eq!(m.vm.ram().len(), RAM_BYTES as usize);
             warm(&mut m, ENTRY);
             if let Some(code) = exhaust {
                 m.vm.cache.exhaust(code);
             }
             // Overwrite L2 or recycle its storage, then evict ENTRY from L1.
-            for key in [alias, ENTRY + 0x4000] {
+            let ways = cache.layout().unwrap().ways;
+            for key in aliases[..ways].iter().copied().chain([ENTRY + 0x4000]) {
                 put(&mut m, key, &[0xe3a0_7001, 0xeaff_fffe]);
                 warm(&mut m, key);
             }
             assert_eq!(m.vm.cache.flushes, usize::from(exhaust.is_some()));
+            assert_eq!(
+                m.vm.cache.source_flushes,
+                usize::from(exhaust == Some(false))
+            );
+            assert_eq!(m.vm.cache.replacements, usize::from(exhaust.is_none()));
             m.vm.context().left = 1;
             assert_eq!(run_until_event(&mut m), BUDGET);
             assert_eq!(m.returns, 2);
@@ -674,8 +685,55 @@ fn l2_collisions_and_recycling_never_execute_stale_targets() {
 
 #[test]
 #[ignore = "requires an active WHP hypervisor"]
+fn disk_cache_probes_all_ways_and_updates_without_reordering_fifo() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    let keys: Vec<_> = (1..RAM_BYTES / 4)
+        .map(|i| i * 4)
+        .filter(|&pc| pc % 1024 <= 1016 && CachedBlock::slot(pc) == CachedBlock::slot(ENTRY))
+        .take(5)
+        .collect();
+    assert_eq!(keys.len(), 5);
+    for backend in BACKENDS {
+        let mut m = cached(backend, VARIANTS[1], CacheMode::ArmDisk, &[]);
+        let install = |m: &mut Machine<'_>, pc, value| {
+            put(m, pc, &[0xe3a0_7000 | value, 0xeaff_fffe]); // MOV r7,#value
+            warm(m, pc);
+        };
+        let probe = |m: &mut Machine<'_>, pc: u32| {
+            // Force an L1 collision in a different L2 set.
+            install(m, pc + 0x4000, 99);
+            m.vm.prepare(pc.into(), 1).unwrap();
+            m.vm.run().unwrap()
+        };
+        for (i, &key) in keys[..4].iter().enumerate() {
+            install(&mut m, key, i as u32);
+        }
+        install(&mut m, keys[0], 42);
+        assert_eq!(probe(&mut m, keys[0]), BUDGET);
+        assert_eq!(context(&mut m.vm).cpu.r[7], 42);
+        assert_eq!(m.vm.cache.replacements, 0);
+        install(&mut m, keys[4], 4);
+        for (i, &key) in keys.iter().enumerate().skip(1) {
+            assert_eq!(probe(&mut m, key), BUDGET);
+            assert_eq!(context(&mut m.vm).cpu.r[7], i as u32);
+        }
+        assert_eq!(m.vm.cache.replacements, 1);
+        assert_eq!(probe(&mut m, keys[0]), TRANSLATE);
+        drop(m);
+
+        // Identical code in a fresh partition must miss both levels.
+        let mut cold = cached(backend, VARIANTS[1], CacheMode::ArmDisk, &[]);
+        put(&mut cold, keys[4], &[0xe3a0_7004, 0xeaff_fffe]);
+        cold.vm.prepare(keys[4].into(), 1).unwrap();
+        assert_eq!(cold.vm.run().unwrap(), TRANSLATE);
+        assert_eq!(context(&mut cold.vm).reuse.hits, 0);
+    }
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
 fn ttbr_switch_rechecks_fetch_and_the_exact_block() {
-    each_plan(|backend, variant| {
+    each_plan(|backend, variant, cache| {
         // Change TTBR to 0xc000. The same virtual PC now uses a different
         // section. Only a change to the final BX should force translation.
         for (section, tail, expected) in [
@@ -684,9 +742,10 @@ fn ttbr_switch_rechecks_fetch_and_the_exact_block() {
             (0x10_0c32, 0xe12f_ff12, 12),         // domain 1 denied
             (RAM_BYTES | 0xc12, 0xe12f_ff12, 12), // outside RAM, including L2
         ] {
-            let mut m = reuse(
+            let mut m = cached(
                 backend,
                 variant,
+                cache,
                 &[0xee02_3f10, 0xe3a0_702a, 0xe12f_ff12, 1],
             );
             put(&mut m, 0x4000, &[0xc12]);
@@ -722,8 +781,13 @@ fn ttbr_switch_rechecks_fetch_and_the_exact_block() {
 #[test]
 #[ignore = "requires an active WHP hypervisor"]
 fn exception_return_cannot_restore_privileged_code_for_user() {
-    each_plan(|backend, variant| {
-        let mut m = reuse(backend, variant, &[0xe1b0_f00e, 0xe3a0_702a, 0xeaff_fffe]);
+    each_plan(|backend, variant, cache| {
+        let mut m = cached(
+            backend,
+            variant,
+            cache,
+            &[0xe1b0_f00e, 0xe3a0_702a, 0xeaff_fffe],
+        );
         put(&mut m, 0x4000, &[0x412]); // privileged section
         warm(&mut m, ENTRY + 4);
         let ctx = context(&mut m.vm);
@@ -754,14 +818,14 @@ fn exception_return_cannot_restore_privileged_code_for_user() {
 #[test]
 #[ignore = "requires an active WHP hypervisor"]
 fn instruction_invalidation_rechecks_last_word_only_inside_block() {
-    each_plan(|backend, variant| {
+    each_plan(|backend, variant, cache| {
         for patch in [true, false] {
             // Store through a writable address and invalidate I-cache by MVA.
             let mut words = [0xe1a0_0000u32; BLOCK_WORDS + 3];
             words[0] = 0xe581_2000;
             words[1] = 0xee07_1f35;
             words[BLOCK_WORDS + 1] = 0xe3a0_7001;
-            let mut m = reuse(backend, variant, &words);
+            let mut m = cached(backend, variant, cache, &words);
             warm(&mut m, ENTRY + 8);
             let ctx = context(&mut m.vm);
             ctx.exec.left = 2;
@@ -781,9 +845,9 @@ fn instruction_invalidation_rechecks_last_word_only_inside_block() {
 #[test]
 #[ignore = "requires an active WHP hypervisor"]
 fn arm_thumb_aliases_have_independent_l2_entries() {
-    each_plan(|backend, variant| {
+    each_plan(|backend, variant, cache| {
         // ARM MOV r2,#42; BX r1. In Thumb, MOVS r0,#42; B +0x742.
-        let mut m = reuse(backend, variant, &[0xe3a0_202a, 0xe12f_ff11]);
+        let mut m = cached(backend, variant, cache, &[0xe3a0_202a, 0xe12f_ff11]);
         warm(&mut m, ENTRY);
         warm(&mut m, ENTRY | 1);
         let ctx = context(&mut m.vm);
@@ -802,12 +866,12 @@ fn arm_thumb_aliases_have_independent_l2_entries() {
 #[test]
 #[ignore = "requires an active WHP hypervisor"]
 fn thumb_lookahead_is_compared_but_the_next_halfword_is_ignored() {
-    each_plan(|backend, variant| {
+    each_plan(|backend, variant, cache| {
         for patch in [true, false] {
             // Start at the upper halfword. BL consumes a 65th halfword.
             let mut words = [0x2001_2001; BLOCK_WORDS / 2 + 2];
             words[BLOCK_WORDS / 2] = 0xf800_f000;
-            let mut m = reuse(backend, variant, &words);
+            let mut m = cached(backend, variant, cache, &words);
             warm(&mut m, ENTRY + 3);
             put(&mut m, ENTRY + 0x4000, &[0xeaff_fffe]);
             warm(&mut m, ENTRY + 0x4000);
@@ -830,8 +894,8 @@ fn thumb_lookahead_is_compared_but_the_next_halfword_is_ignored() {
 #[test]
 #[ignore = "requires an active WHP hypervisor"]
 fn split_thumb_calls_and_deferred_faults_stay_out_of_l2() {
-    each_plan(|backend, variant| {
-        let mut m = reuse(backend, variant, &[]);
+    each_plan(|backend, variant, cache| {
+        let mut m = cached(backend, variant, cache, &[]);
         let key = 0x4000_03ffu32;
         put(&mut m, 0x5000, &[0x8033]); // domain 1, fine table
         put(&mut m, 0x8000, &[0x10033, 0x12033]); // discontiguous 1 KiB mappings

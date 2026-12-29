@@ -100,9 +100,6 @@ impl<'a> Options<'a> {
         if arm && (mib.unwrap_or(128) != 128 || (mode == Mode::Timer && ram_only)) {
             return Err("ARM Linux requires 128 MiB (--ram-only is for sessions)".into());
         }
-        if arm && mode == Mode::Bench && !compare_cache {
-            return Err("ARM Linux --bench requires --compare-cache".into());
-        }
         if arm
             && selection.is_some_and(|s| {
                 s != Backend::ALL && !matches!(s, [Backend::Shadow | Backend::Tlb256])
@@ -136,7 +133,7 @@ impl<'a> Options<'a> {
             arm,
             mode,
             mib: mib.unwrap_or(128),
-            disk: !ram_only && mode != Mode::Timer && !(arm && mode == Mode::Bench),
+            disk: !ram_only && mode != Mode::Timer && !(arm && compare_cache),
             quick,
             compare_cache,
             backends,
@@ -332,7 +329,8 @@ mod tests {
         for flags in [
             &["--shell", "--backend", "all"][..],
             &["--smoke", "--ram", "64"],
-            &["--bench"],
+            &["--bench", "--ram-only"],
+            &["--bench", "--backend", "shadow"],
             &["--timer", "--ram-only"],
             &["--timer", "--ram", "256"],
             &["--timer", "--backend", "tlb64"],
@@ -346,6 +344,9 @@ mod tests {
         }
         assert!(Options::parse(&["Image", "--arch", "arm64"]).is_err());
         let bench = ["Image", "--arch", "arm", "--bench", "--compare-cache"];
+        let disk = Options::parse(&bench[..4]).unwrap();
+        assert!(disk.arm && disk.disk && !disk.compare_cache && !disk.quick);
+        assert_eq!(disk.backends, Backend::ALL);
         let options = Options::parse(&bench).unwrap();
         assert!(options.arm && !options.disk && options.compare_cache && !options.quick);
         assert_eq!(options.backends, Backend::ALL);

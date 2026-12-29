@@ -101,12 +101,7 @@ fn boot(
                 match action {
                     sbi::Action::Shutdown => return progress.session.shutdown(),
                     sbi::Action::Reboot => {
-                        if !matches!(progress.session.stage, Stage::Interactive | Stage::Reboot) {
-                            return Err(format!(
-                                "premature reboot at {:?}",
-                                progress.session.stage
-                            ));
-                        }
+                        progress.session.reboot()?;
                         progress.reboot = true;
                         return Ok(());
                     }
@@ -295,29 +290,21 @@ pub(super) fn trial(
 ) -> Result<Vec<measure::Sample>, String> {
     let mut samples = Vec::new();
     let mut file = if image.cpu.devices != 0 {
-        Some(disk::acquire(seed, dir, mode != Mode::Shell)?)
+        Some(disk::Platform::Rv32.acquire(seed, dir, mode != Mode::Shell)?)
     } else {
         None
     };
-    let mut hash = None;
-    let token = format!(
-        "{:x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
+    let mut session = Session::first(file.is_some());
     for i in 1.. {
         let boot_dir = if i == 1 {
             dir.to_owned()
         } else {
             dir.join(format!("boot-{i}"))
         };
-        let mut progress = Progress::default();
-        progress.session.disk = file.is_some();
-        progress.session.second = i > 1 && mode != Mode::Shell;
-        progress.session.token = token.clone();
-        progress.session.file_hash = hash.take();
+        let mut progress = Progress {
+            session,
+            ..Progress::default()
+        };
         run_one(
             image,
             backend,
@@ -331,7 +318,7 @@ pub(super) fn trial(
         if !progress.reboot {
             return Ok(samples);
         }
-        hash = progress.session.file_hash;
+        session = progress.session.next(mode);
     }
     unreachable!()
 }
@@ -339,11 +326,17 @@ pub(super) fn trial(
 pub fn run(options: Options<'_>) -> Result<(), String> {
     let path = options.path;
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let seed = Path::new(path).with_file_name("rootfs.ext2");
     if options.arm {
-        return crate::arm::run_linux(&bytes, options.backends, options.mode, options.quick);
+        return crate::arm::run_linux(
+            &bytes,
+            options.backends,
+            options.mode,
+            options.quick,
+            options.disk.then_some(&seed),
+        );
     }
     let image = Image::load(&bytes, options.mib, options.disk)?;
-    let seed = Path::new(path).with_file_name("rootfs.ext2");
     if options.mode == Mode::Bench {
         return measure::run(&image, &seed, options.quick, options.compare_cache);
     }

@@ -7,7 +7,7 @@ mod boot;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 pub(crate) mod devices;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
-mod disk;
+pub(crate) mod disk;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 pub(crate) mod measure;
 pub mod sbi;
@@ -136,7 +136,7 @@ impl<'a> Options<'a> {
             arm,
             mode,
             mib: mib.unwrap_or(128),
-            disk: !arm && !ram_only && mode != Mode::Timer,
+            disk: !ram_only && mode != Mode::Timer && !(arm && mode == Mode::Bench),
             quick,
             compare_cache,
             backends,
@@ -318,7 +318,8 @@ mod tests {
             let mut args = vec!["Image", "--arch", "arm"];
             args.extend_from_slice(flags);
             let opts = Options::parse(&args).unwrap();
-            assert!(opts.arm && !opts.disk);
+            assert!(opts.arm);
+            assert_eq!(opts.disk, !flags.contains(&"--ram-only"));
             assert_eq!(
                 opts.mode,
                 if flags.contains(&"--smoke") {

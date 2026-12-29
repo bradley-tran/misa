@@ -1,10 +1,10 @@
-//! One level-triggered virtio-blk interrupt, routed to hart 0 in S-mode.
+//! One level-triggered virtio-blk interrupt, routed via RV32 PLIC or ARM VIC.
 //! The VP is stopped during MMIO, including the entire synchronous DMA.
 use crate::abi::*;
 use std::fs::File;
 
 mod block;
-pub use block::DISK_BYTES;
+pub use block::{Block, DISK_BYTES};
 
 #[derive(Default)]
 struct Plic {

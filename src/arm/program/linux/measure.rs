@@ -175,8 +175,10 @@ pub(super) fn run(kernel: &[u8], dtb: &[u8], quick: bool) -> Result<(), String> 
                 };
                 let logs = path.join(name);
                 let label = format!("round {round} {} {name}", backend.name());
-                let trial = run_one(backend, kernel, dtb, Mode::Bench, cache, &logs)
+                let mut output = Output::default();
+                run_one(backend, kernel, dtb, Mode::Bench, cache, &logs, &mut output)
                     .map_err(|e| format!("{label}: {e}"))?;
+                let trial = output.meter;
                 let serial = fs::read(logs.join("serial.log")).map_err(|e| e.to_string())?;
                 if let Some((previous, transcript)) = &first {
                     previous

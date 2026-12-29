@@ -27,7 +27,7 @@ fn image_and_versatile_tree() {
     image[4..8].copy_from_slice(&0xee10_9f10u32.to_le_bytes());
     assert!(validate(&image).is_ok());
     assert!(validate(&image[..8]).is_err());
-    let tree = device_tree().unwrap();
+    let tree = device_tree(false).unwrap();
     assert_eq!(&tree[..4], &0xd00d_feedu32.to_be_bytes());
     for field in [
         b"arm,versatile-pb\0".as_slice(),
@@ -45,6 +45,16 @@ fn image_and_versatile_tree() {
         let reg = [address.to_be_bytes(), 4096u32.to_be_bytes()].concat();
         assert!(tree.windows(reg.len()).any(|v| v == reg));
     }
+    let disk = device_tree(true).unwrap();
+    for field in [
+        b"virtio,mmio\0".as_slice(),
+        b"root=/dev/vda rootfstype=ext2 rw rootwait init=/init\0",
+        &[VIRTIO.to_be_bytes(), 4096u32.to_be_bytes()].concat(),
+    ] {
+        assert!(disk.windows(field.len()).any(|v| v == field));
+        assert!(!tree.windows(field.len()).any(|v| v == field));
+    }
+    assert!(!disk.windows(7).any(|v| v == b"rdinit="));
 }
 
 pub(super) fn board() -> board::Board {
@@ -287,6 +297,70 @@ fn simultaneous_uart_timeout_and_timer_wake_and_clear_independently() {
 }
 
 #[test]
+fn block_level_survives_vic_masking_and_wakes_alongside_uart_and_timer() {
+    use board::BLOCK_LINE;
+    let mut b = board();
+    b.block_irq(true);
+    assert_eq!(b.access(0, VIC + 8, 4, None), Some(BLOCK_LINE));
+    assert_eq!(b.access(0, VIC, 4, None), Some(0));
+    assert_eq!(b.deadline, u64::MAX);
+    b.access(0, board::SCTL, 4, Some(1 << 15)).unwrap();
+    b.access(0, TIMER, 4, Some(10)).unwrap();
+    b.access(0, TIMER + 8, 4, Some(0xa3)).unwrap();
+    b.access(0, VIC + 16, 4, Some(TIMER_LINE | UART_LINE | BLOCK_LINE))
+        .unwrap();
+    b.wait();
+    assert_eq!((b.ticks, b.deadline), (0, 0));
+    b.irq(ENTRY);
+    b.access(0, VIC + 20, 4, Some(BLOCK_LINE)).unwrap();
+    assert_eq!(b.deadline, 10);
+    b.wait();
+    b.access(0, UART + 0x30, 4, Some(0x301)).unwrap();
+    b.access(0, UART + 0x38, 4, Some(16)).unwrap();
+    assert!(b.receive(b'x'));
+    b.access(0, VIC + 16, 4, Some(BLOCK_LINE)).unwrap();
+    b.irq(ENTRY);
+    assert_eq!(
+        (b.block_interrupts, b.uart_interrupts, b.interrupts),
+        (2, 1, 1)
+    );
+    assert_eq!(
+        b.access(0, VIC, 4, None),
+        Some(BLOCK_LINE | UART_LINE | TIMER_LINE)
+    );
+    b.block_irq(false);
+    assert_eq!(b.access(0, VIC, 4, None), Some(UART_LINE | TIMER_LINE));
+    b.access(0, TIMER + 12, 4, Some(1)).unwrap();
+    assert_eq!(b.access(0, UART, 1, None), Some(b'x'.into()));
+    assert_eq!(b.deadline, u64::MAX);
+}
+
+#[test]
+fn versatile_reset_requires_unlock_and_reset_bits() {
+    let mut b = board();
+    let lock = board::SYS + 0x20;
+    let reset = board::SYS + 0x40;
+    assert_eq!(b.access(0, lock, 2, Some(0xa05f)), None);
+    for key in [0, 0xbad, 0xa05f] {
+        b.access(0, lock, 4, Some(key)).unwrap();
+        if key == 0xa05f {
+            b.access(0, lock, 4, Some(0)).unwrap();
+        }
+        b.access(0, reset, 4, Some(0x105)).unwrap();
+        assert_eq!((b.event, b.reboot), (0, 0));
+    }
+    b.access(0, lock, 4, Some(0xa05f)).unwrap();
+    for value in [5, 0x100, 0x107] {
+        b.access(0, reset, 4, Some(value)).unwrap();
+        assert_eq!((b.event, b.reboot), (0, 0));
+    }
+    assert_eq!(b.access(0, reset, 4, None), Some(0));
+    b.access(0, reset, 4, Some(0x105)).unwrap();
+    assert_eq!((b.event, b.reboot, b.poweroff), (1, 1, 0));
+    assert!(Session::default().reboot().is_err());
+}
+
+#[test]
 fn poweroff_requires_word_write_and_completed_session() {
     let mut b = board();
     let pa = board::SYS + board::POWEROFF;
@@ -408,6 +482,139 @@ fn reuse(backend: Backend, variant: Variant, words: &[u32]) -> Machine<'static> 
         CacheMode::Reuse,
     )
     .unwrap()
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn virtio_refills_resume_inside_one_block_with_live_registers() {
+    each_plan(|backend, variant| {
+        let mut m = reuse(
+            backend,
+            variant,
+            &[
+                0xe287_7001, // ADD r7,r7,#1
+                0xe581_7014, // STR r7,[r1,#0x14] select high features
+                0xe086_6007, // ADD r6,r6,r7
+                0xe591_2010, // LDR r2,[r1,#0x10] VERSION_1
+                0xe085_5002, // ADD r5,r5,r2
+                0xeaff_fffe,
+            ],
+        );
+        let mut disk = devices::scratch();
+        let mut output = Output {
+            disk: Some(&mut disk),
+            ..Output::default()
+        };
+        let ctx = context(&mut m.vm);
+        ctx.exec.left = 1;
+        ctx.board.disk = 1;
+        ctx.cpu.r[..8].copy_from_slice(&[9, VIRTIO, 8, 7, 6, 5, 4, 0]);
+        for (offset, store) in [(0x14, 1), (0x10, 0)] {
+            assert_eq!(run_until_event(&mut m), SYNC_MMIO);
+            let b = &context(&mut m.vm).board;
+            assert_eq!(
+                (b.last_pa, b.block_store, b.ticks),
+                (VIRTIO + offset, store, 1)
+            );
+            output.complete_block(&mut m.vm).unwrap();
+        }
+        assert_eq!(run_until_event(&mut m), BUDGET);
+        let ctx = context(&mut m.vm);
+        assert_eq!(&ctx.cpu.r[..8], &[9, VIRTIO, 1, 7, 6, 6, 5, 1]);
+        assert_eq!(
+            (
+                ctx.exec.left,
+                ctx.board.ticks,
+                ctx.board.mmio,
+                output.counts.mmio
+            ),
+            (0, 1, 2, 2)
+        );
+        assert_eq!(ctx.exec.refills, 0);
+    });
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn masked_idle_wakes_and_guest_acknowledges_virtio_through_the_vic() {
+    each_plan(|backend, variant| {
+        let mut m = reuse(
+            backend,
+            variant,
+            &[
+                0xee07_0f90, // wait with IRQ masked
+                0xe321_f053, // enable IRQ in SVC
+                0xe582_3000, // power off after exception return
+                0xeaff_fffe,
+            ],
+        );
+        put(
+            &mut m,
+            0x18,
+            &[
+                0xe591_0060, // read interrupt status into r0
+                0xe581_0064, // acknowledge r0
+                0xe25e_f004, // SUBS pc,lr,#4
+            ],
+        );
+        let mut file = devices::scratch();
+        let mut output = Output {
+            disk: Some(&mut file),
+            ..Output::default()
+        };
+        // Start with a completed request waiting for acknowledgement.
+        output.block.irq = true;
+        let ctx = context(&mut m.vm);
+        ctx.cpu.r[1..4].copy_from_slice(&[VIRTIO, board::SYS + board::POWEROFF, 1]);
+        ctx.board.disk = 1;
+        ctx.board.block_irq(true);
+        ctx.board
+            .access(0, VIC + 16, 4, Some(board::BLOCK_LINE))
+            .unwrap();
+        for line in [board::BLOCK_LINE, 0] {
+            assert_eq!(run_until_event(&mut m), SYNC_MMIO);
+            output.complete_block(&mut m.vm).unwrap();
+            assert_eq!(context(&mut m.vm).board.access(0, VIC, 4, None), Some(line));
+        }
+        assert_eq!(run_until_event(&mut m), ARM_EVENT);
+        let ctx = context(&mut m.vm);
+        assert_eq!(
+            (ctx.cpu.r[0], ctx.sys.mode(), ctx.board.poweroff),
+            (1, SVC, 1)
+        );
+        assert_eq!((ctx.board.block_interrupts, ctx.board.idle_ticks), (1, 0));
+        assert!(!output.block.irq);
+    });
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn virtio_requires_attachment_word_width_and_access_rights_before_host_exit() {
+    each_plan(|backend, variant| {
+        for (op, disk, fsr) in [
+            (0xe591_0000, 0, 8),  // absent device
+            (0xe5c1_0000, 1, 8),  // STRB
+            (0xe101_2090, 1, 8),  // SWP
+            (0xe4a1_0004, 1, 13), // STRT to privileged mapping
+        ] {
+            let mut m = reuse(backend, variant, &[op, 0xeaff_fffe]);
+            put(&mut m, 0x4000, &[0xc12]);
+            put(&mut m, 0x5000, &[VIRTIO | 0x412]);
+            let ctx = context(&mut m.vm);
+            ctx.exec.left = 1;
+            ctx.board.disk = disk;
+            ctx.sys.cp.ttbr = 0x4000;
+            ctx.sys.cp.c1 |= 1;
+            ctx.sys.cp.domains = 1;
+            ctx.cpu.r[1] = 0x4000_0000;
+            assert_eq!(run_until_event(&mut m), BUDGET);
+            let ctx = context(&mut m.vm);
+            assert_eq!(
+                (ctx.sys.cp.dfsr, ctx.sys.cp.far, ctx.board.mmio),
+                (fsr, 0x4000_0000, 0)
+            );
+        }
+    });
 }
 
 #[test]

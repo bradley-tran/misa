@@ -69,19 +69,46 @@ fn open(seed: &Path, path: &Path, temporary: bool) -> io::Result<File> {
     Ok(file)
 }
 
-pub fn acquire(seed: &Path, dir: &Path, temporary: bool) -> Result<File, String> {
-    let path = if temporary {
-        dir.join(format!("trial-{}.ext2", std::process::id()))
-    } else {
-        Path::new(".misa").join("rootfs.ext2")
-    };
-    open(seed, &path, temporary).map_err(|e| format!("{}: {e}", path.display()))
+pub enum Platform {
+    Rv32,
+    Arm,
+}
+
+impl Platform {
+    pub fn acquire(self, seed: &Path, dir: &Path, temporary: bool) -> Result<File, String> {
+        let (live, build) = match self {
+            Self::Rv32 => (".misa/rootfs.ext2", r".\linux\build.ps1"),
+            Self::Arm => (".misa/arm/rootfs.ext2", r".\linux\build.ps1 -Arch arm"),
+        };
+        let path = if temporary {
+            dir.join(format!("trial-{}.ext2", std::process::id()))
+        } else {
+            Path::new(live).to_owned()
+        };
+        open(seed, &path, temporary).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                format!("{}: {e}. Build the seed with {build}", path.display())
+            } else {
+                format!("{}: {e}", path.display())
+            }
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn missing_arm_seed_reports_path_and_build_command() {
+        let dir = std::env::temp_dir().join(format!("misa-missing-{}", std::process::id()));
+        let seed = dir.join("rootfs.ext2");
+        let error = Platform::Arm.acquire(&seed, &dir, true).unwrap_err();
+        assert!(error.contains(&seed.display().to_string()));
+        assert!(error.contains(r".\linux\build.ps1 -Arch arm"));
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn exclusive_disks_preserve_writes_and_reject_unclean_images() {
@@ -99,6 +126,11 @@ mod tests {
         file.write_all(&sb).unwrap();
         file.set_len(DISK_BYTES).unwrap();
         drop(file);
+        fs::write(&live, [0; 2048]).unwrap();
+        let err = open(&seed, &live, false).unwrap_err();
+        assert!(err.to_string().contains("incompatible"));
+        assert_eq!(fs::read(&live).unwrap(), [0; 2048]);
+        fs::remove_file(&live).unwrap();
         let mut first = open(&seed, &live, false).unwrap();
         assert!(open(&seed, &live, false).is_err());
         first.rewind().unwrap();

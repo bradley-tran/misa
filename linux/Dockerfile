@@ -81,8 +81,19 @@ RUN grep -Fxq 'CONFIG_INITRAMFS_SOURCE="/initramfs.list"' .config && \
     cp arch/arm/boot/Image System.map /out/ && cp .config /out/kernel.config && \
     cd /out && sha256sum Image System.map kernel.config buildroot.config busybox.config busybox busybox.elf.txt > SHA256SUMS
 
+FROM busybox AS arm-disk
+RUN apt-get install -y --no-install-recommends genext2fs e2fsprogs
+COPY initramfs.list init rootfs.sh /
+COPY arm-inittab /inittab
+RUN sed -i 's/\r$//' /init /initramfs.list /inittab /rootfs.sh && \
+    mkdir /out && cp /guest/busybox /busybox && sh /rootfs.sh
+
+FROM arm-kernel AS arm-images
+COPY --from=arm-disk /out/rootfs.ext2 /out/
+RUN cd /out && sha256sum rootfs.ext2 >> SHA256SUMS
+
 FROM scratch AS arm-artifacts
-COPY --from=arm-kernel /out/ /
+COPY --from=arm-images /out/ /
 
 FROM sources AS kernel
 WORKDIR /linux

@@ -13,7 +13,9 @@ while read -r kind path src mode rest; do
         *) exit 1 ;;
     esac
 done </initramfs.list
-install -m 0755 /workload /rootfs/bin/misa-workload
+if [ -f /workload ]; then
+    install -m 0755 /workload /rootfs/bin/misa-workload
+fi
 # Fixed metadata and directory ordering, independent of the Docker storage driver.
 tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 \
     --format=gnu -cf /tree.tar -C /rootfs .

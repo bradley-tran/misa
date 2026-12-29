@@ -8,8 +8,9 @@ try {
         $output = 'target/misa-linux/arm'
         $image = "$output/Image"
         $hashes = @{
-            Image = '7415ab18d142d6e2ab7bf51cc8ab30f1c6cb92b66ddb95b2bed5631a1e296e15'
-            'System.map' = '5c4d2ddb6e8c12f141706a6ca7e9ef5d8df8441e7ea1024be2f8275431674b31'
+            Image = '2552c08ab19de0a33712fa9e10d8f717f30b1e3b28c59a3478a4c8bc7df53d73'
+            'System.map' = 'df63c5f8ad399eec2b97cdb88cb6afb0e192e3749d0637e366c1ae73f65e60a4'
+            'rootfs.ext2' = '83a4510772e5d3a6e223e3bc1f735e8665b098e4551fbb1b4294e11b800e12cf'
             busybox = 'bf1e9f973e097c3a608fc25fbc13c038d5d29ad5771eef8864714336cbcde665'
         }
         foreach ($file in $hashes.Keys) {
@@ -28,54 +29,103 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Misa build failed' }
         $run = "$output/smoke/$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')"
         $failed = @()
+        function Get-MisaDiskHash([string]$Path) {
+            if (Test-Path -LiteralPath $Path) {
+                return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash
+            }
+            return 'absent'
+        }
+        $before = @{}
+        foreach ($path in "$output/rootfs.ext2",'.misa/arm/rootfs.ext2','.misa/rootfs.ext2') {
+            $before[$path] = Get-MisaDiskHash $path
+        }
         $transcripts = @{}
-        foreach ($case in 'timer/1','timer/2','ram/1','ram/2') {
-            $timer = $case.StartsWith('timer')
-            $mode = if ($timer) { '--timer' } else { '--smoke' }
-            & target/release/misa.exe linux $image --arch arm $mode --backend all
+        $savedFiles = @{}
+        foreach ($case in 'timer/1','timer/2','ram/1','ram/2','disk/1','disk/2') {
+            $kind = $case.Split('/')[0]
+            $flags = @('--smoke')
+            $boots = @('')
+            if ($kind -eq 'timer') { $flags = @('--timer') }
+            elseif ($kind -eq 'ram') { $flags += '--ram-only' }
+            else { $boots += '/boot-2' }
+            & target/release/misa.exe linux $image --arch arm @flags --backend all
             if ($LASTEXITCODE -ne 0) { $failed += $case }
             foreach ($backend in 'shadow','tlb256') {
-                $dir = "$run/$case/$backend"
-                $source = "$output/$backend"
-                New-Item -ItemType Directory -Path $dir -Force | Out-Null
-                Copy-Item -LiteralPath "$source/status.txt","$source/serial.log" -Destination $dir
-                $status = Get-Content -LiteralPath "$dir/status.txt" -Raw
-                $serial = Get-Content -LiteralPath "$dir/serial.log" -Raw
-                $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath "$dir/serial.log").Hash
-                if ($transcripts.ContainsKey($mode) -and $transcripts[$mode] -ne $digest) {
-                    $failed += "$case/$backend transcript"
-                }
-                $transcripts[$mode] = $digest
-                if (!$status -or !$serial -or !$status.StartsWith("PASS`n") -or
-                    $status -notmatch 'cache=Reuse l2_probes=[1-9]\d* l2_hits=[1-9]' -or
-                    !$serial.Contains('Linux version 6.12.123 ') -or $serial.Contains('Kernel panic') -or
-                    !$serial.Contains('clocksource: arm,sp804:') -or
-                    $status -notmatch 'banner=true fetch_va=0xc[0-9a-f]{7} fetch_pa=0x0[0-7]' -or
-                    $status -notmatch 'ack_pc=0x([0-9a-f]{8})') {
-                    $failed += "$case/$backend"
-                    continue
-                }
-                $ack = [Convert]::ToUInt32($Matches[1],16)
-                if ($ack -lt $start -or $ack -ge $end) { $failed += "$case/$backend timer handler" }
-                if ($timer) {
-                    if (!$status.Contains('mode=Timer stage=Boot') -or
-                        $status -notmatch 'exceptions=0 ' -or
-                        $status -notmatch 'timer_interrupts=1 timer_acks=1 ' -or
-                        !$status.Contains('last_pa=0x101e200c')) {
-                        $failed += "$case/$backend timer"
+                $saved = $null
+                foreach ($boot in $boots) {
+                    $label = "$case/$backend$boot"
+                    $dir = "$run/$label"
+                    $source = "$output/$backend$boot"
+                    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+                    Copy-Item -LiteralPath "$source/status.txt","$source/serial.log" -Destination $dir
+                    $status = Get-Content -LiteralPath "$dir/status.txt" -Raw
+                    $serial = Get-Content -LiteralPath "$dir/serial.log" -Raw
+                    if ($kind -ne 'disk') {
+                        $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath "$dir/serial.log").Hash
+                        if (($transcripts.ContainsKey($kind) -and $transcripts[$kind] -ne $digest) -or
+                            $status -notmatch 'disk=false root_clean=false block_interrupts=0 block_mmio=0') {
+                            $failed += "$label diskless transcript or device state"
+                        }
+                        $transcripts[$kind] = $digest
                     }
-                } elseif (!$status.Contains('mode=Smoke stage=Shutdown') -or
-                    !$serial.Contains('console [ttyAMA0] enabled') -or !$serial.Contains('MISA init pid=1') -or
-                    !$serial.Contains('misa# ') -or !$serial.Contains('awake') -or
-                    !$status.Contains('last_pa=0x100001fc') -or !$status.Contains('undefined=0 ') -or
-                    $status -notmatch 'uart_interrupts=[1-9]\d* rx_bytes=[1-9]\d* poweroff=1' -or
-                    $status -notmatch 'sleep_ticks=[1-9]\d{6,} sleep_irqs=[1-9]') {
-                    $failed += "$case/$backend shell"
+                    if (!$status -or !$serial -or !$status.StartsWith("PASS`n") -or
+                        $status -notmatch 'cache=Reuse l2_probes=[1-9]\d* l2_hits=[1-9]' -or
+                        !$serial.Contains('Linux version 6.12.123 ') -or $serial.Contains('Kernel panic') -or
+                        !$serial.Contains('clocksource: arm,sp804:') -or
+                        $status -notmatch 'banner=true fetch_va=0xc[0-9a-f]{7} fetch_pa=0x0[0-7]' -or
+                        $status -notmatch 'ack_pc=0x([0-9a-f]{8})') {
+                        $failed += $label
+                        continue
+                    }
+                    $ack = [Convert]::ToUInt32($Matches[1],16)
+                    if ($ack -lt $start -or $ack -ge $end) { $failed += "$label timer handler" }
+                    if ($kind -eq 'timer') {
+                        if (!$status.Contains('mode=Timer stage=Boot') -or
+                            $status -notmatch 'exceptions=0 ' -or
+                            $status -notmatch 'timer_interrupts=1 timer_acks=1 ' -or
+                            !$status.Contains('last_pa=0x101e200c')) {
+                            $failed += "$label timer"
+                        }
+                        continue
+                    }
+                    if (!$serial.Contains('console [ttyAMA0] enabled') -or !$serial.Contains('MISA init pid=1') -or
+                        !$serial.Contains('misa# ') -or !$status.Contains('undefined=0 ') -or
+                        $status -notmatch 'uart_interrupts=[1-9]\d* rx_bytes=[1-9]' -or
+                        (!$boot -and (!$serial.Contains('awake') -or
+                            $status -notmatch 'sleep_ticks=[1-9]\d{6,} sleep_irqs=[1-9]'))) {
+                        $failed += "$label shell"
+                    }
+                    if ($kind -eq 'disk' -and !$boot) {
+                        if (!$status.Contains('mode=Smoke stage=Reboot') -or
+                            !$status.Contains('poweroff=0 reboot=1') -or !$status.Contains('last_pa=0x10000040')) {
+                            $failed += "$label reboot"
+                        }
+                    } elseif (!$status.Contains('mode=Smoke stage=Shutdown') -or
+                        !$status.Contains('poweroff=1 reboot=0') -or !$status.Contains('last_pa=0x100001fc')) {
+                        $failed += "$label poweroff"
+                    }
+                    if ($kind -ne 'disk') { continue }
+                    if (!$serial.Contains('MISA root vda ext2 rw') -or !$serial.Contains('MISA root clean') -or
+                        $serial -notmatch '(?m)^persist-ok\r?$' -or
+                        $status -notmatch 'disk=true root_clean=true block_interrupts=[1-9]' -or
+                        $status -notmatch 'reads=[1-9]\d* writes=[1-9]\d* read_bytes=[1-9]\d* written_bytes=[1-9]\d* flush_requests=\d+ io_errors=0\b' -or
+                        $serial -notmatch '(?m)^([a-f0-9]{64})  /misa-persist\r?$') {
+                        $failed += "$label disk"
+                    } elseif (!$boot) {
+                        $saved = $Matches[1]
+                        if ($savedFiles.ContainsKey($saved)) { $failed += "$label reused persistence token" }
+                        $savedFiles[$saved] = $true
+                    } elseif ($saved -ne $Matches[1]) {
+                        $failed += "$label changed file digest"
+                    }
                 }
             }
         }
+        foreach ($path in $before.Keys) {
+            if ((Get-MisaDiskHash $path) -ne $before[$path]) { $failed += "$path changed" }
+        }
         if ($failed.Count) { throw "ARM Linux smoke failed ($($failed -join ', ')). See $run." }
-        Write-Host "Passed two timer boots and two RAM sessions per ARM backend. Logs in $run."
+        Write-Host "Passed two timer boots, two RAM sessions and two disk reboot pairs per ARM backend. Logs in $run."
         return
     }
     $output = 'target/misa-linux'

@@ -18,7 +18,7 @@ const IOERR: u8 = 1;
 const UNSUPP: u8 = 2;
 
 #[derive(Default)]
-pub(super) struct Block {
+pub struct Block {
     device_sel: u32,
     driver_sel: u32,
     driver_features: u64,
@@ -28,11 +28,11 @@ pub(super) struct Block {
     // Low and high halves of descriptor, available and used addresses.
     addresses: [u32; 6],
     queue: Option<Queue>,
-    pub(super) irq: bool,
+    pub irq: bool,
 }
 
 impl Block {
-    pub(super) fn access(
+    pub fn access(
         &mut self,
         reg: u32,
         write: Option<u32>,

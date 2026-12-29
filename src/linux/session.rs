@@ -78,8 +78,9 @@ pub struct Session {
     pub stage: Stage,
     pub disk: bool,
     pub second: bool,
-    pub token: String,
-    pub file_hash: Option<String>,
+    token: String,
+    file_hash: Option<String>,
+    pub clean: bool,
     pub benchmark_step: usize,
     root: bool,
     pub shell: Option<u32>,
@@ -94,6 +95,29 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn first(disk: bool) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Self {
+            disk,
+            token: format!("{:x}-{:x}", std::process::id(), now.as_nanos()),
+            ..Self::default()
+        }
+    }
+
+    // Only the persistence check spans boots. Recheck the console, mount,
+    // prompt and shutdown from scratch on the new machine.
+    pub fn next(self, mode: Mode) -> Self {
+        Self {
+            disk: self.disk,
+            second: mode != Mode::Shell,
+            token: self.token,
+            file_hash: self.file_hash,
+            ..Self::default()
+        }
+    }
+
     pub fn observe(
         &mut self,
         mode: Mode,
@@ -120,6 +144,15 @@ impl Session {
     fn response(&mut self, line: &str, sample: Sample) -> Result<(), String> {
         if line.starts_with("Kernel panic - not syncing:") {
             return Err("Linux kernel panic".into());
+        }
+        // BusyBox reboot can return to ash before init runs the shutdown
+        // hook. Its output then shares the last prompt's line.
+        if matches!(
+            self.stage,
+            Stage::Interactive | Stage::Reboot | Stage::Poweroff
+        ) && matches!(line, "MISA root clean" | "misa# MISA root clean")
+        {
+            self.clean = true;
         }
         match self.stage {
             Stage::Boot => {
@@ -242,6 +275,13 @@ impl Session {
         self.passed = false;
         self.stage = next;
         console.enqueue(command)
+    }
+
+    pub fn reboot(&self) -> Result<(), String> {
+        if !matches!(self.stage, Stage::Interactive | Stage::Reboot) {
+            return Err(format!("premature reboot at {:?}", self.stage));
+        }
+        Ok(())
     }
 
     pub fn shutdown(&mut self) -> Result<(), String> {
@@ -388,6 +428,35 @@ mod tests {
         )
         .unwrap();
         s.shutdown().unwrap();
+    }
+
+    #[test]
+    fn reboot_carries_the_file_check_but_requires_fresh_shutdown_evidence() {
+        let cpu = Cpu::default();
+        let mut first = Session::first(true);
+        first.stage = Stage::Persist;
+        let token = first.token.clone();
+        let hash = &DIGEST[..64];
+        send(
+            &mut first,
+            Mode::Smoke,
+            &format!("{hash}  /misa-persist\npersist-ok\nmisa# reboot\r\n"),
+            &cpu,
+        )
+        .unwrap();
+        first.reboot().unwrap();
+        assert!(first.shutdown().is_err());
+        send(&mut first, Mode::Smoke, "echo MISA root clean\n", &cpu).unwrap();
+        assert!(!first.clean);
+        send(&mut first, Mode::Smoke, "misa# MISA root clean\r\n", &cpu).unwrap();
+        assert!(first.clean);
+        let mut second = first.next(Mode::Smoke);
+        assert_eq!(second.stage, Stage::Boot);
+        assert!(second.disk && second.second && !second.clean);
+        assert_eq!(second.token, token);
+        assert_eq!(second.file_hash.as_deref(), Some(hash));
+        assert!(second.reboot().is_err());
+        assert!(send(&mut second, Mode::Smoke, START, &cpu).is_err());
     }
 
     #[test]

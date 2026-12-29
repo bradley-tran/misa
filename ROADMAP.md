@@ -1,10 +1,12 @@
 # Misa roadmap
 
-Misa boots a single-hart RV32 Linux system from a writable ext2 disk
-and [ARM Linux](README.md#boot-arm-linux) into a RAM-only BusyBox shell.
+Misa boots [RV32 Linux](README.md#boot-linux) and [ARM Linux](README.md#boot-arm-linux)
+from separate writable ext2 disks. Both support guest reboot and a
+disposable RAM-only BusyBox shell.
 It runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
 and [ARM supervisors](README.md#arm-supervisor-guest-contract).
-The [ARMv5TE plan](#armv5te-guest-support) works toward a persistent Linux shell.
+The [v0.7.0 checks](#v070--boot-a-persistent-arm-linux-system-complete)
+verified ARM file persistence across reboots and backend changes.
 The [ARM measurements](benchmarks/v0.6.3/report.md) compare time to the
 BusyBox prompt and time to run shell commands with and without block reuse.
 The [RV32 measurements](benchmarks/v0.4.1/report.md) compare Linux boot,
@@ -247,7 +249,7 @@ examples and the RV32 Linux smoke suite passed.
 ## v0.6.2 — Reach an interactive ARM Linux shell (complete)
 
 Run `.\linux\build.ps1 -Arch arm`, then
-`cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm`.
+`cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --ram-only`.
 The [ARM kernel](linux/arm.config) embeds a static ARMv5TE BusyBox and
 starts ash on `ttyAMA0`. The [PL011](src/arm_system/board.rs) delivers
 input on IRQ 12. Type `exit` or `poweroff` to shut down. Files live in RAM.
@@ -293,12 +295,49 @@ byte-identical serial logs. The [cache tests](src/arm/program/linux/tests.rs)
 covered collisions, eviction, remapping, denied fetches, instruction
 patches, split Thumb calls and IRQ timing. All 179 release tests, 300
 quick ARM benchmark trials, five ARM ELF examples and both Linux smoke
-suites passed. Persistent ARM storage remains the next milestone.
+suites passed.
+
+## v0.7.0 — Boot a persistent ARM Linux system (complete)
+
+Rebuild with `.\linux\build.ps1 -Arch arm` for disk boots. The
+[ARM shell](README.md#boot-arm-linux) uses 128 MiB of RAM and a writable
+32 MiB ext2 disk. On first use, Misa copies the seed beside the kernel to
+[`.misa/arm/rootfs.ext2`](README.md#arm-disk-and-recovery). Shadow and
+TLB256 share this disk. Use `--ram-only` for a disposable shell.
+
+The [runner](src/arm/program/linux.rs) holds the disk open exclusively
+while `reboot` creates a fresh WHP partition, CPU, RAM, caches and devices.
+The [virtio block device](src/linux/devices/block.rs) shares its queue and
+DMA checks with RV32 and signals IRQ 13 through the [ARM VIC](src/arm_system/board.rs).
+The [platform tests](src/arm/program/linux/tests.rs) verified that an
+uncached load and store each complete once in the same translated block,
+preserving live registers and adding no ticks on resume.
+
+Run `.\linux\smoke.ps1 -Arch arm` to repeat the [release checks](linux/smoke.ps1).
+Each backend passed two timer boots, two RAM sessions and two disk reboot
+pairs. Timer and RAM transcripts matched byte for byte within each mode.
+Each pair used a private seed copy. All four saved files retained their
+contents and SHA-256 digest across reboot, and `/tmp/misa-test` disappeared.
+All eight disk boots reported `MISA root clean` and zero I/O errors.
+The seed and managed disks stayed unchanged.
+
+| Boot in each pair | Block IRQs | Reads | Writes | Bytes read | Bytes written |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Save and reboot | 44 | 21 | 27 | 308,224 | 118,784 |
+| Verify and power off | 35 | 20 | 17 | 304,128 | 69,632 |
+
+In a separate test, shadow saved `/root/greeting` and powered off.
+A new TLB256 process reopened the managed disk without the seed and
+verified that the file's SHA-256 digest matched.
+Two rebuilds reproduced all eight artifact digests. All 186 release tests
+including WHP, both Linux smoke suites and the quick
+[ARM cache comparison](README.md#measure-arm-linux-block-reuse) passed.
+ARM disk timings remain deferred.
 
 ## ARMv5TE guest support
 
-The milestones below are proposed. Keep register placement, helper calls,
-dispatch and state synchronization in the [x64 backend](src/execution.rs).
+Keep register placement, helper calls, dispatch and state synchronization
+in the [x64 backend](src/execution.rs).
 Keep ARM instruction semantics, exception state and address translation in
 the guest implementation. Retain the tests for 64-bit keys and register
 values so a future AArch64 frontend can reuse the backend. The current
@@ -314,9 +353,3 @@ variants](benchmarks/arm-registers/report.md) as controls.
 spills on unseen inputs with identical guest results. Use the compiled
 ELF workloads to check whether the trace results generalize before
 choosing a default. Guest bring-up can proceed independently.
-
-### Next — Boot a persistent ARM Linux system
-
-Reuse the existing block device and disk tests with a separate ARM root
-filesystem. Reboot with a writable disk, verify that a saved file survives
-and a RAM-only file disappears, then check clean shutdown.

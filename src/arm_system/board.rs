@@ -7,6 +7,8 @@ pub const SCTL: u32 = 0x101e_0000;
 pub const TIMER: u32 = 0x101e_2000;
 pub const UART: u32 = 0x101f_1000;
 pub const UART_LINE: u32 = 1 << 12;
+pub const BLOCK_IRQ: u32 = 13;
+pub const BLOCK_LINE: u32 = 1 << BLOCK_IRQ;
 pub const POWEROFF: u32 = 0x1fc;
 pub const TIMER_LINE: u32 = 1 << 4;
 pub const TIMEBASE: u32 = 1_000_000;
@@ -199,9 +201,15 @@ pub struct Board {
     pub idle_ticks: u64,
     pub interrupts: u64,
     pub uart_interrupts: u64,
+    pub block_interrupts: u64,
+    pub disk: u32,
+    pub block_store: u32,
+    block_line: u32,
     pub rx_bytes: u64,
     pub event: u32,
     pub poweroff: u32,
+    pub reboot: u32,
+    unlocked: u32,
     pub session: u32,
     pub more_input: u32,
     uart: Uart,
@@ -292,13 +300,21 @@ impl Board {
         }
     }
 
+    pub fn block_irq(&mut self, asserted: bool) {
+        self.block_line = if asserted { BLOCK_LINE } else { 0 };
+        self.schedule();
+    }
+
     fn lines(&self) -> u32 {
         let timer = self
             .timers
             .iter()
             .any(|t| t.pending != 0 && t.control & INT_ENABLE != 0);
         let uart = self.uart.raw & self.uart.mask != 0;
-        self.soft | (if timer { TIMER_LINE } else { 0 }) | (if uart { UART_LINE } else { 0 })
+        self.soft
+            | self.block_line
+            | (if timer { TIMER_LINE } else { 0 })
+            | (if uart { UART_LINE } else { 0 })
     }
 
     // Versatile selects the 32 kHz reference or the 1 MHz timer clock
@@ -346,6 +362,9 @@ impl Board {
     pub fn irq(&mut self, pc: u32) {
         self.advance();
         let enabled = self.enable & !self.select;
+        if self.block_line & enabled != 0 {
+            self.block_interrupts += 1;
+        }
         if self.uart.raw & self.uart.mask != 0 && enabled & UART_LINE != 0 {
             self.uart_interrupts += 1;
         }
@@ -391,6 +410,20 @@ impl Board {
         self.advance();
         let value = match (base, offset, write) {
             (SYS, 0, None) => 0x4100_7004,
+            // Linux's arm-versatile-reboot driver unlocks SYS_RESETCTL,
+            // updates bits 8 and 2:0, then locks it again.
+            (SYS, 0x20, Some(v)) => {
+                self.unlocked = u32::from(v == 0xa05f);
+                0
+            }
+            (SYS, 0x40, None) => 0,
+            (SYS, 0x40, Some(v)) => {
+                if self.unlocked != 0 && v & 0x107 == 0x105 {
+                    self.reboot = 1;
+                    self.event = 1;
+                }
+                0
+            }
             (SYS, POWEROFF, None) => self.poweroff,
             (SYS, POWEROFF, Some(1)) => {
                 self.poweroff = 1;

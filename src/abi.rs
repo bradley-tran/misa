@@ -266,6 +266,8 @@ pub const SBI: u8 = 0xe6;
 pub const TIMER_ENABLED: u8 = 0xe7;
 pub const MMIO: u8 = 0xe8;
 pub const ARM_EVENT: u8 = 0xe9;
+// Resume the interrupted helper after OUT, preserving every live register.
+pub const SYNC_MMIO: u8 = 0xea;
 pub const PLIC: u32 = 0x3000_0000;
 pub const PLIC_SIZE: u32 = 0x20_1000;
 pub const VIRTIO: u32 = 0x3040_0000;

@@ -1,1 +1,2 @@
 ttyAMA0::once:/bin/sh -c 'sh -i; poweroff'
+::shutdown:/bin/sh -c 'if [ -b /dev/vda ]; then sync && mount -t ext2 -o remount,ro /dev/vda / && echo "MISA root clean"; fi'

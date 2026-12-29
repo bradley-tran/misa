@@ -261,6 +261,11 @@ impl Vm {
             let rip = exit.VpContext.Rip;
             if exit.ExitReason == WHvRunVpExitReasonX64IoPortAccess {
                 let port = exit.Anonymous.IoPortAccess.PortNumber;
+                if port == u16::from(SYNC_MMIO) {
+                    // Only this exit resumes in place. Skip the two-byte
+                    // OUT imm8, AL without unwinding the refill or #PF frame.
+                    self.redispatch(rip + 2)?;
+                }
                 return u8::try_from(port).map_err(|_| format!("invalid I/O port {port:#x}"));
             }
             if exit.ExitReason == WHvRunVpExitReasonMemoryAccess {

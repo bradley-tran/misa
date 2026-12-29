@@ -180,6 +180,25 @@ fn resolve(va: u32, store: bool, shadow: bool, access: u64) -> Option<Refill> {
             // R8 carries the width and original store value. Perform the
             // device operation once, then complete the generated access
             // against a private word without publishing a mapping.
+            if ctx.board.disk != 0
+                && hit.pa & !(PAGE - 1) == VIRTIO as usize
+                && hit.pa & 3 == 0
+                && access as u32 & 255 == 4
+                && special != SWAP_ACCESS
+            {
+                ctx.board.last_pa = hit.pa as u32;
+                ctx.board.block_store = store.into();
+                ctx.board.data = (access >> 32) as u32;
+                ctx.board.mmio += 1;
+                let data = &raw mut ctx.board.data;
+                // SAFETY: no context or RAM borrows cross this exit. The host
+                // completes DMA and supplies read data with the VP stopped.
+                // WHP resumes at the next instruction with the same registers.
+                unsafe {
+                    core::arch::asm!("out {port}, al", port = const SYNC_MMIO, options(nostack, preserves_flags))
+                }
+                return Some(Refill::Once(data as u64));
+            }
             if ctx.board.ram_bytes != 0
                 && special != SWAP_ACCESS
                 && let Some(value) = ctx.board.access(

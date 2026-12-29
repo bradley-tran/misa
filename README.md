@@ -4,8 +4,8 @@ Misa is an experimental CPU emulator built around dynamic binary
 translation and Windows Hypervisor Platform (WHP). The long-term goal is to run
 non-native Linux distributions on Windows.
 
-Misa boots [RV32 Linux into a persistent BusyBox shell](#boot-linux) and
-[ARM Linux into a RAM-only BusyBox shell](#boot-arm-linux).
+Misa boots [RV32 Linux](#boot-linux) and [ARM Linux](#boot-arm-linux)
+into persistent BusyBox shells with separate writable disks.
 It also runs freestanding RV32IMA and [ARMv5TE](#run-an-arm-program) programs.
 ARM programs can mix ARM and Thumb functions and use ARMv5TE DSP arithmetic.
 `misa run` and [`misa run-s`](#run-a-supervisor-program) detect the architecture
@@ -237,29 +237,59 @@ Compare both image digests before and after.
 
 ## Boot ARM Linux
 
-Keep the existing v0.6.2 image. **Rebuild when upgrading from v0.6.1.**
-For a new installation, build the kernel and embedded BusyBox with Docker
-Buildx, then start the shell from a Windows console. The first build also
-compiles an ARM musl toolchain.
+**Rebuild when upgrading from v0.6.x for disk boots.** Build the kernel,
+embedded BusyBox and 32 MiB ext2 seed with Docker Buildx, then start the
+shell from a Windows console. The first build also compiles an ARM musl
+toolchain.
 
 ```powershell
 .\linux\build.ps1 -Arch arm
 cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm
 ```
 
-At the `misa#` prompt, try `uname -a`, `ps`, or `echo hello >/tmp/note`.
-The shell runs as root on `ttyAMA0`. Arrow keys, Backspace and Ctrl+C
-work in ash. Type `exit` or `poweroff` to shut down. Use Ctrl+] to cancel
-a stuck guest. All files disappear on shutdown. ARM never opens a disk.
+At the `misa#` prompt, save a file and reboot.
+
+```sh
+echo hello >/root/greeting
+echo temporary >/tmp/note
+reboot
+```
+
+After the second prompt, `cat /root/greeting` prints `hello` and
+`/tmp/note` is gone. Type `exit` or `poweroff` to shut down cleanly.
+Run the same command with `--backend tlb256` to read the saved file
+in another process. The shell runs as root on `ttyAMA0`. Arrow keys,
+Backspace and Ctrl+C work in ash.
+
+### ARM disk and recovery
+
+On first use, Misa copies `rootfs.ext2` from beside the ARM kernel to
+`.misa/arm/rootfs.ext2` under the working directory. Both ARM backends
+share this disk. Misa holds it open exclusively across guest reboots.
+An existing disk opens without the seed. Rebuilding updates the seed
+and leaves both managed disks alone. RV32 uses `.misa/rootfs.ext2`.
+
+**Use Ctrl+] only to abandon a stuck session.** Cancellation skips the
+guest shutdown hook and can leave ext2 unclean. Misa refuses to replace
+an unclean or incompatible disk. Stop Misa and back up the image before
+attempting recovery. With e2fsprogs installed in WSL, run
+`wsl.exe --exec /sbin/e2fsck -f .misa/arm/rootfs.ext2` and review the
+proposed repairs. To start over, move the managed disk to a backup
+location and launch again with the seed present.
+
+### ARM Linux modes
 
 ARM uses 128 MiB of RAM and defaults to shadow paging. Select
 `--backend tlb256` to use the software TLB. The default mode and `--shell`
-both open a live session. `--ram-only` is optional for shell and smoke runs.
+both open the managed disk. `--smoke` uses a private copy of the seed
+for each backend. Add `--ram-only` to either mode for a disposable shell.
+The timer check and cache comparison always run without a disk.
 Use `--backend all` with `--timer` or `--smoke`. Both backends use
 [translated block reuse](#arm-linux-translation-cache) by default.
 
 ```powershell
 cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --timer --backend all
+cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --smoke --ram-only --backend all
 cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --smoke --backend all
 .\linux\smoke.ps1 -Arch arm
 ```
@@ -269,24 +299,33 @@ its first delivered SP804 interrupt. The shell check continues past this
 point and waits for the full PL011 console, PID 1 and the prompt. It
 verifies distinct shell and child PIDs, the SHA-256 digest of `abc` in
 `/tmp/misa-test`, and at least one million guest ticks and one timer
-interrupt during `sleep 1`. It then requests poweroff through BusyBox init.
+interrupt during `sleep 1`. RAM smoke then powers off. Disk smoke also
+checks the writable `vda` mount, saves a unique value in `/misa-persist`,
+syncs it and reboots. It verifies the contents and SHA-256 against the
+first boot, checks that `/tmp/misa-test` disappeared and powers off.
 
 The [release checks](linux/smoke.ps1) verify artifact digests, run the
-platform tests and repeat both unattended modes twice per backend.
+platform tests and run two timer boots, two RAM sessions and two disk
+reboot pairs per backend. The script compares timer and RAM transcripts
+byte for byte and checks the seed and managed disks for changes.
 Inspect `serial.log` and `status.txt` under `target/misa-linux/arm/<backend>/`.
+Subsequent boots use `boot-2/`, `boot-3/` and so on.
 The script archives each attempt under `target/misa-linux/arm/smoke/`.
 Status includes CPU and fault state, translations, timer and UART activity,
-idle ticks, session progress, PIDs and the poweroff event. The `cache`
+idle ticks, session progress, PIDs, reboot and poweroff flags, block IRQs,
+reads, writes, bytes, flush requests and I/O errors. The `cache`
 line reports L2 probes, hits, source mismatches and rejected fetches.
-The script checks L2 activity and matching transcripts for each mode. Timer checks
-have 120 seconds. Automated sessions and live startup have 300 seconds.
+Timer checks have 120 seconds. Automated sessions and live startup have
+300 seconds per boot.
 There is no time limit after the live prompt appears.
 
 The [build](linux/Dockerfile) pins Linux 6.12.123 and GCC 14.2.0 for
 `arm-linux-gnueabi`. [Buildroot 2025.02.21](linux/arm-buildroot.config)
 builds a static, little-endian ARMv5TE EABI5 BusyBox with software floating
 point. The [kernel](linux/arm.config) embeds the shared [initramfs](linux/initramfs.list)
-with an ARM [inittab](linux/arm-inittab). Find `Image`, `System.map`,
+with an ARM [inittab](linux/arm-inittab). The [disk builder](linux/rootfs.sh)
+installs the same ARM userspace as a writable root with `/init`.
+Find `Image`, `rootfs.ext2`, `System.map`,
 BusyBox, its ELF report, resolved configurations and `SHA256SUMS` in
 `target/misa-linux/arm/`. Run `.\linux\build.ps1 -Arch arm -Rebuild`
 to regenerate the artifacts with cached toolchains and compare digests.
@@ -341,7 +380,9 @@ Supply the raw little-endian ARM Image produced above. The loader checks
 its size and first two instructions. It starts one ARM926EJ-S in ARM state
 at `0x00008000` with `CPSR = 0xd3`, the MMU and caches off, `r0 = 0`,
 `r1 = 0xffffffff` and `r2 = 0x07e00000` pointing to a generated device tree.
-The kernel command line is `earlycon=pl011,0x101f1000 console=ttyAMA0,115200 loglevel=8 sysctl.kernel.printk=5 rdinit=/ram-init`.
+The kernel command line starts with `earlycon=pl011,0x101f1000 console=ttyAMA0,115200 loglevel=8 sysctl.kernel.printk=5`.
+Disk boots append `root=/dev/vda rootfstype=ext2 rw rootwait init=/init`.
+RAM boots append `rdinit=/ram-init`.
 Early boot stays verbose so Misa can verify the timer and console messages.
 Before the shell starts, Linux limits console output to warnings and more
 severe kernel messages. Notices such as `random: crng init done` stay in
@@ -354,11 +395,18 @@ Neither backend caches device pages. Fetches and page table walks require RAM.
 
 | Device | Physical base | Boot behavior |
 | --- | --- | --- |
-| System registers | `0x10000000` | Board identification and Misa poweroff register |
+| System registers | `0x10000000` | Board identification, Versatile reset and Misa poweroff |
 | PL190 VIC | `0x10140000` | IRQ status, masking and routing |
 | System controller | `0x101e0000` | Timer clock selection |
 | Dual SP804 | `0x101e2000` | Clock events on IRQ 4 and a free-running clocksource |
 | PL011 UART0 | `0x101f1000` | Early output, transmit status, receive FIFO and IRQ 12 |
+| virtio-mmio block | `0x30400000` | Disk boots only, level-triggered IRQ 13 |
+
+The [block device](src/linux/devices/block.rs) uses the same synchronous
+queue and DMA checks as RV32. The ARM refill helper pauses the VP for each
+register access. The host limits DMA to guest RAM and updates the VIC
+line before resuming the same translated block. The line stays asserted
+until the driver acknowledges it.
 
 One executed block advances virtual time by one microsecond, including
 cache hits. Translation misses and host returns consume no ticks. Between
@@ -381,9 +429,12 @@ counted separately from executed blocks.
 The device tree connects the stock Linux
 [syscon-poweroff driver](https://github.com/gregkh/linux/blob/v6.12.123/drivers/power/reset/syscon-poweroff.c)
 to a Misa-specific register at `0x100001fc`. Linux reads zero and writes
-the word `1` after shutting down devices. The host requires this write
-to complete a shell session. Guest reboot and persistent ARM disks are
-outside this release.
+the word `1` after shutting down devices. On reboot, the
+[Versatile restart driver](https://github.com/gregkh/linux/blob/v6.12.123/drivers/power/reset/arm-versatile-reboot.c#L81-L90)
+unlocks `0x10000020` and requests reset at `0x10000040`. Misa creates a
+fresh WHP partition, CPU, RAM, caches and devices. For either operation,
+BusyBox syncs and remounts the disk read-only, then prints `MISA root clean`.
+The host flushes the file and verifies the ext2 superblock before continuing.
 
 ## Run a program with fixed mappings
 

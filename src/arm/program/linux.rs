@@ -2,7 +2,7 @@
 use super::*;
 use crate::arm_system::board::{self, RAM_BYTES};
 use crate::linux::{
-    Mode,
+    Mode, devices, disk,
     session::{Console, Sample, Session, Stage},
     terminal::Terminal,
 };
@@ -23,7 +23,7 @@ const DTB: u32 = RAM_BYTES - (2 << 20);
 const TIMEOUT: Duration = Duration::from_secs(120);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
 
-fn device_tree() -> FdtWriterResult<Vec<u8>> {
+fn device_tree(disk: bool) -> FdtWriterResult<Vec<u8>> {
     let mut f = FdtWriter::new()?;
     let root = f.begin_node("")?;
     f.property_string("model", "Misa ARM Versatile PB")?;
@@ -34,9 +34,14 @@ fn device_tree() -> FdtWriterResult<Vec<u8>> {
     let chosen = f.begin_node("chosen")?;
     // Linux applies sysctls after driver initialization. Keep the boot
     // markers visible, then keep kernel notices off the shell's UART.
+    let rootfs = if disk {
+        "root=/dev/vda rootfstype=ext2 rw rootwait init=/init"
+    } else {
+        "rdinit=/ram-init"
+    };
     f.property_string(
         "bootargs",
-        "earlycon=pl011,0x101f1000 console=ttyAMA0,115200 loglevel=8 sysctl.kernel.printk=5 rdinit=/ram-init",
+        &format!("earlycon=pl011,0x101f1000 console=ttyAMA0,115200 loglevel=8 sysctl.kernel.printk=5 {rootfs}"),
     )?;
     f.property_string("stdout-path", "/amba/serial@101f1000")?;
     f.end_node(chosen)?;
@@ -121,6 +126,14 @@ fn device_tree() -> FdtWriterResult<Vec<u8>> {
     f.property_string_list("clock-names", vec!["uartclk".into(), "apb_pclk".into()])?;
     f.end_node(uart)?;
     f.end_node(bus)?;
+    if disk {
+        let block = f.begin_node(&format!("virtio@{VIRTIO:x}"))?;
+        f.property_string("compatible", "virtio,mmio")?;
+        f.property_array_u32("reg", &[VIRTIO, PAGE as u32])?;
+        f.property_u32("interrupts", board::BLOCK_IRQ)?;
+        f.property_null("dma-coherent")?;
+        f.end_node(block)?;
+    }
     f.end_node(root)?;
     f.finish()
 }
@@ -165,16 +178,55 @@ fn machine(
 }
 
 #[derive(Default)]
-struct Output {
+struct Output<'a> {
     serial: Vec<u8>,
     banner: bool,
     clocksource: bool,
     session: Session,
     console: Console,
     meter: measure::Meter,
+    disk: Option<&'a mut fs::File>,
+    block: devices::Block,
+    counts: devices::Counts,
 }
 
-impl Output {
+impl Output<'_> {
+    fn complete_block(&mut self, vm: &mut FlatVm) -> Result<(), String> {
+        let b = &context(vm).board;
+        let reg = b.last_pa - VIRTIO;
+        let write = (b.block_store != 0).then_some(b.data);
+        self.counts.mmio += 1;
+        let value = self.block.access(
+            reg,
+            write,
+            vm.ram(),
+            self.disk
+                .as_deref_mut()
+                .ok_or("virtio MMIO without ARM disk")?,
+            &mut self.counts,
+        )?;
+        let b = &mut context(vm).board;
+        b.data = value;
+        b.block_irq(self.block.irq);
+        Ok(())
+    }
+
+    fn finish_disk(&mut self, board: &board::Board) -> Result<(), String> {
+        if let Some(file) = &mut self.disk {
+            disk::finish(file)?;
+            if !self.session.clean {
+                return Err("missing MISA root clean on ARM shutdown".into());
+            }
+            if self.counts.errors != 0 || self.counts.reads == 0 || board.block_interrupts == 0 {
+                return Err(format!(
+                    "ARM disk or interrupt checks failed: {:?}",
+                    self.counts
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn observe(&mut self, bytes: &[u8]) -> Result<(), String> {
         self.serial.extend_from_slice(bytes);
         let text = String::from_utf8_lossy(&self.serial);
@@ -246,6 +298,7 @@ fn boot(
         SESSION_TIMEOUT
     };
     context(&mut m.vm).board.session = u32::from(mode != Mode::Timer);
+    context(&mut m.vm).board.disk = u32::from(output.disk.is_some());
     let start = Instant::now();
     let mut poll = start;
     if mode == Mode::Bench {
@@ -262,8 +315,16 @@ fn boot(
         if board.input_ready() && !matches!(output.session.stage, Stage::Boot | Stage::Prompt) {
             board.more_input = u32::from(output.console.feed(|byte| board.receive(byte)));
         }
-        m.returns += 1;
-        let port = m.vm.run()?;
+        let port = loop {
+            m.returns += 1;
+            let port = m.vm.run()?;
+            if port != SYNC_MMIO {
+                break port;
+            }
+            // The refill still owns the guest registers. Finish this access
+            // and continue at the saved RIP without dispatch or a new tick.
+            output.complete_block(&mut m.vm)?;
+        };
         let ctx = context(&mut m.vm);
         let key = ctx.exec.key as u32;
         match port {
@@ -290,11 +351,14 @@ fn boot(
                 return Ok(());
             }
         }
-        if board.poweroff != 0 {
+        if board.reboot != 0 || board.poweroff != 0 {
             if matches!(mode, Mode::Smoke | Mode::Bench)
                 && (board.uart_interrupts == 0 || board.rx_bytes == 0)
             {
                 return Err("no ARM UART input interrupts".into());
+            }
+            if board.reboot != 0 {
+                return output.session.reboot();
             }
             output.session.shutdown()?;
             if mode == Mode::Bench {
@@ -317,7 +381,8 @@ fn run_one(
     mode: Mode,
     cache: CacheMode,
     dir: &Path,
-) -> Result<measure::Meter, String> {
+    output: &mut Output,
+) -> Result<bool, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut log = fs::File::create(dir.join("serial.log")).map_err(|e| e.to_string())?;
     let mut info = fs::File::create(dir.join("status.txt")).map_err(|e| e.to_string())?;
@@ -329,16 +394,18 @@ fn run_one(
         }
     };
     println!("--- ARM {} (128 MiB, {cache:?}) ---", backend.name());
-    let mut output = Output::default();
-    let result = boot(&mut m, &mut output, &mut log, mode);
+    let result = boot(&mut m, output, &mut log, mode);
     let drained = output.drain(&mut m.vm, &mut log, mode);
-    let result = result.and(drained);
+    let result = result
+        .and(drained)
+        .and_then(|()| output.finish_disk(&context(&mut m.vm).board));
     let (code_bytes, flushes) = (m.vm.code_bytes, m.vm.cache.flushes);
     let ctx = context(&mut m.vm);
     let cp = ctx.sys.cp;
     let b = &ctx.board;
     let pc = ctx.exec.key & !1;
     let session = &output.session;
+    let io = output.counts;
     let status = format!(
         "{}\nbanner={} fetch_va={:#010x} fetch_pa={:#010x}\n\
         pc={pc:#010x} cpsr={:#010x} c1={:#x} ttbr={:#010x} domains={:#x}\n\
@@ -346,7 +413,8 @@ fn run_one(
         undefined={} undefined_pc={:#010x} undefined_word={:#010x}\n\
         ticks={} deadline={} irq_tick={} timer_interrupts={} timer_acks={} interrupted_pc={:#010x} ack_pc={:#010x}\n\
         mode={mode:?} stage={:?} shell_pid={} child_pid={} sleep_ticks={} sleep_irqs={}\n\
-        idle_ticks={} uart_interrupts={} rx_bytes={} poweroff={}\n\
+        idle_ticks={} uart_interrupts={} rx_bytes={} poweroff={} reboot={}\n\
+        disk={} root_clean={} block_interrupts={} block_mmio={} reads={} writes={} read_bytes={} written_bytes={} flush_requests={} io_errors={}\n\
         mmio={} last_pa={:#010x} refills={} faults={} blocks={} translations={} bytes={} flushes={} whp_returns={}\n\
         cache={cache:?} l2_probes={} l2_hits={} l2_source_mismatches={} l2_fetch_rejections={}\n",
         result.as_ref().err().map_or("PASS", String::as_str),
@@ -383,6 +451,17 @@ fn run_one(
         b.uart_interrupts,
         b.rx_bytes,
         b.poweroff,
+        b.reboot,
+        session.disk,
+        session.clean,
+        b.block_interrupts,
+        io.mmio,
+        io.reads,
+        io.writes,
+        io.read_bytes,
+        io.written_bytes,
+        io.flushes,
+        io.errors,
         b.mmio,
         b.last_pa,
         ctx.exec.refills,
@@ -405,18 +484,67 @@ fn run_one(
             backend.name(),
             if mode == Mode::Timer {
                 format!("timer acknowledged at {:#010x}", b.ack_pc)
+            } else if b.reboot != 0 {
+                "reboot".into()
             } else {
                 "shut down".into()
             },
             dir.display()
         );
     }
-    result.map(|()| output.meter)
+    result.map(|()| b.reboot != 0)
 }
 
-pub fn run(kernel: &[u8], selection: &[Backend], mode: Mode, quick: bool) -> Result<(), String> {
+fn trial(
+    backend: Backend,
+    kernel: &[u8],
+    dtb: &[u8],
+    mode: Mode,
+    dir: &Path,
+    seed: Option<&Path>,
+) -> Result<(), String> {
+    // Hold the exclusive handle across resets, including the gap between VPs.
+    let mut file = seed
+        .map(|path| disk::Platform::Arm.acquire(path, dir, mode != Mode::Shell))
+        .transpose()?;
+    let mut session = Session::first(file.is_some());
+    for i in 1.. {
+        let boot_dir = if i == 1 {
+            dir.to_owned()
+        } else {
+            dir.join(format!("boot-{i}"))
+        };
+        // Each call owns a fresh partition, including RAM, caches and devices.
+        let mut output = Output {
+            session,
+            disk: file.as_mut(),
+            ..Output::default()
+        };
+        if !run_one(
+            backend,
+            kernel,
+            dtb,
+            mode,
+            CacheMode::Reuse,
+            &boot_dir,
+            &mut output,
+        )? {
+            break;
+        }
+        session = output.session.next(mode);
+    }
+    Ok(())
+}
+
+pub fn run(
+    kernel: &[u8],
+    selection: &[Backend],
+    mode: Mode,
+    quick: bool,
+    seed: Option<&Path>,
+) -> Result<(), String> {
     validate(kernel)?;
-    let dtb = device_tree().map_err(|e| format!("ARM device tree: {e}"))?;
+    let dtb = device_tree(seed.is_some()).map_err(|e| format!("ARM device tree: {e}"))?;
     if dtb.len() > (RAM_BYTES - DTB) as usize {
         return Err("ARM device tree too large".into());
     }
@@ -426,7 +554,7 @@ pub fn run(kernel: &[u8], selection: &[Backend], mode: Mode, quick: bool) -> Res
     let mut errors = vec![];
     for &backend in backends(selection)? {
         let dir = Path::new("target/misa-linux/arm").join(backend.name());
-        if let Err(e) = run_one(backend, kernel, &dtb, mode, CacheMode::Reuse, &dir) {
+        if let Err(e) = trial(backend, kernel, &dtb, mode, &dir, seed) {
             errors.push(format!("{}: {e}", backend.name()));
         }
     }

@@ -56,6 +56,7 @@ pub struct Vectors {
     pub arm_refill: u64,
     pub arm_trap: u64,
     pub arm_instruction: u64,
+    pub arm_linux_dispatch: u64,
 }
 
 // Common prefix of an execution context. Guest registers and flags follow
@@ -249,6 +250,7 @@ pub const RESULT: u8 = 0xe5;
 pub const SBI: u8 = 0xe6;
 pub const TIMER_ENABLED: u8 = 0xe7;
 pub const MMIO: u8 = 0xe8;
+pub const ARM_EVENT: u8 = 0xe9;
 pub const PLIC: u32 = 0x3000_0000;
 pub const PLIC_SIZE: u32 = 0x20_1000;
 pub const VIRTIO: u32 = 0x3040_0000;

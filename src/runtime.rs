@@ -26,6 +26,7 @@ vectors:
     .quad legacy_dispatch, native_dispatch, legacy_fault, native_fault, flat_refill, exit_trap
     .quad mapped_fault, mapped_refill
     .quad arm_dispatch, arm_fault, arm_refill, arm_trap, arm_instruction
+    .quad arm_linux_dispatch
 trap:
     // Reached from the JIT, a redirected #PF, or a host fetch failure.
     // A data miss can instead request host MMIO. In both cases unwind
@@ -62,7 +63,7 @@ trap:
     jz \slow
     dec dword ptr [r15 + \budget]
     .if \tick
-    inc qword ptr [r15 + {time}]
+    inc qword ptr [r15 + \tick]
     .endif
     jmp rdx
     .endm
@@ -89,11 +90,11 @@ dispatch:
     .endm
 linux_dispatch:
     linux_poll
-    lookup 1, miss
+    lookup {time}, miss
 reuse_dispatch:
     linux_poll
 retry_lookup:
-    lookup 1, probe
+    lookup {time}, probe
 probe:
     sub rsp, 32
     call reuse_block
@@ -130,6 +131,26 @@ arm_dispatch:
     cmp dword ptr [r15 + {exec_left}], 0
     je exit_budget
     lookup 0, arm_miss, {exec_key}, {exec_left}, 1
+arm_linux_dispatch:
+    cmp dword ptr [r15 + {arm_acks}], 0
+    jne arm_event
+    cmp dword ptr [r15 + {arm_used}], {arm_limit}
+    jae arm_event
+    cmp dword ptr [r15 + {exec_left}], 0
+    je exit_budget
+    test byte ptr [r15 + {arm_control}], 128
+    jnz arm_lookup
+    mov rax, [r15 + {arm_ticks}]
+    cmp rax, [r15 + {arm_deadline}]
+    jb arm_lookup
+    // The trap stub saves every live pin before switching banks.
+    mov dword ptr [r15 + {exec_kind}], {timer_irq}
+    jmp [r15 + {exec_trap}]
+arm_event:
+    mov edx, {arm_event_port}
+    jmp [r15 + {leave}]
+arm_lookup:
+    lookup {arm_ticks}, arm_miss, {exec_key}, {exec_left}, 1
 arm_miss:
     // Fetch checks only CP15 and memory. Keep the volatile pins live
     // until the normal leave or synchronized trap stub saves them.
@@ -215,6 +236,15 @@ arm_fault:
     handle_page_fault arm_shadow, 1, 1
 "#,
     exec_key = const core::mem::offset_of!(Execution, key),
+    exec_kind = const core::mem::offset_of!(Execution, fault_kind),
+    arm_ticks = const core::mem::offset_of!(arm_system::Context, board.ticks),
+    arm_deadline = const core::mem::offset_of!(arm_system::Context, board.deadline),
+    arm_control = const core::mem::offset_of!(arm_system::Context, sys.control),
+    arm_used = const core::mem::offset_of!(arm_system::Context, board.used),
+    arm_acks = const core::mem::offset_of!(arm_system::Context, board.acks),
+    arm_limit = const arm_system::board::BUFFER_LIMIT,
+    timer_irq = const arm_system::TIMER_IRQ,
+    arm_event_port = const ARM_EVENT,
     exec_left = const core::mem::offset_of!(Execution, left),
     exec_trap = const core::mem::offset_of!(Execution, trap),
     leave = const core::mem::offset_of!(Execution, leave),

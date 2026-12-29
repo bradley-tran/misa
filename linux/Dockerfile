@@ -50,6 +50,27 @@ RUN cd /guest && cat busybox.elf.txt && \
     grep -Fq 'Tag_RISCV_arch: "rv32i2p1_m2p0_a2p1_zicsr2p0_zifencei2p0_zmmul1p0_zaamo1p0_zalrsc1p0"' busybox.elf.txt && \
     ! grep -Eq 'INTERP|DYNAMIC' busybox.elf.txt
 
+FROM builder AS arm-sources
+ADD --checksum=sha256:11db633415164c2b99b1616b67cdc2ebdbe7a57e19f88734e2104dc8449c2642 https://cdn.kernel.org/pub/tools/crosstool/files/bin/x86_64/14.2.0/x86_64-gcc-14.2.0-nolibc-arm-linux-gnueabi.tar.xz /toolchain.tar.xz
+RUN tar xf /toolchain.tar.xz -C /opt
+ADD --checksum=sha256:392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.123.tar.xz /linux.tar.xz
+WORKDIR /linux
+RUN tar xf /linux.tar.xz --strip-components=1
+
+FROM arm-sources AS arm-kernel
+ENV ARCH=arm CROSS_COMPILE=/opt/gcc-14.2.0-nolibc/arm-linux-gnueabi/bin/arm-linux-gnueabi- \
+    KBUILD_BUILD_VERSION=1 KBUILD_BUILD_USER=misa KBUILD_BUILD_HOST=builder \
+    KBUILD_BUILD_TIMESTAMP="2025-07-01 00:00:00 UTC" SOURCE_DATE_EPOCH=1751328000
+COPY arm.config /arm.config
+RUN sed -i 's/\r$//' /arm.config && make KCONFIG_ALLCONFIG=/arm.config allnoconfig && \
+    for option in $(grep '=y$' /arm.config); do grep -qx "$option" .config || { echo "Missing $option"; exit 1; }; done && \
+    for name in $(sed -n 's/=n$//p' /arm.config); do if grep -qx "$name=y" .config; then echo "Unexpected $name"; exit 1; fi; done
+RUN make -j"$(nproc)" Image && mkdir /out && cp arch/arm/boot/Image System.map /out/ && \
+    cp .config /out/kernel.config && cd /out && sha256sum Image System.map kernel.config > SHA256SUMS
+
+FROM scratch AS arm-artifacts
+COPY --from=arm-kernel /out/ /
+
 FROM sources AS kernel
 WORKDIR /linux
 RUN tar xf /linux.tar.xz --strip-components=1

@@ -7,12 +7,12 @@ mod reference;
 mod tests;
 mod traces;
 pub use measure::run;
-pub use program::run_elf;
+pub use program::{run_elf, run_linux};
 
 use crate::{
     abi::*,
     arm_system::{Context, FETCH_FAULT, INSTRUCTION_FAULT, State, System, TARGET_FAULT},
-    execution::{Code, Field, FlatVm, Plan, Scratch::*, Width},
+    execution::{Code, Field, FlatVm, Plan, Scratch, Scratch::*, Width},
 };
 use jit::translate;
 use std::mem::offset_of;

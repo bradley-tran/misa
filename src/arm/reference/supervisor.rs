@@ -181,6 +181,18 @@ impl Expected {
         let op = word >> 20 & 255;
         let immediate = (word & 255).rotate_right(2 * ((word >> 8) & 15));
         match op {
+            0x80..=0x9f if word & 0x0050_8000 == 0x0050_8000 => {
+                if bank == 0 {
+                    return Err(invalid);
+                }
+                let psr = self.system.unwrap().saved[bank];
+                let mut target = 0;
+                self.multiple(word, perms, &mut target)?;
+                slot(psr).ok_or(invalid)?;
+                self.restore(psr);
+                self.pc = target & if self.thumb { !1 } else { !3 };
+                return Ok(());
+            }
             0x1b | 0x25
                 if (op == 0x1b && word & 0xfffff == 0x0f00e)
                     || (op == 0x25 && word >> 12 & 255 == 0xef) =>
@@ -237,14 +249,20 @@ impl Expected {
                 }
             }
             0xe0 | 0xe1 if word & 0xf10 == 0xf10 => {
-                if rd == 15 || status & 31 == USR {
+                let reg = (word >> 16 & 15) * 256 + (word & 15) * 16 + (word >> 5 & 7);
+                if status & 31 == USR {
                     return Err(invalid);
                 }
                 let cp = &mut self.system.as_mut().unwrap().cp;
-                let reg = (word >> 16 & 15) * 256 + (word & 15) * 16 + (word >> 5 & 7);
-                if op == 0xe1 {
+                if rd == 15 {
+                    if op != 0xe1 || !matches!(reg, 0x7a3 | 0x7e3) {
+                        return Err(invalid);
+                    }
+                    [self.cpu.n, self.cpu.z, self.cpu.c, self.cpu.v] = [0, 1, 0, 0];
+                } else if op == 0xe1 {
                     self.cpu.r[rd] = match reg {
                         0 => 0x41069265,
+                        1 => 0x01dd20d2,
                         0x100 => cp.c1,
                         0x200 => cp.ttbr,
                         0x300 => cp.domains,
@@ -256,13 +274,24 @@ impl Expected {
                 } else {
                     let v = self.cpu.r[rd];
                     match reg {
-                        0x100 => cp.c1 = 0x7a | v & 0x2301,
+                        0x100 => cp.c1 = 0x7a | v & 0x3305,
                         0x200 => cp.ttbr = v & !16383,
                         0x300 => cp.domains = v,
                         0x500 => cp.dfsr = v % 256,
                         0x501 => cp.ifsr = v % 256,
                         0x600 => cp.far = v,
-                        0x750 | 0x751 | 0x770 | 0x7a4 | 0x850 | 0x851 | 0x860 | 0x861 | 0x870
+                        0x760..=0x762
+                        | 0x7a0..=0x7a2
+                        | 0x7e0..=0x7e2
+                        | 0x750
+                        | 0x751
+                        | 0x770
+                        | 0x7a4
+                        | 0x850
+                        | 0x851
+                        | 0x860
+                        | 0x861
+                        | 0x870
                         | 0x871 => {}
                         _ => return Err(invalid),
                     }

@@ -10,9 +10,11 @@ use crate::{
 // returned references never escape the helper or span generated code.
 unsafe fn memory<'a>() -> (&'a mut Context, &'a [u32]) {
     unsafe {
+        let ctx = &mut *((HIGH + STATE) as *mut Context);
+        let size = (ctx.board.ram_bytes as usize).max(RAM_SIZE);
         (
-            &mut *((HIGH + STATE) as *mut Context),
-            core::slice::from_raw_parts((HIGH + RAM) as *const u32, RAM_SIZE / 4),
+            ctx,
+            core::slice::from_raw_parts((HIGH + RAM) as *const u32, size / 4),
         )
     }
 }
@@ -24,6 +26,14 @@ extern "C" fn arm_fetch() -> u32 {
     match mmu::walk(ram, &ctx.sys, pc, false) {
         Ok(hit) => {
             ctx.fetch_pa = hit.pa as u32;
+            if ctx.board.ram_bytes != 0
+                && ctx.board.fetch_va == 0
+                && pc == 0xc000_0000 + ctx.fetch_pa
+                && ctx.sys.cp.c1 & 1 != 0
+            {
+                ctx.board.fetch_va = pc;
+                ctx.board.fetch_pa = ctx.fetch_pa;
+            }
             // A Thumb call may need the first halfword of a discontiguous
             // subpage. Pass any lookahead fault to the translator, which
             // will deliver it only if execution actually reaches the call.
@@ -53,7 +63,12 @@ extern "C" fn arm_fetch() -> u32 {
 
 #[unsafe(no_mangle)]
 extern "C" fn arm_trap() {
-    let (ctx, _) = unsafe { memory() };
+    let (ctx, ram) = unsafe { memory() };
+    if ctx.board.ram_bytes != 0 && ctx.exec.fault_kind != crate::arm_system::TIMER_IRQ {
+        let pc = ctx.exec.key as u32 & !1;
+        let word = mmu::walk(ram, &ctx.sys, pc, false).map_or(0, |h| ram[h.pa / 4]);
+        ctx.board.fault(pc, ctx.exec.fault_kind, word);
+    }
     if ctx.trap().is_none() {
         stop::<BUG>()
     }
@@ -74,36 +89,61 @@ extern "C" fn arm_instruction(word: u32) -> u32 {
     u32::from(effect == Effect::Result)
 }
 
-fn resolve(va: u32, store: bool, shadow: bool) -> Option<(mmu::Mapping, bool)> {
+enum Refill {
+    Cached(mmu::Mapping),
+    Once(u64),
+}
+
+fn resolve(va: u32, store: bool, shadow: bool, access: u64) -> Option<Refill> {
     let (ctx, ram) = unsafe { memory() };
     if ctx.exec.tlb_mask != if shadow { 0 } else { 255 } {
         stop::<BUG>()
     }
     ctx.exec.faults += u32::from(shadow);
-    match mmu::walk(ram, &ctx.sys, va, store) {
-        Ok(hit) => {
+    let fsr = match mmu::translate(ram, &ctx.sys, va, store) {
+        Ok(hit) if hit.pa / 4 < ram.len() => {
             ctx.exec.refills += 1;
-            Some((hit, mmu::whole_page(ram, &ctx.sys, va, hit)))
+            return Some(if mmu::whole_page(ram, &ctx.sys, va, hit) {
+                Refill::Cached(hit)
+            } else {
+                Refill::Once((HIGH + RAM + hit.pa) as u64)
+            });
         }
-        Err(fsr) => {
-            ctx.exec.fault_kind = if store { WRITE_FAULT } else { READ_FAULT };
-            ctx.exec.fault_va = va;
-            ctx.sys.cp.dfsr = fsr;
-            None
+        Ok(hit) => {
+            // R8 carries the width and original store value. Perform the
+            // device operation once, then complete the generated access
+            // against a private word without publishing a mapping.
+            if ctx.board.ram_bytes != 0
+                && let Some(value) = ctx.board.access(
+                    ctx.exec.key as u32,
+                    hit.pa as u32,
+                    access as u32,
+                    store.then_some((access >> 32) as u32),
+                )
+            {
+                ctx.board.data = value;
+                return Some(Refill::Once((&raw mut ctx.board.data) as u64));
+            }
+            8
         }
-    }
+        Err(fsr) => fsr,
+    };
+    ctx.exec.fault_kind = if store { WRITE_FAULT } else { READ_FAULT };
+    ctx.exec.fault_va = va;
+    ctx.sys.cp.dfsr = fsr;
+    None
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn arm_shadow(address: u64, error: u64) -> u64 {
+extern "C" fn arm_shadow(address: u64, error: u64, access: u64) -> u64 {
     if address > u32::MAX as u64 || !matches!(error, 0 | 2 | 3) {
         stop::<BUG>()
     }
     let va = address as u32;
-    match resolve(va, error & 2 != 0, true) {
+    match resolve(va, error & 2 != 0, true, access) {
         None => 1,
-        Some((hit, false)) => (HIGH + RAM + hit.pa) as u64,
-        Some((hit, true)) => {
+        Some(Refill::Once(address)) => address,
+        Some(Refill::Cached(hit)) => {
             install_shadow(va, hit.pa, hit.writable, true);
             0
         }
@@ -111,18 +151,18 @@ extern "C" fn arm_shadow(address: u64, error: u64) -> u64 {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn arm_refill(va: u32, store: u32) -> u64 {
-    let Some((hit, cache)) = resolve(va, store != 0, false) else {
-        return 0;
+extern "C" fn arm_refill(va: u32, store: u32, access: u64) -> u64 {
+    let hit = match resolve(va, store != 0, false, access) {
+        Some(Refill::Once(address)) => return address,
+        Some(Refill::Cached(hit)) => hit,
+        None => return 0,
     };
-    if cache {
-        let index = (va as usize >> 12) & 255;
-        // SAFETY: the single VP owns all 256 entries.
-        unsafe {
-            ((HIGH + TLB) as *mut Entry)
-                .add(index)
-                .write(Entry::new(va, hit.pa, hit.writable));
-        }
+    let index = (va as usize >> 12) & 255;
+    // SAFETY: the single VP owns all 256 entries.
+    unsafe {
+        ((HIGH + TLB) as *mut Entry)
+            .add(index)
+            .write(Entry::new(va, hit.pa, hit.writable));
     }
     (HIGH + RAM + hit.pa) as u64
 }

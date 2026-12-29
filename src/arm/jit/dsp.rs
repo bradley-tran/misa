@@ -1,6 +1,5 @@
 //! ARMv5TE signed arithmetic. Only the sticky Q byte can change here.
 use super::*;
-use crate::execution::Scratch;
 
 // Immediately follow the signed ADD or SUB. On overflow, the wrapped
 // result's sign is the opposite of the required saturation endpoint.

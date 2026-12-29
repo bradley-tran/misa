@@ -3,6 +3,9 @@ use super::*;
 use crate::elf::{ARM_SP, ArmImage};
 use std::fmt;
 
+mod linux;
+pub use linux::run as run_linux;
+
 #[cfg(test)]
 mod tests;
 
@@ -26,7 +29,7 @@ impl fmt::Display for Stop {
             Self::Fetch => write!(f, "instruction fetch denied"),
             Self::Read(addr) => write!(f, "read denied at {addr:#010x}"),
             Self::Write(addr) => write!(f, "write denied at {addr:#010x}"),
-            Self::Alignment(addr) => write!(f, "unaligned word access at {addr:#010x}"),
+            Self::Alignment(addr) => write!(f, "unaligned access at {addr:#010x}"),
             Self::Target(addr) => write!(f, "invalid ARM-state target {addr:#010x}"),
             Self::Instruction(word) => write!(f, "unsupported instruction {word:#010x}"),
             Self::Svc(imm) => write!(f, "unexpected SVC #{imm:#x}"),
@@ -37,7 +40,7 @@ impl fmt::Display for Stop {
 
 struct Machine<'a> {
     vm: FlatVm,
-    image: &'a ArmImage,
+    image: Option<&'a ArmImage>,
     backend: Backend,
     plan: Plan,
     translations: usize,
@@ -45,16 +48,23 @@ struct Machine<'a> {
 }
 
 impl<'a> Machine<'a> {
-    fn supervisor(image: &'a ArmImage, backend: Backend, plan: Plan) -> Result<Self, String> {
+    fn services(plan: Plan, linux: bool) -> Plan {
         let v = crate::whp::vectors();
-        let plan = plan.with_services(crate::execution::Services {
-            dispatch: v.arm_dispatch,
+        plan.with_services(crate::execution::Services {
+            dispatch: if linux {
+                v.arm_linux_dispatch
+            } else {
+                v.arm_dispatch
+            },
             handler: v.arm_fault,
             refill: v.arm_refill,
             trap: v.arm_trap,
             instruction: v.arm_instruction,
-        });
-        Self::new(image, backend, plan)
+        })
+    }
+
+    fn supervisor(image: &'a ArmImage, backend: Backend, plan: Plan) -> Result<Self, String> {
+        Self::new(image, backend, Self::services(plan, false))
     }
 
     fn new(image: &'a ArmImage, backend: Backend, plan: Plan) -> Result<Self, String> {
@@ -71,7 +81,7 @@ impl<'a> Machine<'a> {
         vm.prepare(image.entry.into(), BLOCK_LIMIT)?;
         Ok(Self {
             vm,
-            image,
+            image: Some(image),
             backend,
             plan,
             translations: 0,
@@ -93,17 +103,17 @@ impl<'a> Machine<'a> {
             (&*self.vm.ram(), at, 1024, Some(suffix), fsr)
         } else {
             let at = pc as usize;
-            if at >= RAM_SIZE || key & 3 == 2 || self.image.permissions[at / PAGE] & FLAT_X == 0 {
+            let image = self.image.expect("fixed mapping requires ELF");
+            if at >= RAM_SIZE || key & 3 == 2 || image.permissions[at / PAGE] & FLAT_X == 0 {
                 return Ok(false);
             }
             let next = at / PAGE + 1;
-            let suffix = self
-                .image
+            let suffix = image
                 .permissions
                 .get(next)
                 .filter(|&&p| p & FLAT_X != 0)
                 .map(|_| next * PAGE);
-            (self.image.ram.as_slice(), at, PAGE, suffix, 0)
+            (image.ram.as_slice(), at, PAGE, suffix, 0)
         };
         let remaining = span - at % span;
         let code = if key & 1 != 0 {
@@ -145,7 +155,7 @@ impl<'a> Machine<'a> {
             let pc = key & !1;
             let instruction = || {
                 let i = pc as usize;
-                let bytes = &self.image.ram[i..];
+                let bytes = &self.image.unwrap().ram[i..];
                 if key & 1 == 0 {
                     return u32::from_le_bytes(bytes[..4].try_into().unwrap());
                 }

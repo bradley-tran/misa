@@ -2,6 +2,7 @@ use super::*;
 use crate::{arm::reference::Expected, elf::ARM_GUARD, machine::WHP};
 
 mod dsp;
+mod integer;
 mod multiple;
 mod supervisor;
 

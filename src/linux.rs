@@ -31,6 +31,7 @@ pub enum Mode {
 
 pub struct Options<'a> {
     path: &'a str,
+    arm: bool,
     mode: Mode,
     mib: u32,
     disk: bool,
@@ -42,6 +43,7 @@ pub struct Options<'a> {
 impl<'a> Options<'a> {
     pub fn parse(mut args: &[&'a str]) -> Result<Self, String> {
         let mut path = None;
+        let mut arch = None;
         let mut mode = None;
         let mut ram_only = false;
         let mut quick = false;
@@ -50,6 +52,10 @@ impl<'a> Options<'a> {
         let mut selection = None;
         while !args.is_empty() {
             match args {
+                ["--arch", name @ ("rv32" | "arm"), rest @ ..] if arch.is_none() => {
+                    arch = Some(*name);
+                    args = rest;
+                }
                 ["--ram", size, rest @ ..] if mib.is_none() => {
                     mib = Some(size.parse().map_err(|_| "invalid RAM size in MiB")?);
                     args = rest;
@@ -90,6 +96,17 @@ impl<'a> Options<'a> {
             }
         }
         let mode = mode.unwrap_or(Mode::Shell);
+        let arm = arch == Some("arm");
+        if arm && (mode != Mode::Timer || ram_only || mib.unwrap_or(128) != 128) {
+            return Err("ARM Linux requires --timer and 128 MiB without disk options".into());
+        }
+        if arm
+            && selection.is_some_and(|s| {
+                s != Backend::ALL && !matches!(s, [Backend::Shadow | Backend::Tlb256])
+            })
+        {
+            return Err("ARM Linux supports --backend shadow, tlb256 or all".into());
+        }
         if compare_cache && mode != Mode::Bench {
             return Err("--compare-cache requires --bench".into());
         }
@@ -113,6 +130,7 @@ impl<'a> Options<'a> {
         }
         Ok(Self {
             path: path.ok_or("linux requires a kernel Image")?,
+            arm,
             mode,
             mib: mib.unwrap_or(128),
             disk: !ram_only && mode != Mode::Timer,
@@ -266,6 +284,44 @@ mod tests {
         h[32] = 2;
         h[56..60].copy_from_slice(b"RSC\x05");
         h
+    }
+
+    #[test]
+    fn arm_linux_timer_options() {
+        let opts = Options::parse(&["--arch", "arm", "--timer", "Image"]).unwrap();
+        assert!(opts.arm && !opts.disk);
+        assert_eq!(opts.backends, &[Backend::Shadow]);
+        assert!(!Options::parse(&["Image", "--arch", "rv32"]).unwrap().arm);
+        assert!(
+            Options::parse(&[
+                "Image",
+                "--arch",
+                "arm",
+                "--timer",
+                "--backend",
+                "all",
+                "--ram",
+                "128"
+            ])
+            .is_ok()
+        );
+        for flags in [
+            &["--shell"][..],
+            &["--smoke"],
+            &["--bench"],
+            &[],
+            &["--timer", "--ram-only"],
+            &["--timer", "--ram", "256"],
+            &["--timer", "--backend", "tlb64"],
+            &["--timer", "--backend", "tlb1024"],
+            &["--timer", "--arch", "rv32"],
+            &["--timer", "--quick"],
+        ] {
+            let mut args = vec!["Image", "--arch", "arm"];
+            args.extend_from_slice(flags);
+            assert!(Options::parse(&args).is_err(), "{args:?}");
+        }
+        assert!(Options::parse(&["Image", "--arch", "arm64"]).is_err());
     }
 
     #[test]

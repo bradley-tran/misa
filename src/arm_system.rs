@@ -1,11 +1,13 @@
 //! ARM926EJ-S supervisor profile shared by the JIT host and no_std runtime.
 //! The active bank is always in State, including while bound to x64 registers.
 use crate::abi::*;
+pub mod board;
 pub mod mmu;
 
 pub const TARGET_FAULT: u32 = 4;
 pub const INSTRUCTION_FAULT: u32 = 5;
 pub const FETCH_FAULT: u32 = 6;
+pub const TIMER_IRQ: u32 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -52,11 +54,15 @@ pub struct Cp15 {
 pub struct Context {
     pub exec: Execution,
     pub cpu: State,
-    pub scratch: u32, // temporary for a multi-register load with overlapping base
+    pub scratch: u32,   // temporary for a multi-register load with overlapping base
+    pub adjusted: u32,  // indexed writeback commits only after the access succeeds
+    pub address: u32,   // original address of a doubleword transfer
+    pub return_pc: u32, // LDM^ loads the PC before restoring the CPSR
     pub sys: System,
     pub fetch_pa: u32,
     pub suffix_pa: u32,
     pub suffix_fsr: u32,
+    pub board: board::Board,
 }
 
 const _: () = {
@@ -129,7 +135,7 @@ pub fn system_instruction(w: u32) -> bool {
 }
 
 impl Context {
-    fn status(&self) -> u32 {
+    pub fn status(&self) -> u32 {
         let s = &self.cpu;
         self.sys.control
             | ((self.exec.key as u32 & 1) << 5)
@@ -170,6 +176,10 @@ impl Context {
     pub fn trap(&mut self) -> Option<Effect> {
         let pc = self.exec.key as u32 & !1;
         Some(match self.exec.fault_kind {
+            TIMER_IRQ => {
+                self.board.irq(pc);
+                self.enter(IRQ, 0x18, pc.wrapping_add(4))
+            }
             ALIGN_FAULT | READ_FAULT | WRITE_FAULT => {
                 if self.exec.fault_kind == ALIGN_FAULT {
                     self.sys.cp.dfsr = 1;
@@ -188,7 +198,11 @@ impl Context {
         let thumb = self.exec.key & 1 != 0;
         if thumb || w >> 24 == 15 {
             let imm = w & if thumb { 255 } else { 0xff_ffff };
-            if self.sys.mode() == SVC && imm == 0 && self.cpu.r[7] == RESULT_CALL {
+            if self.board.ram_bytes == 0
+                && self.sys.mode() == SVC
+                && imm == 0
+                && self.cpu.r[7] == RESULT_CALL
+            {
                 return Effect::Result;
             }
             return self.enter(SVC, 8, next);
@@ -196,8 +210,12 @@ impl Context {
         // All remaining helpers are ARM-state operations. Exception
         // returns replace this fall-through key with the restored PC/T.
         self.exec.key = u64::from(next);
-        self.privileged(w)
-            .unwrap_or_else(|| self.enter(UND, 4, next))
+        self.privileged(w).unwrap_or_else(|| {
+            if self.board.ram_bytes != 0 {
+                self.board.fault(next.wrapping_sub(4), INSTRUCTION_FAULT, w);
+            }
+            self.enter(UND, 4, next)
+        })
     }
 
     fn privileged(&mut self, w: u32) -> Option<Effect> {
@@ -209,13 +227,18 @@ impl Context {
         if w >> 24 == 14 {
             return self.cp15(w, rd);
         }
-        if w == 0x01b0_f00e || w & 0x0fff_f000 == 0x025e_f000 {
+        let ldm_return = w & 0x0e50_8000 == 0x0850_8000;
+        if ldm_return || w == 0x01b0_f00e || w & 0x0fff_f000 == 0x025e_f000 {
             if index == 0 {
                 return None;
             }
             let status = self.sys.saved[index];
             bank(status & 31)?;
-            let target = self.cpu.r[14].wrapping_sub(if w == 0x01b0_f00e { 0 } else { imm });
+            let target = if ldm_return {
+                self.return_pc
+            } else {
+                self.cpu.r[14].wrapping_sub(if w == 0x01b0_f00e { 0 } else { imm })
+            };
             self.flags(status);
             self.sys.switch(&mut self.cpu, status);
             self.exec.key = u64::from(if status & 32 != 0 {
@@ -274,24 +297,38 @@ impl Context {
     }
 
     fn cp15(&mut self, w: u32, rd: usize) -> Option<Effect> {
-        if self.sys.mode() == USR || rd == 15 || w >> 21 & 7 != 0 {
+        if self.sys.mode() == USR || w >> 21 & 7 != 0 {
             return None;
         }
         let read = w & (1 << 20) != 0;
+        let op = (w >> 16 & 15, w & 15, w >> 5 & 7);
+        if rd == 15 {
+            // ARM926 test/clean loops terminate immediately on coherent RAM.
+            if read && matches!(op, (7, 10 | 14, 3)) {
+                self.flags(1 << 30 | (u32::from(self.cpu.q) << 27));
+                return Some(Effect::Continue);
+            }
+            return None;
+        }
         let value = self.cpu.r[rd];
         let cp = &mut self.sys.cp;
-        let (reg, mask) = match (w >> 16 & 15, w & 15, w >> 5 & 7) {
+        let (reg, mask) = match op {
             (0, 0, 0) if read => {
                 self.cpu.r[rd] = 0x4106_9265;
                 return Some(Effect::Continue);
             }
-            (1, 0, 0) => (&mut cp.c1, 0x2301),
+            (0, 0, 1) if read => {
+                self.cpu.r[rd] = 0x01dd_20d2; // ARM926 cache type
+                return Some(Effect::Continue);
+            }
+            (1, 0, 0) => (&mut cp.c1, 0x3305),
             (2, 0, 0) => (&mut cp.ttbr, 0xffff_c000),
             (3, 0, 0) => (&mut cp.domains, u32::MAX),
             (5, 0, 0) => (&mut cp.dfsr, 255),
             (5, 0, 1) => (&mut cp.ifsr, 255),
             (6, 0, 0) => (&mut cp.far, u32::MAX),
             (7, 5, 0 | 1) | (7, 7, 0) if !read => return Some(Effect::Code),
+            (7, 6 | 10 | 14, 0..=2) if !read => return Some(Effect::Continue),
             (7, 10, 4) if !read => return Some(Effect::Continue), // drain write buffer
             (8, 5..=7, 0 | 1) if !read => return Some(Effect::Flush),
             _ => return None,

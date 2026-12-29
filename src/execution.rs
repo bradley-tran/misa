@@ -187,12 +187,16 @@ impl Plan {
     // access. Read store operands only after this sequence. The shadow
     // handler preserves all live registers, even on a redirected fault.
     pub fn address32(&self, code: &mut Code, backend: Backend, store: bool) {
-        code.emit(&[0xf6, 0xc1, 3]); // test cl,3
+        self.aligned(code, 3);
+        self.byte_address(code, backend, store);
+    }
+
+    pub fn aligned(&self, code: &mut Code, mask: u8) {
+        code.emit(&[0xf6, 0xc1, mask]); // test cl,mask
         let aligned = code.jcc(4);
         code.fault(Scratch::Cx, ALIGN_FAULT);
         self.trap(code);
         code.patch(aligned);
-        self.byte_address(code, backend, store);
     }
 
     pub fn byte_address(&self, code: &mut Code, backend: Backend, store: bool) {
@@ -298,7 +302,7 @@ impl Code {
         self.0.len()
     }
 
-    fn jump(&mut self) -> usize {
+    pub fn jump(&mut self) -> usize {
         self.emit(&[0xe9]);
         self.imm(0);
         self.0.len()
@@ -322,6 +326,7 @@ impl Code {
 
 pub struct FlatVm {
     vm: Vm,
+    ram_bytes: usize,
     entry: u64,
     first_free: usize,
     next: usize,
@@ -331,7 +336,12 @@ pub struct FlatVm {
 
 impl FlatVm {
     pub fn new(backend: Backend, plan: &Plan, blocks: &[(u64, Code)]) -> Result<Self, String> {
-        Self::start(backend, plan, blocks, None)
+        Self::start(backend, plan, blocks, None, RAM_SIZE)
+    }
+
+    pub fn managed(backend: Backend, plan: &Plan, ram_bytes: usize) -> Result<Self, String> {
+        assert!(plan.managed());
+        Self::start(backend, plan, &[], None, ram_bytes)
     }
 
     pub fn mapped(
@@ -340,7 +350,7 @@ impl FlatVm {
         permissions: &[u8; FLAT_PAGES],
     ) -> Result<Self, String> {
         assert!(!plan.legacy);
-        Self::start(backend, plan, &[], Some(permissions))
+        Self::start(backend, plan, &[], Some(permissions), RAM_SIZE)
     }
 
     fn start(
@@ -348,8 +358,9 @@ impl FlatVm {
         plan: &Plan,
         blocks: &[(u64, Code)],
         permissions: Option<&[u8; FLAT_PAGES]>,
+        ram_bytes: usize,
     ) -> Result<Self, String> {
-        let mut vm = Vm::new(RAM_SIZE, CacheMode::Classic)?;
+        let mut vm = Vm::new(ram_bytes, CacheMode::Classic)?;
         let v = whp::vectors();
         let (dispatch, handler, refill) = if let Some(runtime) = &plan.runtime {
             assert!(permissions.is_none());
@@ -403,6 +414,7 @@ impl FlatVm {
         vm.start(dispatch, trap, refill, 0)?;
         let mut machine = Self {
             vm,
+            ram_bytes,
             entry,
             first_free: next,
             next,
@@ -458,7 +470,7 @@ impl FlatVm {
     }
 
     pub fn ram(&mut self) -> &mut [u8] {
-        &mut self.vm.memory()[RAM..RAM + RAM_SIZE]
+        &mut self.vm.memory()[RAM..RAM + self.ram_bytes]
     }
 
     pub fn prepare(&mut self, key: u64, budget: u32) -> Result<(), String> {

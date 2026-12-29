@@ -33,6 +33,7 @@ fn run() -> Result<(), String> {
            ARM ELF supports shadow, tlb256 or all for both commands
        misa linux <Image> [--shell|--timer|--smoke] [--ram-only] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa linux <Image> --bench [--quick] [--compare-cache]
+       misa linux <Image> --arch arm --timer [--ram 128] [--backend shadow|tlb256|all]
        misa bench [--quick]
        misa bench arm [--quick]";
     let args: Vec<_> = std::env::args().skip(1).collect();

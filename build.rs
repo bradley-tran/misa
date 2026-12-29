@@ -16,6 +16,7 @@ fn main() {
         "src/runtime/arm.rs",
         "src/arm_system.rs",
         "src/arm_system/mmu.rs",
+        "src/arm_system/board.rs",
         "src/abi.rs",
         "src/sv32.rs",
         "src/guest.rs",

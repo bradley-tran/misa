@@ -571,3 +571,29 @@ fn supervisor_cp15_readback_and_illegal_operations() {
     );
     assert_eq!(e.system.unwrap().sp_lr[5][1], 0x1024);
 }
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn arm926_cache_maintenance_and_kernel_irq_return() {
+    let mut case = Case::bare(&[
+        0xee10_1f30, // cache type
+        0xee07_0f3a, // clean by MVA
+        0xee17_ff7e, // test, clean and invalidate to NZCV
+        0x1aff_fffd, // repeat until Z
+        0xe16f_f002, // MSR SPSR_fsxc,r2
+        0xe8dd_ffff, // LDMIA sp,{r0-r15}^ as used by __irq_svc
+    ]);
+    case.cpu.r[2] = 0xa800_00d3;
+    case.cpu.r[13] = 0x2000;
+    let mut frame = [0u32; 16];
+    frame[0] = 43;
+    frame[7] = RESULT_CALL;
+    frame[13] = 0x3100;
+    frame[14] = 0x1234;
+    frame[15] = 0x1100;
+    code(&mut case.image, 0x2000, &frame);
+    code(&mut case.image, 0x1100, &[SVC]);
+    let e = case.check(RESULT);
+    assert_eq!(e.cpu.r, frame[..15]);
+    assert_eq!((e.cpu.n, e.cpu.z, e.cpu.c, e.cpu.q), (1, 0, 1, 1));
+}

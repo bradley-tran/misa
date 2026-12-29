@@ -10,6 +10,16 @@ pub struct Mapping {
 
 // Fault codes use c5[7:4] for valid domains, zero otherwise.
 pub fn walk(ram: &[u32], sys: &System, va: u32, write: bool) -> Result<Mapping, u32> {
+    let hit = translate(ram, sys, va, write)?;
+    if hit.pa / 4 >= ram.len() {
+        return Err(8);
+    }
+    Ok(hit)
+}
+
+// Data refills may route an authorized physical address to a device.
+// Table reads, instruction fetches and cache probes always require RAM.
+pub fn translate(ram: &[u32], sys: &System, va: u32, write: bool) -> Result<Mapping, u32> {
     let cp = &sys.cp;
     let (physical, writable) = if cp.c1 & 1 == 0 {
         (va, true)
@@ -61,9 +71,6 @@ pub fn walk(ram: &[u32], sys: &System, va: u32, write: bool) -> Result<Mapping, 
         }
         (base, can_write)
     };
-    if (physical >> 2) as usize >= ram.len() {
-        return Err(8);
-    }
     Ok(Mapping {
         pa: physical as usize,
         writable,

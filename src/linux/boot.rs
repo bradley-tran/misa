@@ -337,6 +337,9 @@ pub(super) fn trial(
 pub fn run(options: Options<'_>) -> Result<(), String> {
     let path = options.path;
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if options.arm {
+        return crate::arm::run_linux(&bytes, options.backends);
+    }
     let image = Image::load(&bytes, options.mib, options.disk)?;
     let seed = Path::new(path).with_file_name("rootfs.ext2");
     if options.mode == Mode::Bench {

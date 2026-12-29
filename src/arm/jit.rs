@@ -59,27 +59,71 @@ fn shift(code: &mut Code, word: u32, carry: bool) {
     }
 }
 
-fn alu(code: &mut Code, plan: &Plan, w: u32) -> bool {
+// EDX holds Rm, CL holds Rs[7:0]. x64 masks shift counts to five bits.
+// Handle zero and large shifts before the native shift to retain ARM carry.
+fn register_shift(code: &mut Code, plan: &Plan, w: u32, carry: bool) {
+    let kind = (w >> 5 & 3) as usize;
+    code.emit(&[0x89, 0xca]);
+    plan.read(code, Cx, reg((w >> 8 & 15) as usize));
+    code.emit(&[0x84, 0xc9]);
+    let zero = code.jcc(4);
+    if kind == 3 {
+        code.emit(&[0xd3, 0xca, 0x0f, 0xba, 0xe2, 31]); // ror edx,cl; bt edx,31
+    } else {
+        code.emit(&[0x80, 0xf9, 32]);
+        let small = code.jcc(2);
+        if kind == 2 {
+            code.emit(&[0xc1, 0xfa, 31, 0xd1, 0xfa]);
+        } else {
+            // At 32 only, carry is bit 0 (left) or bit 31 (right).
+            code.emit(&[0x0f, 0x94, 0xc1]);
+            if kind == 1 {
+                code.emit(&[0xc1, 0xea, 31]);
+            }
+            code.emit(&[0x20, 0xca, 0xd1, 0xea, 0xba]);
+            code.imm(0);
+        }
+        let done = code.jump();
+        code.patch(small);
+        code.emit(&[0xd3, [0xe2, 0xea, 0xfa][kind]]);
+        code.patch(done);
+    }
+    if carry {
+        set_flag(code, C, 2);
+    }
+    code.patch(zero);
+    code.emit(&[0x89, 0xd1]);
+}
+
+fn operand(code: &mut Code, plan: &Plan, dst: Scratch, index: usize, pc: u32) {
+    if index == 15 {
+        code.emit(&[0xb8 + dst as u8]);
+        code.imm(pc.wrapping_add(8));
+    } else {
+        plan.read(code, dst, reg(index));
+    }
+}
+
+fn alu(code: &mut Code, plan: &Plan, pc: u32, w: u32) -> bool {
     let op = w >> 21 & 15;
     let rn = (w >> 16 & 15) as usize;
     let rd = (w >> 12 & 15) as usize;
     let rm = (w & 15) as usize;
     let flags = w & (1 << 20) != 0;
     let immediate = w & (1 << 25) != 0;
-    let test = matches!(op, 8 | 10);
-    if !matches!(op, 0 | 1 | 2 | 4 | 8 | 10 | 12..=15)
-        || rn == 15
-        || rd == 15
+    let test = matches!(op, 8..=11);
+    let variable = !immediate && w & 16 != 0;
+    if (rd == 15 && flags)
         || (test && (!flags || rd != 0))
         || (matches!(op, 13 | 15) && rn != 0)
-        || (!immediate && (w & 16 != 0 || rm == 15))
+        || (variable && (w & 128 != 0 || w >> 8 & 15 == 15 || [rd, rn, rm].contains(&15)))
     {
         return false;
     }
     if !matches!(op, 13 | 15) {
-        plan.read(code, Ax, reg(rn));
+        operand(code, plan, Ax, rn, pc);
     }
-    let arithmetic = matches!(op, 2 | 4 | 10);
+    let arithmetic = matches!(op, 2..=7 | 10 | 11);
     let shifter_carry = flags && !arithmetic;
     // Retain the compact encodings used in the original trace measurements.
     if immediate && w & 4095 == 1 && op == 2 {
@@ -97,8 +141,12 @@ fn alu(code: &mut Code, plan: &Plan, w: u32) -> bool {
                 code.emit(&[0x41, 0xc6, 0x47, C, (value >> 31) as u8]);
             }
         } else {
-            plan.read(code, Cx, reg(rm));
-            shift(code, w, shifter_carry);
+            operand(code, plan, Cx, rm, pc);
+            if variable {
+                register_shift(code, plan, w, shifter_carry);
+            } else {
+                shift(code, w, shifter_carry);
+            }
         }
         operation(code, op, flags);
     }
@@ -109,12 +157,23 @@ fn alu(code: &mut Code, plan: &Plan, w: u32) -> bool {
 // Both encodings use the ARM data-processing opcode here. Operands are
 // in EAX and ECX. The result and x64 condition codes feed finish_alu.
 fn operation(code: &mut Code, op: u32, flags: bool) {
+    if matches!(op, 3 | 7) {
+        code.emit(&[0x91]);
+    } // xchg eax,ecx
+    if matches!(op, 5..=7) {
+        code.emit(&[0x41, 0x80, 0x7f, C, 1]); // CF = !C
+        if op == 5 {
+            code.emit(&[0xf5]);
+        }
+    }
     match op {
-        0 | 8 => code.emit(&[0x21, 0xc8]),  // AND, TST
-        1 => code.emit(&[0x31, 0xc8]),      // EOR
-        2 | 10 => code.emit(&[0x29, 0xc8]), // SUB, CMP
-        4 => code.emit(&[0x01, 0xc8]),      // ADD
-        12 => code.emit(&[0x09, 0xc8]),     // ORR
+        0 | 8 => code.emit(&[0x21, 0xc8]),      // AND, TST
+        1 | 9 => code.emit(&[0x31, 0xc8]),      // EOR, TEQ
+        2 | 3 | 10 => code.emit(&[0x29, 0xc8]), // SUB, RSB, CMP
+        4 | 11 => code.emit(&[0x01, 0xc8]),     // ADD, CMN
+        5 => code.emit(&[0x11, 0xc8]),          // ADC
+        6 | 7 => code.emit(&[0x19, 0xc8]),      // SBC, RSC
+        12 => code.emit(&[0x09, 0xc8]),         // ORR
         13 | 15 => {
             code.emit(&[0x89, 0xc8]); // MOV
             if op == 15 {
@@ -130,92 +189,250 @@ fn operation(code: &mut Code, op: u32, flags: bool) {
 }
 
 fn finish_alu(code: &mut Code, plan: &Plan, op: u32, rd: usize, flags: bool) {
-    if !matches!(op, 8 | 10) {
+    if rd == 15 {
+        code.emit(&[0x83, 0xe0, 0xfc]); // data-processing writes stay in ARM
+        code.key_from_ax();
+        code.dispatch();
+    } else if !matches!(op, 8..=11) {
         plan.write(code, reg(rd), Ax);
     }
     if flags {
         set_flag(code, N, 8);
         set_flag(code, Z, 4);
-        if matches!(op, 2 | 4 | 10) {
-            set_flag(code, C, if op == 4 { 2 } else { 3 }); // no borrow on SUB
+        if matches!(op, 2..=7 | 10 | 11) {
+            set_flag(code, C, if matches!(op, 4 | 5 | 11) { 2 } else { 3 }); // no borrow on SUB
             set_flag(code, V, 0);
         }
     }
 }
 
-// Register offsets use simple indexing. With immediate writeback, recompute
-// the adjusted base after the access so a fault never changes a guest register.
-fn transfer(code: &mut Code, plan: &Plan, backend: Backend, pc: u32, w: u32) -> bool {
-    let rn = (w >> 16 & 15) as usize;
-    let rd = (w >> 12 & 15) as usize;
+fn multiply(code: &mut Code, plan: &Plan, w: u32) -> bool {
+    let hi = (w >> 16 & 15) as usize;
+    let lo = (w >> 12 & 15) as usize;
+    let rs = (w >> 8 & 15) as usize;
     let rm = (w & 15) as usize;
-    let indexed = w & (1 << 25) != 0;
-    let pre = w & (1 << 24) != 0;
-    let up = w & (1 << 23) != 0;
-    let byte = w & (1 << 22) != 0;
-    let update = w & (1 << 21) != 0;
-    let store = w & (1 << 20) == 0;
-    let writeback = !pre || update;
-    if rd == 15
-        || (!pre && update)
-        || (writeback && rd == rn)
-        || (rn == 15 && (writeback || store || indexed))
-        || (indexed && (writeback || rm == 15 || w & 0xff0 != 0))
-    {
+    let long = w & (1 << 23) != 0;
+    let accumulate = w & (1 << 21) != 0;
+    let flags = w & (1 << 20) != 0;
+    if [hi, lo, rs, rm].contains(&15) || (long && lo == hi) || (!long && !accumulate && lo != 0) {
         return false;
     }
-
-    plan.key32(code, pc);
-    if rn == 15 {
-        code.emit(&[0xb9]);
-        code.imm(pc.wrapping_add(8));
-    } else {
-        plan.read(code, Cx, reg(rn));
-    }
-    let offset = w & 4095;
-    let delta = if up { offset } else { offset.wrapping_neg() };
-    if indexed {
-        plan.read(code, Ax, reg(rm));
-        code.emit(&[if up { 0x01 } else { 0x29 }, 0xc1]); // add/sub ecx,eax
-    } else if pre && offset != 0 {
-        code.emit(&[0x81, 0xc1]);
-        code.imm(delta);
-    }
-    access(code, plan, backend, rd, store, byte);
-    if writeback {
-        plan.read(code, Ax, reg(rn));
-        if let Ok(small) = i8::try_from(delta as i32) {
-            code.emit(&[0x83, 0xc0, small as u8]);
-        } else {
-            code.emit(&[0x05]);
-            code.imm(delta);
+    plan.read(code, Ax, reg(rm));
+    plan.read(code, Cx, reg(rs));
+    if long {
+        // EDX:EAX = EAX * ECX. MOVs used for register bindings preserve CF.
+        code.emit(&[0xf7, if w & (1 << 22) != 0 { 0xe9 } else { 0xe1 }]);
+        if accumulate {
+            plan.read(code, Cx, reg(lo));
+            code.emit(&[0x01, 0xc8]);
+            plan.read(code, Cx, reg(hi));
+            code.emit(&[0x11, 0xca]);
         }
-        plan.write(code, reg(rn), Ax);
+        plan.write(code, reg(lo), Ax);
+        code.emit(&[0x89, 0xd1]);
+        plan.write(code, reg(hi), Cx);
+        if flags {
+            code.emit(&[0x85, 0xc9]);
+            set_flag(code, N, 8);
+            code.emit(&[0x09, 0xc8]);
+            set_flag(code, Z, 4);
+        }
+    } else {
+        code.emit(&[0x0f, 0xaf, 0xc1]);
+        if accumulate {
+            plan.read(code, Cx, reg(lo));
+            code.emit(&[0x01, 0xc8]);
+        }
+        plan.write(code, reg(hi), Ax);
+        if flags {
+            code.emit(&[0x85, 0xc0]);
+            set_flag(code, N, 8);
+            set_flag(code, Z, 4);
+        }
     }
     true
 }
 
-// ECX holds the guest address. A load into PC leaves its value in EAX
-// for target validation before the caller commits writeback.
-fn access(code: &mut Code, plan: &Plan, backend: Backend, rd: usize, store: bool, byte: bool) {
-    if byte {
-        plan.byte_address(code, backend, store);
+#[derive(Clone, Copy)]
+enum Size {
+    Word,
+    Byte,
+    Half,
+    SignedByte,
+    SignedHalf,
+}
+
+fn transfer(code: &mut Code, plan: &Plan, backend: Backend, pc: u32, w: u32) -> bool {
+    let rn = (w >> 16 & 15) as usize;
+    let rd = (w >> 12 & 15) as usize;
+    let rm = (w & 15) as usize;
+    let pre = w & (1 << 24) != 0;
+    let up = w & (1 << 23) != 0;
+    let update = w & (1 << 21) != 0;
+    let load = w & (1 << 20) != 0;
+    let writeback = !pre || update;
+    let extra = w & (1 << 26) == 0;
+    let bit22 = w & (1 << 22) != 0;
+    let indexed = if extra { !bit22 } else { w & (1 << 25) != 0 };
+    let pair = extra && !load && w & 64 != 0;
+    let store = if pair { w & 32 != 0 } else { !load };
+    if (!pre && update)
+        || (writeback && (rn == 15 || rd == rn || (pair && rd + 1 == rn)))
+        || (rd == 15 && (extra || store || bit22))
+        || (pair && (rd & 1 != 0 || rd >= 14))
+        || (indexed
+            && (rm == 15
+                || (writeback && rm == rn)
+                || if extra { w & 0xf00 != 0 } else { w & 16 != 0 }))
+    {
+        return false;
+    }
+    let size = if extra && !pair {
+        match w >> 5 & 3 {
+            1 => Size::Half,
+            2 => Size::SignedByte,
+            _ => Size::SignedHalf,
+        }
+    } else if !extra && bit22 {
+        Size::Byte
     } else {
+        Size::Word
+    };
+    plan.key32(code, pc);
+    let offset = if extra {
+        (w >> 4 & 240) | (w & 15)
+    } else {
+        w & 4095
+    };
+    let delta = if up { offset } else { offset.wrapping_neg() };
+    if indexed {
+        plan.read(code, Cx, reg(rm));
+        if !extra {
+            shift(code, w, false);
+        }
+        operand(code, plan, Ax, rn, pc);
+        if up {
+            code.emit(&[0x01, 0xc1]);
+        } else {
+            code.emit(&[0x29, 0xc8, 0x89, 0xc1]);
+        }
+    } else {
+        operand(code, plan, Cx, rn, pc);
+        if pre && offset != 0 {
+            code.emit(&[0x81, 0xc1]);
+            code.imm(delta);
+        }
+    }
+    // Save the update separately: an overlapping load may replace Rm, and
+    // a page fault must leave the original base in the register file.
+    let adjusted = Field {
+        offset: offset_of!(Context, adjusted),
+        width: Width::W32,
+    };
+    if writeback && indexed {
+        plan.write(code, adjusted, Cx);
+        if !pre {
+            plan.read(code, Cx, reg(rn));
+        }
+    }
+    if pair {
+        let address = Field {
+            offset: offset_of!(Context, address),
+            width: Width::W32,
+        };
+        plan.aligned(code, 7);
+        plan.write(code, address, Cx);
+        sized_access(code, plan, backend, rd, store, size);
+        plan.read(code, Cx, address);
+        code.emit(&[0x83, 0xc1, 4]);
+        sized_access(code, plan, backend, rd + 1, store, size);
+    } else {
+        sized_access(code, plan, backend, rd, store, size);
+    }
+    if rd == 15 {
+        exchange(code, plan);
+    }
+    if writeback {
+        if indexed {
+            plan.read(code, Ax, adjusted);
+        } else {
+            plan.read(code, Ax, reg(rn));
+            if let Ok(small) = i8::try_from(delta as i32) {
+                code.emit(&[0x83, 0xc0, small as u8]);
+            } else {
+                code.emit(&[0x05]);
+                code.imm(delta);
+            }
+        }
+        plan.write(code, reg(rn), Ax);
+    }
+    if rd == 15 {
+        code.dispatch();
+    }
+    true
+}
+
+fn access(code: &mut Code, plan: &Plan, backend: Backend, rd: usize, store: bool, byte: bool) {
+    sized_access(
+        code,
+        plan,
+        backend,
+        rd,
+        store,
+        if byte { Size::Byte } else { Size::Word },
+    );
+}
+
+// ECX holds the guest address. R8 is the third Win64 refill argument on
+// both the shadow fault and TLB paths. Pass the value before any spill.
+fn sized_access(
+    code: &mut Code,
+    plan: &Plan,
+    backend: Backend,
+    rd: usize,
+    store: bool,
+    size: Size,
+) {
+    let width = match size {
+        Size::Word => 4,
+        Size::Half | Size::SignedHalf => 2,
+        _ => 1,
+    };
+    if plan.managed() {
+        if store {
+            plan.read(code, Ax, reg(rd));
+            code.emit(&[
+                0x41, 0x89, 0xc0, 0x49, 0xc1, 0xe0, 32, 0x49, 0x83, 0xc8, width,
+            ]);
+        } else {
+            code.emit(&[0x41, 0xb8]);
+            code.imm(width.into());
+        }
+    }
+    if width == 4 {
         plan.address32(code, backend, store);
+    } else {
+        if width == 2 {
+            plan.aligned(code, 1);
+        }
+        plan.byte_address(code, backend, store);
     }
     if store {
         plan.read(code, Ax, reg(rd));
     }
-    // Supervisor shadow faults can replace the zero-extended guest
-    // address in RCX with a checked high pointer for this access alone.
     if backend.is_shadow() && !plan.managed() {
         code.emit(&[0x67]);
     }
-    match (store, byte) {
-        (true, true) => code.emit(&[0x88, 0x01]),
-        (false, true) => code.emit(&[0x0f, 0xb6, 0x01]),
-        (true, false) => code.emit(&[0x89, 0x01]),
-        (false, false) => code.emit(&[0x8b, 0x01]),
+    match (store, size) {
+        (true, Size::Byte) => code.emit(&[0x88, 0x01]),
+        (true, Size::Half) => code.emit(&[0x66, 0x89, 0x01]),
+        (true, Size::Word) => code.emit(&[0x89, 0x01]),
+        (true, _) => unreachable!(),
+        (false, Size::Byte) => code.emit(&[0x0f, 0xb6, 0x01]),
+        (false, Size::SignedByte) => code.emit(&[0x0f, 0xbe, 0x01]),
+        (false, Size::Half) => code.emit(&[0x0f, 0xb7, 0x01]),
+        (false, Size::SignedHalf) => code.emit(&[0x0f, 0xbf, 0x01]),
+        (false, Size::Word) => code.emit(&[0x8b, 0x01]),
     }
     if !store && rd != 15 {
         plan.write(code, reg(rd), Ax);
@@ -264,6 +481,7 @@ struct Multiple {
     up: bool,
     before: bool,
     writeback: bool,
+    exception_return: Option<u32>,
 }
 
 impl Multiple {
@@ -275,6 +493,7 @@ impl Multiple {
             up: pop,
             before: !pop,
             writeback: true,
+            exception_return: None,
         }
     }
 }
@@ -287,16 +506,35 @@ fn multiple(code: &mut Code, plan: &Plan, backend: Backend, key: u32, op: Multip
         up,
         before,
         writeback,
+        exception_return,
     } = op;
     let in_list = list & (1 << rn) != 0;
     if rn == 15
         || list == 0
-        || (list & 0x8000 != 0 && (!load || list & 0x4000 != 0))
+        || (list & 0x8000 != 0 && (!load || (list & 0x4000 != 0 && exception_return.is_none())))
         || (writeback && in_list && (load || list.trailing_zeros() as usize != rn))
     {
         return false;
     }
     plan.key32(code, key);
+    if exception_return.is_some() {
+        // User and System have no SPSR. Reject before touching any registers.
+        plan.read(
+            code,
+            Ax,
+            Field {
+                offset: offset_of!(Context, sys.control),
+                width: Width::W32,
+            },
+        );
+        code.emit(&[0x83, 0xe0, 31, 0x3c, 0x10]);
+        let user = code.jcc(4);
+        code.emit(&[0x3c, 0x1f]);
+        let valid = code.jcc(5);
+        code.patch(user);
+        fault(code, plan, key, INSTRUCTION_FAULT);
+        code.patch(valid);
+    }
     let size = 4 * list.count_ones() as i8;
     let mut offset = match (up, before) {
         (true, false) => 0,
@@ -335,7 +573,18 @@ fn multiple(code: &mut Code, plan: &Plan, backend: Backend, key: u32, op: Multip
             access(code, plan, backend, rd, !load, false);
         }
         if rd == 15 {
-            exchange(code, plan);
+            if exception_return.is_some() {
+                plan.write(
+                    code,
+                    Field {
+                        offset: offset_of!(Context, return_pc),
+                        width: Width::W32,
+                    },
+                    Ax,
+                );
+            } else {
+                exchange(code, plan);
+            }
         }
         offset += 4;
     }
@@ -348,7 +597,10 @@ fn multiple(code: &mut Code, plan: &Plan, backend: Backend, key: u32, op: Multip
         code.emit(&[0x83, 0xc0, (if up { size } else { -size }) as u8]);
         plan.write(code, reg(rn), Ax);
     }
-    if list & 0x8000 != 0 {
+    if let Some(word) = exception_return {
+        // Only the status restore and bank switch require synchronization.
+        plan.instruction(code, word);
+    } else if list & 0x8000 != 0 {
         code.dispatch();
     }
     true
@@ -386,6 +638,13 @@ pub(super) fn block(
                 code.dispatch();
                 true
             }
+            _ if cond == 15
+                && w & 0x0d70_f000 == 0x0550_f000
+                && (w & (1 << 25) == 0 || w & 16 == 0) =>
+            {
+                end = false;
+                true // PLD is a non-faulting hint
+            }
             _ if cond == 15 => false,
             _ if plan.managed() && crate::arm_system::system_instruction(w) => {
                 plan.key32(&mut code, pc);
@@ -397,6 +656,8 @@ pub(super) fn block(
                 code.stop(BREAK);
                 true
             }
+            // Pretranslated benchmark traces have fixed control flow.
+            _ if trace && w >> 26 <= 1 && (w >> 12 & 15 == 15 || w >> 16 & 15 == 15) => false,
             _ if w >> 25 == 5 => {
                 if w & (1 << 24) != 0 {
                     link(&mut code, plan, next);
@@ -410,7 +671,10 @@ pub(super) fn block(
                 branch_register(&mut code, plan, pc, (w & 15) as usize, w & 0x20 != 0);
                 true
             }
-            _ if !trace && w >> 25 == 4 && w & (1 << 22) == 0 => {
+            _ if !trace
+                && w >> 25 == 4
+                && (w & (1 << 22) == 0 || plan.managed() && w & 0x0010_8000 == 0x0010_8000) =>
+            {
                 end = w & 0x8000 != 0;
                 let op = Multiple {
                     rn: (w >> 16 & 15) as usize,
@@ -419,6 +683,7 @@ pub(super) fn block(
                     up: w & (1 << 23) != 0,
                     before: w & (1 << 24) != 0,
                     writeback: w & (1 << 21) != 0,
+                    exception_return: (w & (1 << 22) != 0).then_some(w),
                 };
                 multiple(&mut code, plan, backend, pc, op)
             }
@@ -430,16 +695,36 @@ pub(super) fn block(
                 code.stop(RESULT); // host validates the immediate and r7 after sync
                 true
             }
+            _ if w & 0x0fff_0ff0 == 0x016f_0f10 && w & 15 != 15 && w >> 12 & 15 != 15 => {
+                end = false;
+                plan.read(&mut code, Ax, reg((w & 15) as usize));
+                code.emit(&[0x0f, 0xbd, 0xc0]); // bsr eax,eax
+                let nonzero = code.jcc(5);
+                code.emit(&[0xb8]);
+                code.imm(63);
+                code.patch(nonzero);
+                code.emit(&[0x83, 0xf0, 31]);
+                plan.write(&mut code, reg((w >> 12 & 15) as usize), Ax);
+                true
+            }
+            _ if w & 0x0fc0_00f0 == 0x90 || w & 0x0f80_00f0 == 0x0080_0090 => {
+                end = false;
+                multiply(&mut code, plan, w)
+            }
+            _ if w & 0x0e00_0090 == 0x90 && w & 0x60 != 0 => {
+                end = false;
+                transfer(&mut code, plan, backend, pc, w)
+            }
             _ if !trace && w & 0x0f90_0000 == 0x0100_0000 => {
                 end = false;
                 dsp::emit(&mut code, plan, w)
             }
             _ if w >> 26 == 0 => {
-                end = false;
-                alu(&mut code, plan, w)
+                end = w >> 12 & 15 == 15;
+                alu(&mut code, plan, pc, w)
             }
             _ if w >> 26 == 1 => {
-                end = false;
+                end = w >> 12 & 15 == 15;
                 transfer(&mut code, plan, backend, pc, w)
             }
             _ => false,

@@ -39,7 +39,7 @@ pub fn call(cpu: &mut Cpu, ram: &mut [u8], console: &mut Console) -> Action {
     let (error, value) = match (eid, fid) {
         (BASE, 0) => (0, 2 << 24),
         (BASE, 1) => (0, 0x4d49_5341), // private implementation ID
-        (BASE, 2) => (0, 0x0000_0600),
+        (BASE, 2) => (0, 0x0000_0601),
         (BASE, 3) => (0, u32::from(matches!(a0, BASE | TIME | DBCN | SRST))),
         (BASE, 4..=6) => (0, 0),
         (TIME, 0) => {

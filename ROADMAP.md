@@ -1,7 +1,8 @@
 # Misa roadmap
 
 Misa boots a single-hart RV32 Linux system from a writable ext2 disk
-and runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
+and [ARM Linux](README.md#boot-arm-linux) through the first handled
+timer interrupt. It runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
 and [ARM supervisors](README.md#arm-supervisor-guest-contract).
 The [ARMv5TE plan](#armv5te-guest-support) works toward a persistent Linux shell.
 The [RV32 measurements](benchmarks/v0.4.1/report.md) compare Linux boot,
@@ -213,6 +214,34 @@ walker](src/arm/reference/supervisor.rs) using memory-backed registers and
 r0–r7 pinned. All 150 release tests and 300 quick ARM benchmark trials
 passed. Rebuilding the five ARM ELFs with Rust 1.100.1 reproduced identical bytes.
 
+## v0.6.1 — Reach the ARM Linux console (complete)
+
+Run `.\linux\build.ps1 -Arch arm` and `.\linux\smoke.ps1 -Arch arm`.
+The [ARM Linux runner](README.md#boot-arm-linux) boots Linux 6.12.123
+on a [Versatile/PB subset](src/arm_system/board.rs) with 128 MiB of RAM.
+The [translator](src/arm/jit.rs) emits x64 directly for the new integer,
+shift, multiply and transfer instructions. The partition handles CP15,
+device accesses and IRQ delivery.
+
+Two boots per backend produced identical serial logs. Each printed the
+kernel banner, fetched `__mmap_switched` at virtual `0xc021d2e0` from
+physical `0x0021d2e0` and took IRQ 4 at tick 1,043,114. Linux cleared
+the SP804 at PC `0xc01799f0` in `sp804_timer_interrupt`. All four runs
+completed 1,043,171 blocks and 4,934 device accesses with no synchronous
+exceptions.
+
+| Backend | Translations | WHP returns | Code cache flushes |
+| --- | ---: | ---: | ---: |
+| Shadow | 18,058 | 18,069 | 3 |
+| TLB256 | 20,593 | 20,604 | 7 |
+
+Rebuilding reproduced the same kernel, symbol map and configuration.
+The [integer tests](src/arm/program/tests/integer.rs) compared single-step
+and cached execution with the interpreter. The [platform tests](src/arm/program/linux/tests.rs)
+checked uncached MMIO, masking, rearming and exception return.
+All 159 release tests, 300 quick ARM benchmark trials, five ARM ELF
+examples and the RV32 Linux smoke suite passed.
+
 ## ARMv5TE guest support
 
 The milestones below are proposed. Keep register placement, helper calls,
@@ -233,17 +262,14 @@ spills on unseen inputs with identical guest results. Use the compiled
 ELF workloads to check whether the trace results generalize before
 choosing a default. Guest bring-up can proceed independently.
 
-### Next — Boot ARM Linux
+### Next — Reach an ARM Linux shell
 
-Select a board supported by the target kernel. Follow the [ARM Linux boot
-protocol](https://docs.kernel.org/arch/arm/booting.html) and model its
-serial port, interrupt controller and timer. Build a reproducible ARM
-kernel and static BusyBox initramfs. Reuse the existing block device
-and disk tests with a separate ARM root filesystem.
+Build a static BusyBox initramfs and add interactive PL011 input.
+Reach the shell, start a child process, verify a file digest, exercise
+timed sleep and shut down on both backends.
 
-1. **Console.** Capture the kernel banner, a translated kernel fetch
-   and a delivered timer interrupt.
-2. **Shell.** Reach BusyBox, start a child process, verify a file
-   digest, exercise timed sleep and shut down on both backends.
-3. **Persistence.** Reboot with a writable disk, verify that a saved
-   file survives and a RAM-only file disappears, then check clean shutdown.
+### Boot a persistent ARM Linux system
+
+Reuse the existing block device and disk tests with a separate ARM root
+filesystem. Reboot with a writable disk, verify that a saved file survives
+and a RAM-only file disappears, then check clean shutdown.

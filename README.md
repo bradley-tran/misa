@@ -5,7 +5,8 @@ translation and Windows Hypervisor Platform (WHP). The long-term goal is to run
 non-native Linux distributions on Windows.
 
 Misa boots [RV32 Linux into a persistent BusyBox shell](#boot-linux) and
-runs freestanding RV32IMA and [ARMv5TE](#run-an-arm-program) programs.
+[ARM Linux through the first handled timer interrupt](#boot-arm-linux).
+It also runs freestanding RV32IMA and [ARMv5TE](#run-an-arm-program) programs.
 ARM programs can mix ARM and Thumb functions and use ARMv5TE DSP arithmetic.
 `misa run` and [`misa run-s`](#run-a-supervisor-program) detect the architecture
 from the ELF header. Supervisor programs on [RV32](#supervisor-guest-contract)
@@ -33,6 +34,9 @@ the Rust `x86_64-pc-windows-msvc` toolchain and MSVC build tools. Cargo builds
 and embeds the runtime using `rustc` and the toolchain's `rust-lld`.
 
 ## Boot Linux
+
+The default architecture is RV32. For the Versatile/PB timer check, see
+[Boot ARM Linux](#boot-arm-linux).
 
 From the repository root in PowerShell, build the kernel and pristine root
 filesystem, then start a shell. The [build](linux/build.ps1) needs
@@ -229,6 +233,69 @@ Compare both image digests before and after.
   Otherwise an enabled timer can advance time to its next finite deadline.
   Diagnostics count skipped idle ticks separately.
 
+## Boot ARM Linux
+
+Build the ARM kernel with Docker Buildx, then run the timer check on
+shadow paging and TLB256. The [smoke test](linux/smoke.ps1) verifies
+the image digest and runs two fresh boots per backend.
+
+```powershell
+.\linux\build.ps1 -Arch arm
+cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --timer --backend all
+.\linux\smoke.ps1 -Arch arm
+```
+
+Expect the Linux 6.12.123 banner, the SP804 clocksource line and
+`ARM Linux timer acknowledged at 0xc01799f0` on each backend. The
+[runner](src/arm/program/linux.rs) stops at the first block boundary
+after Linux clears the delivered interrupt. The ARM command requires
+`--timer` and 128 MiB. The default backend is `shadow`. This release
+has serial output only and boots without a filesystem.
+
+Each attempt has a 120-second timeout. Inspect `serial.log` and
+`status.txt` in `target/misa-linux/arm/<backend>/`. The status records
+the first translated kernel fetch, CPU and CP15 state, first fault,
+timer delivery and acknowledgement PCs, MMIO and translation counts.
+The smoke script archives each attempt under `target/misa-linux/arm/smoke/`.
+
+The [build](linux/Dockerfile) pins Linux 6.12.123 and GCC 14.2.0
+for `arm-linux-gnueabi`. It builds the [ARM kernel configuration](linux/arm.config)
+without patches or an initramfs. Find `Image`, `System.map`, `kernel.config`
+and `SHA256SUMS` in `target/misa-linux/arm/`. Recompile with
+`.\linux\build.ps1 -Arch arm -Rebuild` and compare the digests.
+The RV32 build outputs and managed disk remain separate.
+
+### ARM Linux platform
+
+The loader follows the [ARM boot protocol](https://docs.kernel.org/6.12/arch/arm/booting.html).
+Supply the raw little-endian ARM Image produced above. The loader checks
+its size and first two instructions. It starts one ARM926EJ-S in ARM state
+at `0x00008000` with `CPSR = 0xd3`, the MMU and caches off, `r0 = 0`,
+`r1 = 0xffffffff` and `r2 = 0x07e00000` pointing to a generated device tree.
+The kernel command line is `earlycon=pl011,0x101f1000 console=ttyAMA0,115200 loglevel=8`.
+
+The [board model](src/arm_system/board.rs) implements the boot-time subset
+of [Versatile/PB](https://github.com/gregkh/linux/blob/v6.12.123/arch/arm/boot/dts/arm/versatile-pb.dts).
+It checks the guest's access permissions before each device operation.
+Neither backend caches device pages. Fetches and page table walks require RAM.
+
+| Device | Physical base | Boot behavior |
+| --- | --- | --- |
+| System registers | `0x10000000` | Board identification |
+| PL190 VIC | `0x10140000` | IRQ status, masking and routing |
+| System controller | `0x101e0000` | Timer clock selection |
+| Dual SP804 | `0x101e2000` | Clock events on IRQ 4 and a free-running clocksource |
+| PL011 UART0 | `0x101f1000` | Polled output and transmit status |
+
+One executed block advances virtual time by one microsecond, including
+cache hits. Translation misses and host returns consume no ticks. Between
+blocks the dispatcher checks the VIC and CPSR.I. IRQ entry saves CPSR,
+banks LR as the interrupted PC plus four and selects vector offset `0x18`.
+Linux switches back to SVC and masks IRQ 4 before its
+[SP804 handler](https://github.com/gregkh/linux/blob/v6.12.123/drivers/clocksource/timer-sp804.c#L137-L147)
+writes `0x101e200c`. The check requires this write for a delivered timer
+event, the banner and a non-identity kernel fetch with the MMU enabled.
+
 ## Run a program with fixed mappings
 
 For RV32, run the bundled checksum on all four backends.
@@ -338,8 +405,10 @@ The [translator](src/arm/jit.rs) supports this ARM-state integer subset.
 | Operation | Supported forms |
 | --- | --- |
 | Conditions | All ordinary conditions from EQ through AL, with NZCV updates |
-| Data processing | `AND`, `EOR`, `SUB`, `ADD`, `TST`, `CMP`, `ORR`, `MOV`, `BIC`, `MVN` on r0–r14. Rotated immediates, immediate shifts (`LSL`, `LSR`, `ASR`, `ROR`) and `RRX` |
-| Transfers | `LDR`, `STR`, `LDRB`, `STRB` with signed immediate offsets, pre/post indexing or unshifted register offsets without writeback. PC-relative literal loads read PC + 8 |
+| Data processing | `AND`, `EOR`, `SUB`, `RSB`, `ADD`, `ADC`, `SBC`, `RSC`, `TST`, `TEQ`, `CMP`, `CMN`, `ORR`, `MOV`, `BIC`, `MVN`. Rotated immediates, immediate and register shifts, `RRX` and PC-relative arithmetic |
+| Integer operations | `CLZ`, `MUL`, `MLA`, `UMULL`, `UMLAL`, `SMULL`, `SMLAL` |
+| Transfers | `LDR`, `STR`, `LDRB`, `STRB` with immediate or shifted register offsets, pre/post indexing and optional writeback. PC-relative operands use PC + 8 |
+| Extra transfers | `LDRH`, `STRH`, `LDRSB`, `LDRSH`, `LDRD`, `STRD` with immediate or unshifted register offsets. Halfwords require two-byte alignment and doublewords require eight-byte alignment and an even register pair. `PLD` is a hint |
 | Multiple transfers | `LDM` and `STM` with increment or decrement before or after (`IA`, `IB`, `DA`, `DB`), optional writeback and base r0–r14 |
 | DSP | `QADD`, `QSUB`, `QDADD`, `QDSUB`, `SMULxy`, `SMLAxy`, `SMLALxy`, `SMULWy` and `SMLAWy` |
 | Stack | `STMDB sp!`, `LDMIA sp!`, single-register saves and restores, including `LDR pc,[sp],#4` |
@@ -481,7 +550,9 @@ The supervisor profile adds synchronous exceptions and an MMU to the
 - The [CPU model](src/arm_system.rs) implements User, System, SVC, Abort,
   Undefined, IRQ and FIQ banks. ARM-state `MRS` and `MSR` access CPSR and
   the current exception mode's SPSR. User writes affect NZCVQ only.
-  IRQ and FIQ delivery, Jazelle and board devices are outside this profile.
+  `LDM` with PC and the `^` suffix restores CPSR from SPSR after loading
+  the registers. Board devices and IRQ delivery are specific to
+  [ARM Linux](#arm-linux-platform). FIQ delivery and Jazelle are unsupported.
 
 Handlers enter ARM state with IRQ masked. They save the previous CPSR in
 SPSR and return with the saved flags, mode and instruction set. Vector
@@ -507,11 +578,11 @@ Unsupported operations enter the Undefined vector.
 
 | CP15 register | Supported operation |
 | --- | --- |
-| c0 | Read CPU ID `0x41069265` |
-| c1 | Control MMU enable, S/R protection and high vectors. A stays set |
+| c0 | Read CPU ID `0x41069265` and cache type `0x01dd20d2` |
+| c1 | Control MMU enable, S/R protection and high vectors. I and C read back their written values. A stays set |
 | c2, c3 | Set the 16 KiB-aligned translation table base and domain access control |
 | c5, c6 | Read/write data and instruction fault status (c5, `opc2 = 0` or `1`) and data fault address (c6). Prefetch aborts leave c6 unchanged |
-| c7 | Invalidate instructions with `c7,c5,0` or `c7,c5,1`, invalidate both caches with `c7,c7,0`, drain writes with `c7,c10,4` |
+| c7 | Invalidate instructions with `c7,c5,0` or `c7,c5,1`, invalidate both caches with `c7,c7,0`, drain writes with `c7,c10,4`. Data cache maintenance completes immediately on coherent RAM. Test-and-clean reads to NZCV set Z |
 | c8 | Invalidate the TLB with CRm c5, c6 or c7 and `opc2 = 0` (all) or `1` (by address) |
 
 The [walker](src/arm_system/mmu.rs) supports 1 MiB sections, coarse and
@@ -720,7 +791,7 @@ Demos and external programs have a 100,000-block limit. Each failed fetch
 also consumes one block, bounding faults in the handler itself. Benchmarks
 derive a checked block budget from their loop counts.
 
-Only the Linux profile enables SBI, supervisor timer and external interrupts,
+Only the RV32 Linux profile enables SBI, supervisor timer and external interrupts,
 and the optional virtio disk. Compressed instructions, M-mode, networking,
 multiple disks and multiple harts remain outside this release.
 
@@ -765,3 +836,9 @@ They exercise permission revocation, discontiguous tiny pages, nested
 exceptions, Thumb retries, high vectors and failed handler fetches.
 Cached runs check that each WHP return corresponds to a translation
 request or the final result.
+
+The [ARM integer cases](src/arm/program/tests/integer.rs) cover carry,
+register shift boundaries, multiplication, signed loads, scaled offsets
+and PC writes. The [ARM Linux tests](src/arm/program/linux/tests.rs)
+exercise translated device accesses, IRQ masking, delivery inside cached
+loops, bank restoration, rearming and interrupt acknowledgement.

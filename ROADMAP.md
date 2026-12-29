@@ -1,8 +1,8 @@
 # Misa roadmap
 
 Misa boots a single-hart RV32 Linux system from a writable ext2 disk
-and [ARM Linux](README.md#boot-arm-linux) through the first handled
-timer interrupt. It runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
+and [ARM Linux](README.md#boot-arm-linux) into a RAM-only BusyBox shell.
+It runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
 and [ARM supervisors](README.md#arm-supervisor-guest-contract).
 The [ARMv5TE plan](#armv5te-guest-support) works toward a persistent Linux shell.
 The [RV32 measurements](benchmarks/v0.4.1/report.md) compare Linux boot,
@@ -242,6 +242,34 @@ checked uncached MMIO, masking, rearming and exception return.
 All 159 release tests, 300 quick ARM benchmark trials, five ARM ELF
 examples and the RV32 Linux smoke suite passed.
 
+## v0.6.2 — Reach an interactive ARM Linux shell (complete)
+
+Run `.\linux\build.ps1 -Arch arm`, then
+`cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm`.
+The [ARM kernel](linux/arm.config) embeds a static ARMv5TE BusyBox and
+starts ash on `ttyAMA0`. The [PL011](src/arm_system/board.rs) delivers
+input on IRQ 12. Type `exit` or `poweroff` to shut down. Files live in RAM.
+
+The [release checks](linux/smoke.ps1) ran two timer boots and two shell
+sessions on each backend. The four shell transcripts matched byte for byte.
+Each started ash as PID 22, ran a child as PID 23, verified the SHA-256
+digest of `abc` and powered off through `0x100001fc`. With 32-bit time
+syscalls enabled, `sleep 1` spanned 1,106,176 guest ticks and 111 timer
+interrupts. Each session executed 6,181,597 blocks and skipped 2,940,917
+idle ticks. Neither backend encountered an undefined instruction.
+
+| Backend | Translations | WHP returns | Code cache flushes |
+| --- | ---: | ---: | ---: |
+| Shadow | 1,396,473 | 1,396,629 | 298 |
+| TLB256 | 1,415,167 | 1,415,323 | 556 |
+
+Rebuilding reproduced all seven artifact digests. The [supervisor tests](src/arm/program/tests/supervisor.rs)
+checked User-bank transfers, unprivileged accesses and swaps against
+the interpreter. The [platform tests](src/arm/program/linux/tests.rs)
+covered FIFO backpressure, simultaneous interrupts, idle wakeup and
+poweroff. All 169 release tests, 300 quick ARM benchmark trials, five
+ARM ELF examples and the RV32 Linux smoke suite passed.
+
 ## ARMv5TE guest support
 
 The milestones below are proposed. Keep register placement, helper calls,
@@ -262,13 +290,7 @@ spills on unseen inputs with identical guest results. Use the compiled
 ELF workloads to check whether the trace results generalize before
 choosing a default. Guest bring-up can proceed independently.
 
-### Next — Reach an ARM Linux shell
-
-Build a static BusyBox initramfs and add interactive PL011 input.
-Reach the shell, start a child process, verify a file digest, exercise
-timed sleep and shut down on both backends.
-
-### Boot a persistent ARM Linux system
+### Next — Boot a persistent ARM Linux system
 
 Reuse the existing block device and disk tests with a separate ARM root
 filesystem. Reboot with a writable disk, verify that a saved file survives

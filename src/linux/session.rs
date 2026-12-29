@@ -1,6 +1,53 @@
 //! Drive the same interactive ash prompt used by a human. Treat the serial
-//! stream as bytes: DBCN may split any line or combine several in one write.
-use super::{Cpu, Mode, TIMEBASE, sbi::Console};
+//! stream as bytes: either transport may split lines or combine writes.
+use super::{Cpu, Mode, TIMEBASE};
+use std::collections::VecDeque;
+
+#[derive(Default)]
+pub struct Console {
+    pub(super) input: VecDeque<u8>,
+    pub output: Vec<u8>,
+}
+
+impl Console {
+    pub fn enqueue(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() > 4096 - self.input.len() {
+            return Err("console input queue full".into());
+        }
+        self.input.extend(bytes);
+        Ok(())
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+    pub fn feed(&mut self, mut accept: impl FnMut(u8) -> bool) -> bool {
+        while let Some(&byte) = self.input.front() {
+            if !accept(byte) {
+                return true;
+            }
+            self.input.pop_front();
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Sample {
+    pub console: &'static str,
+    pub timebase: u32,
+    pub ticks: u64,
+    pub timer_irqs: u64,
+}
+
+impl From<&Cpu> for Sample {
+    fn from(cpu: &Cpu) -> Self {
+        Self {
+            console: "hvc0",
+            timebase: TIMEBASE,
+            ticks: cpu.time,
+            timer_irqs: cpu.timer_interrupts,
+        }
+    }
+}
 
 const PROMPT: &[u8] = b"misa# ";
 const CHILD: &[u8] = b"echo shell=$$ && /bin/sh -c 'echo child=$$' && echo child-ok\r";
@@ -40,19 +87,24 @@ pub struct Session {
     pub sleep_ticks: u64,
     pub sleep_irqs: u64,
     line: Vec<u8>,
-    hvc: bool,
+    enabled: bool,
     passed: bool,
     digest: bool,
     sleeping: Option<(u64, u64)>,
 }
 
 impl Session {
-    pub fn observe(&mut self, mode: Mode, console: &mut Console, cpu: &Cpu) -> Result<(), String> {
+    pub fn observe(
+        &mut self,
+        mode: Mode,
+        console: &mut Console,
+        sample: Sample,
+    ) -> Result<(), String> {
         for i in 0..console.output.len() {
             let byte = console.output[i];
             if byte == b'\n' {
                 let mut line = std::mem::take(&mut self.line);
-                self.response(&String::from_utf8_lossy(&line), cpu)?;
+                self.response(&String::from_utf8_lossy(&line), sample)?;
                 line.clear();
                 self.line = line;
             } else if byte != b'\r' && self.line.len() < 4096 {
@@ -65,20 +117,20 @@ impl Session {
         Ok(())
     }
 
-    fn response(&mut self, line: &str, cpu: &Cpu) -> Result<(), String> {
-        if line.contains("Kernel panic - not syncing:") {
+    fn response(&mut self, line: &str, sample: Sample) -> Result<(), String> {
+        if line.starts_with("Kernel panic - not syncing:") {
             return Err("Linux kernel panic".into());
         }
         match self.stage {
             Stage::Boot => {
-                self.hvc |= line.contains("console [hvc0] enabled");
+                self.enabled |= line.contains(&format!("console [{}] enabled", sample.console));
                 self.root |= line == "MISA root vda ext2 rw";
                 if line == "MISA init pid=1" {
                     if self.root != self.disk {
                         return Err("unexpected Linux root filesystem".into());
                     }
-                    if !self.hvc {
-                        return Err("init started without hvc0 console".into());
+                    if !self.enabled {
+                        return Err(format!("init started without {} console", sample.console));
                     }
                     self.stage = Stage::Prompt;
                 }
@@ -129,13 +181,13 @@ impl Session {
                 }
             }
             Stage::Sleep if line == "sleeping" => {
-                self.sleeping = Some((cpu.time, cpu.timer_interrupts));
+                self.sleeping = Some((sample.ticks, sample.timer_irqs));
             }
             Stage::Sleep if line == "awake" => {
                 if let Some((start, irqs)) = self.sleeping.take() {
-                    self.sleep_ticks = cpu.time.wrapping_sub(start);
-                    self.sleep_irqs = cpu.timer_interrupts - irqs;
-                    self.passed = self.sleep_ticks >= TIMEBASE.into() && self.sleep_irqs > 0;
+                    self.sleep_ticks = sample.ticks.wrapping_sub(start);
+                    self.sleep_irqs = sample.timer_irqs.wrapping_sub(irqs);
+                    self.passed = self.sleep_ticks >= sample.timebase.into() && self.sleep_irqs > 0;
                 }
             }
             _ => {}
@@ -213,7 +265,7 @@ mod tests {
         for chunk in text.as_bytes().chunks(3) {
             console.output.clear();
             console.output.extend_from_slice(chunk);
-            s.observe(mode, &mut console, cpu)?;
+            s.observe(mode, &mut console, cpu.into())?;
         }
         Ok(())
     }
@@ -236,7 +288,7 @@ mod tests {
             assert!(s.shutdown().is_err());
             for byte in response.bytes() {
                 console.output = vec![byte];
-                s.observe(Mode::Smoke, &mut console, &cpu).unwrap();
+                s.observe(Mode::Smoke, &mut console, (&cpu).into()).unwrap();
             }
             // Observe queued commands over the actual guest read interface.
             let mut ram = [0; 128];
@@ -335,6 +387,37 @@ mod tests {
             &cpu,
         )
         .unwrap();
+        s.shutdown().unwrap();
+    }
+
+    #[test]
+    fn arm_console_and_sleep_use_the_arm_timebase() {
+        let mut s = Session::default();
+        let mut sample = Sample {
+            console: "ttyAMA0",
+            timebase: 1_000_000,
+            ticks: 100,
+            timer_irqs: 5,
+        };
+        let mut console = Console {
+            output: START.as_bytes().to_vec(),
+            ..Default::default()
+        };
+        assert!(s.observe(Mode::Smoke, &mut console, sample).is_err());
+        let mut s = Session::default();
+        for byte in START.replace("hvc0", "ttyAMA0").bytes() {
+            console.output = vec![byte];
+            s.observe(Mode::Smoke, &mut console, sample).unwrap();
+        }
+        assert_eq!(s.stage, Stage::Child);
+        assert!(s.shutdown().is_err());
+        s.stage = Stage::Sleep;
+        s.response("sleeping", sample).unwrap();
+        sample.ticks += 1_000_000;
+        sample.timer_irqs += 1;
+        s.response("awake", sample).unwrap();
+        s.prompt(Mode::Smoke, &mut console).unwrap();
+        assert_eq!(s.stage, Stage::Poweroff);
         s.shutdown().unwrap();
     }
 

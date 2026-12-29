@@ -20,6 +20,16 @@ pub fn walk(ram: &[u32], sys: &System, va: u32, write: bool) -> Result<Mapping, 
 // Data refills may route an authorized physical address to a device.
 // Table reads, instruction fetches and cache probes always require RAM.
 pub fn translate(ram: &[u32], sys: &System, va: u32, write: bool) -> Result<Mapping, u32> {
+    translate_as(ram, sys, va, write, false)
+}
+
+pub fn translate_as(
+    ram: &[u32],
+    sys: &System,
+    va: u32,
+    write: bool,
+    force_user: bool,
+) -> Result<Mapping, u32> {
     let cp = &sys.cp;
     let (physical, writable) = if cp.c1 & 1 == 0 {
         (va, true)
@@ -48,7 +58,7 @@ pub fn translate(ram: &[u32], sys: &System, va: u32, write: bool) -> Result<Mapp
                 (second & !mask | va & mask, second >> (4 + 2 * part), 2)
             }
         };
-        let privileged = sys.mode() != USR;
+        let privileged = !force_user && sys.mode() != USR;
         let (can_read, can_write) = match cp.domains >> (domain * 2) & 3 {
             3 => (true, true),
             1 => match ap & 3 {

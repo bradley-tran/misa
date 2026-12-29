@@ -5,7 +5,7 @@ translation and Windows Hypervisor Platform (WHP). The long-term goal is to run
 non-native Linux distributions on Windows.
 
 Misa boots [RV32 Linux into a persistent BusyBox shell](#boot-linux) and
-[ARM Linux through the first handled timer interrupt](#boot-arm-linux).
+[ARM Linux into a RAM-only BusyBox shell](#boot-arm-linux).
 It also runs freestanding RV32IMA and [ARMv5TE](#run-an-arm-program) programs.
 ARM programs can mix ARM and Thumb functions and use ARMv5TE DSP arithmetic.
 `misa run` and [`misa run-s`](#run-a-supervisor-program) detect the architecture
@@ -35,7 +35,7 @@ and embeds the runtime using `rustc` and the toolchain's `rust-lld`.
 
 ## Boot Linux
 
-The default architecture is RV32. For the Versatile/PB timer check, see
+The default architecture is RV32. For the Versatile/PB shell, see
 [Boot ARM Linux](#boot-arm-linux).
 
 From the repository root in PowerShell, build the kernel and pristine root
@@ -235,35 +235,55 @@ Compare both image digests before and after.
 
 ## Boot ARM Linux
 
-Build the ARM kernel with Docker Buildx, then run the timer check on
-shadow paging and TLB256. The [smoke test](linux/smoke.ps1) verifies
-the image digest and runs two fresh boots per backend.
+**Rebuild the ARM image when upgrading from v0.6.1.** Build the kernel and
+embedded BusyBox with Docker Buildx, then start the shell from a Windows
+console. The first build also compiles an ARM musl toolchain.
 
 ```powershell
 .\linux\build.ps1 -Arch arm
+cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm
+```
+
+At the `misa#` prompt, try `uname -a`, `ps`, or `echo hello >/tmp/note`.
+The shell runs as root on `ttyAMA0`. Arrow keys, Backspace and Ctrl+C
+work in ash. Type `exit` or `poweroff` to shut down. Use Ctrl+] to cancel
+a stuck guest. All files disappear on shutdown. ARM never opens a disk.
+
+ARM uses 128 MiB of RAM and defaults to shadow paging. Select
+`--backend tlb256` to use the software TLB. The default mode and `--shell`
+both open a live session. `--ram-only` is optional for shell and smoke runs.
+Use `--backend all` with either unattended mode.
+
+```powershell
 cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --timer --backend all
+cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --smoke --backend all
 .\linux\smoke.ps1 -Arch arm
 ```
 
-Expect the Linux 6.12.123 banner, the SP804 clocksource line and
-`ARM Linux timer acknowledged at 0xc01799f0` on each backend. The
-[runner](src/arm/program/linux.rs) stops at the first block boundary
-after Linux clears the delivered interrupt. The ARM command requires
-`--timer` and 128 MiB. The default backend is `shadow`. This release
-has serial output only and boots without a filesystem.
+The [timer check](src/arm/program/linux.rs) stops when the kernel clears
+its first delivered SP804 interrupt. The shell check continues past this
+point and waits for the full PL011 console, PID 1 and the prompt. It
+verifies distinct shell and child PIDs, the SHA-256 digest of `abc` in
+`/tmp/misa-test`, and at least one million guest ticks and one timer
+interrupt during `sleep 1`. It then requests poweroff through BusyBox init.
 
-Each attempt has a 120-second timeout. Inspect `serial.log` and
-`status.txt` in `target/misa-linux/arm/<backend>/`. The status records
-the first translated kernel fetch, CPU and CP15 state, first fault,
-timer delivery and acknowledgement PCs, MMIO and translation counts.
-The smoke script archives each attempt under `target/misa-linux/arm/smoke/`.
+The [release checks](linux/smoke.ps1) verify artifact digests, run the
+platform tests and repeat both unattended modes twice per backend.
+Inspect `serial.log` and `status.txt` under `target/misa-linux/arm/<backend>/`.
+The script archives each attempt under `target/misa-linux/arm/smoke/`.
+Status includes CPU and fault state, translations, timer and UART activity,
+idle ticks, session progress, PIDs and the poweroff event. Timer checks
+have 120 seconds. Automated sessions and live startup have 300 seconds.
+There is no time limit after the live prompt appears.
 
-The [build](linux/Dockerfile) pins Linux 6.12.123 and GCC 14.2.0
-for `arm-linux-gnueabi`. It builds the [ARM kernel configuration](linux/arm.config)
-without patches or an initramfs. Find `Image`, `System.map`, `kernel.config`
-and `SHA256SUMS` in `target/misa-linux/arm/`. Recompile with
-`.\linux\build.ps1 -Arch arm -Rebuild` and compare the digests.
-The RV32 build outputs and managed disk remain separate.
+The [build](linux/Dockerfile) pins Linux 6.12.123 and GCC 14.2.0 for
+`arm-linux-gnueabi`. [Buildroot 2025.02.21](linux/arm-buildroot.config)
+builds a static, little-endian ARMv5TE EABI5 BusyBox with software floating
+point. The [kernel](linux/arm.config) embeds the shared [initramfs](linux/initramfs.list)
+with an ARM [inittab](linux/arm-inittab). Find `Image`, `System.map`,
+BusyBox, its ELF report, resolved configurations and `SHA256SUMS` in
+`target/misa-linux/arm/`. Run `.\linux\build.ps1 -Arch arm -Rebuild`
+to regenerate the artifacts with cached toolchains and compare digests.
 
 ### ARM Linux platform
 
@@ -272,20 +292,24 @@ Supply the raw little-endian ARM Image produced above. The loader checks
 its size and first two instructions. It starts one ARM926EJ-S in ARM state
 at `0x00008000` with `CPSR = 0xd3`, the MMU and caches off, `r0 = 0`,
 `r1 = 0xffffffff` and `r2 = 0x07e00000` pointing to a generated device tree.
-The kernel command line is `earlycon=pl011,0x101f1000 console=ttyAMA0,115200 loglevel=8`.
+The kernel command line is `earlycon=pl011,0x101f1000 console=ttyAMA0,115200 loglevel=8 sysctl.kernel.printk=5 rdinit=/ram-init`.
+Early boot stays verbose so Misa can verify the timer and console messages.
+Before the shell starts, Linux limits console output to warnings and more
+severe kernel messages. Notices such as `random: crng init done` stay in
+the kernel log.
 
-The [board model](src/arm_system/board.rs) implements the boot-time subset
+The [board model](src/arm_system/board.rs) implements a subset
 of [Versatile/PB](https://github.com/gregkh/linux/blob/v6.12.123/arch/arm/boot/dts/arm/versatile-pb.dts).
 It checks the guest's access permissions before each device operation.
 Neither backend caches device pages. Fetches and page table walks require RAM.
 
 | Device | Physical base | Boot behavior |
 | --- | --- | --- |
-| System registers | `0x10000000` | Board identification |
+| System registers | `0x10000000` | Board identification and Misa poweroff register |
 | PL190 VIC | `0x10140000` | IRQ status, masking and routing |
 | System controller | `0x101e0000` | Timer clock selection |
 | Dual SP804 | `0x101e2000` | Clock events on IRQ 4 and a free-running clocksource |
-| PL011 UART0 | `0x101f1000` | Polled output and transmit status |
+| PL011 UART0 | `0x101f1000` | Early output, transmit status, receive FIFO and IRQ 12 |
 
 One executed block advances virtual time by one microsecond, including
 cache hits. Translation misses and host returns consume no ticks. Between
@@ -295,6 +319,22 @@ Linux switches back to SVC and masks IRQ 4 before its
 [SP804 handler](https://github.com/gregkh/linux/blob/v6.12.123/drivers/clocksource/timer-sp804.c#L137-L147)
 writes `0x101e200c`. The check requires this write for a delivered timer
 event, the banner and a non-identity kernel fetch with the MMU enabled.
+
+The [PL011 driver](https://github.com/gregkh/linux/blob/v6.12.123/drivers/tty/serial/amba-pl011.c)
+uses programmed I/O. Transmit bytes drain immediately. The host keeps
+excess input queued until the 16-byte FIFO has space. A receive threshold
+or a timeout of 32 bit periods signals input, so even a single keystroke
+can wake the guest. ARM926 wait-for-interrupt advances virtual time to
+the next enabled device deadline. A pending interrupt prevents this
+advance, and CPSR.I still controls exception delivery. Idle ticks are
+counted separately from executed blocks.
+
+The device tree connects the stock Linux
+[syscon-poweroff driver](https://github.com/gregkh/linux/blob/v6.12.123/drivers/power/reset/syscon-poweroff.c)
+to a Misa-specific register at `0x100001fc`. Linux reads zero and writes
+the word `1` after shutting down devices. The host requires this write
+to complete a shell session. Guest reboot and persistent ARM disks are
+outside this release.
 
 ## Run a program with fixed mappings
 
@@ -407,6 +447,7 @@ The [translator](src/arm/jit.rs) supports this ARM-state integer subset.
 | Conditions | All ordinary conditions from EQ through AL, with NZCV updates |
 | Data processing | `AND`, `EOR`, `SUB`, `RSB`, `ADD`, `ADC`, `SBC`, `RSC`, `TST`, `TEQ`, `CMP`, `CMN`, `ORR`, `MOV`, `BIC`, `MVN`. Rotated immediates, immediate and register shifts, `RRX` and PC-relative arithmetic |
 | Integer operations | `CLZ`, `MUL`, `MLA`, `UMULL`, `UMLAL`, `SMULL`, `SMLAL` |
+| Swap | `SWP` and `SWPB` exchange a register with writable RAM. Word swaps require alignment |
 | Transfers | `LDR`, `STR`, `LDRB`, `STRB` with immediate or shifted register offsets, pre/post indexing and optional writeback. PC-relative operands use PC + 8 |
 | Extra transfers | `LDRH`, `STRH`, `LDRSB`, `LDRSH`, `LDRD`, `STRD` with immediate or unshifted register offsets. Halfwords require two-byte alignment and doublewords require eight-byte alignment and an even register pair. `PLD` is a hint |
 | Multiple transfers | `LDM` and `STM` with increment or decrement before or after (`IA`, `IB`, `DA`, `DB`), optional writeback and base r0–r14 |
@@ -551,7 +592,10 @@ The supervisor profile adds synchronous exceptions and an MMU to the
   Undefined, IRQ and FIQ banks. ARM-state `MRS` and `MSR` access CPSR and
   the current exception mode's SPSR. User writes affect NZCVQ only.
   `LDM` with PC and the `^` suffix restores CPSR from SPSR after loading
-  the registers. Board devices and IRQ delivery are specific to
+  the registers. Without PC, `LDM^` and `STM^` transfer the User bank
+  without writeback. `LDRT`, `LDRBT`, `STRT` and `STRBT` check user
+  permissions even if a privileged mapping is cached. Board devices
+  and IRQ delivery are specific to
   [ARM Linux](#arm-linux-platform). FIQ delivery and Jazelle are unsupported.
 
 Handlers enter ARM state with IRQ masked. They save the previous CPSR in
@@ -582,7 +626,7 @@ Unsupported operations enter the Undefined vector.
 | c1 | Control MMU enable, S/R protection and high vectors. I and C read back their written values. A stays set |
 | c2, c3 | Set the 16 KiB-aligned translation table base and domain access control |
 | c5, c6 | Read/write data and instruction fault status (c5, `opc2 = 0` or `1`) and data fault address (c6). Prefetch aborts leave c6 unchanged |
-| c7 | Invalidate instructions with `c7,c5,0` or `c7,c5,1`, invalidate both caches with `c7,c7,0`, drain writes with `c7,c10,4`. Data cache maintenance completes immediately on coherent RAM. Test-and-clean reads to NZCV set Z |
+| c7 | Invalidate instructions with `c7,c5,0` or `c7,c5,1`, invalidate both caches with `c7,c7,0`, wait for interrupt with `c7,c0,4`, drain writes with `c7,c10,4`. Data cache maintenance completes immediately on coherent RAM. Test-and-clean reads to NZCV set Z |
 | c8 | Invalidate the TLB with CRm c5, c6 or c7 and `opc2 = 0` (all) or `1` (by address) |
 
 The [walker](src/arm_system/mmu.rs) supports 1 MiB sections, coarse and
@@ -841,4 +885,5 @@ The [ARM integer cases](src/arm/program/tests/integer.rs) cover carry,
 register shift boundaries, multiplication, signed loads, scaled offsets
 and PC writes. The [ARM Linux tests](src/arm/program/linux/tests.rs)
 exercise translated device accesses, IRQ masking, delivery inside cached
-loops, bank restoration, rearming and interrupt acknowledgement.
+loops, bank restoration, rearming, simultaneous timer and UART events,
+FIFO backpressure, idle wakeup and poweroff.

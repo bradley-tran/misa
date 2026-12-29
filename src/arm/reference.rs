@@ -195,6 +195,22 @@ impl Expected {
                 0 if word & 0x0fff_0ff0 == 0x016f_0f10 && rm != 15 && dest != 15 => {
                     self.cpu.r[dest] = self.cpu.r[rm].leading_zeros();
                 }
+                0 if matches!(word >> 20 & 255, 0x10 | 0x14) && word & 0xff0 == 0x90 => {
+                    if [src, dest, rm].contains(&15) || src == dest || src == rm {
+                        return Err(invalid);
+                    }
+                    let addr = self.cpu.r[src];
+                    let byte = word & 0x00400000 != 0;
+                    let at = self.checked_address(perms, addr, false, byte)?;
+                    let value = self.cpu.r[rm];
+                    self.cpu.r[dest] = if byte {
+                        std::mem::replace(&mut self.ram[at], value as u8).into()
+                    } else {
+                        let old = u32::from_le_bytes(self.ram[at..at + 4].try_into().unwrap());
+                        self.ram[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                        old
+                    };
+                }
                 0 if word & 0xf0 == 0x90 && matches!(word >> 20 & 255, 0..=3 | 8..=15) => {
                     self.product(word, src, dest, rm)?;
                 }
@@ -385,7 +401,12 @@ impl Expected {
                 _ => return Err(invalid),
             }
         };
-        if (!pre && word & 0x0020_0000 != 0)
+        let unprivileged = !pre && word & 0x0020_0000 != 0;
+        #[cfg(test)]
+        let managed = self.system.is_some();
+        #[cfg(not(test))]
+        let managed = false;
+        if (unprivileged && (!managed || !normal || dest == 15))
             || (writeback && (src == dest || src == 15 || (bytes == 8 && dest + 1 == src)))
             || (bytes == 8 && (dest >= 14 || dest % 2 == 1))
             || (dest == 15 && !(load && bytes == 4))
@@ -449,7 +470,18 @@ impl Expected {
                 self.ram[pos..pos + 2].copy_from_slice(&(self.cpu.r[dest] as u16).to_le_bytes());
             }
         } else {
-            self.access(perms, addr, load, bytes == 1, dest)?;
+            #[cfg(test)]
+            let old = self.system.map(|s| s.control);
+            #[cfg(test)]
+            if unprivileged {
+                self.system.as_mut().unwrap().control = crate::arm_system::USR;
+            }
+            let result = self.access(perms, addr, load, bytes == 1, dest);
+            #[cfg(test)]
+            if let Some(control) = old {
+                self.system.as_mut().unwrap().control = control;
+            }
+            result?;
         }
         if writeback {
             if !indexed {

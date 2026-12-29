@@ -217,6 +217,13 @@ impl Plan {
         code.emit(&[0x48, 0x03, 0x48, offset_of!(Entry, bias) as u8]); // add rcx,[rax+bias]
         let done = code.jump();
         code.patch(miss);
+        self.refill_address(code, store);
+        code.patch(done);
+    }
+
+    // Also used directly for guest accesses that cannot use the current
+    // privilege's cached mappings. The guest supplies the access flags in R8.
+    pub fn refill_address(&self, code: &mut Code, store: bool) {
         self.sync(code, false, true);
         code.emit(&[0xba]); // mov edx,store
         code.imm(u32::from(store));
@@ -233,7 +240,6 @@ impl Plan {
         self.trap(code);
         code.patch(ok);
         code.emit(&[0x48, 0x89, 0xc1]); // mov rcx,rax
-        code.patch(done);
     }
 }
 

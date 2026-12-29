@@ -276,7 +276,8 @@ fn transfer(code: &mut Code, plan: &Plan, backend: Backend, pc: u32, w: u32) -> 
     let indexed = if extra { !bit22 } else { w & (1 << 25) != 0 };
     let pair = extra && !load && w & 64 != 0;
     let store = if pair { w & 32 != 0 } else { !load };
-    if (!pre && update)
+    let user = !pre && update;
+    if (user && (!plan.managed() || extra || rd == 15))
         || (writeback && (rn == 15 || rd == rn || (pair && rd + 1 == rn)))
         || (rd == 15 && (extra || store || bit22))
         || (pair && (rd & 1 != 0 || rd >= 14))
@@ -346,6 +347,21 @@ fn transfer(code: &mut Code, plan: &Plan, backend: Backend, pc: u32, w: u32) -> 
         plan.read(code, Cx, address);
         code.emit(&[0x83, 0xc1, 4]);
         sized_access(code, plan, backend, rd + 1, store, size);
+    } else if user {
+        let width = if bit22 { 1 } else { 4 };
+        if !bit22 {
+            plan.aligned(code, 3);
+        }
+        // Never reuse a privileged shadow or software TLB entry.
+        access_args(
+            code,
+            plan,
+            Some(reg(rd)),
+            store,
+            width | crate::arm_system::USER_ACCESS,
+        );
+        plan.refill_address(code, store);
+        memory_op(code, plan, Some(reg(rd)), store, size, false);
     } else {
         sized_access(code, plan, backend, rd, store, size);
     }
@@ -383,13 +399,40 @@ fn access(code: &mut Code, plan: &Plan, backend: Backend, rd: usize, store: bool
     );
 }
 
-// ECX holds the guest address. R8 is the third Win64 refill argument on
-// both the shadow fault and TLB paths. Pass the value before any spill.
 fn sized_access(
     code: &mut Code,
     plan: &Plan,
     backend: Backend,
     rd: usize,
+    store: bool,
+    size: Size,
+) {
+    field_access(
+        code,
+        plan,
+        backend,
+        (rd != 15).then(|| reg(rd)),
+        store,
+        size,
+    );
+}
+
+// ECX holds the guest address. R8 carries width, access flags and store data.
+fn access_args(code: &mut Code, plan: &Plan, field: Option<Field>, store: bool, flags: u32) {
+    if store {
+        plan.read(code, Ax, field.unwrap());
+        code.emit(&[0x41, 0x89, 0xc0, 0x49, 0xc1, 0xe0, 32, 0x49, 0x81, 0xc8]);
+    } else {
+        code.emit(&[0x41, 0xb8]);
+    }
+    code.imm(flags);
+}
+
+fn field_access(
+    code: &mut Code,
+    plan: &Plan,
+    backend: Backend,
+    field: Option<Field>,
     store: bool,
     size: Size,
 ) {
@@ -399,15 +442,7 @@ fn sized_access(
         _ => 1,
     };
     if plan.managed() {
-        if store {
-            plan.read(code, Ax, reg(rd));
-            code.emit(&[
-                0x41, 0x89, 0xc0, 0x49, 0xc1, 0xe0, 32, 0x49, 0x83, 0xc8, width,
-            ]);
-        } else {
-            code.emit(&[0x41, 0xb8]);
-            code.imm(width.into());
-        }
+        access_args(code, plan, field, store, width);
     }
     if width == 4 {
         plan.address32(code, backend, store);
@@ -417,10 +452,28 @@ fn sized_access(
         }
         plan.byte_address(code, backend, store);
     }
+    memory_op(
+        code,
+        plan,
+        field,
+        store,
+        size,
+        backend.is_shadow() && !plan.managed(),
+    );
+}
+
+fn memory_op(
+    code: &mut Code,
+    plan: &Plan,
+    field: Option<Field>,
+    store: bool,
+    size: Size,
+    addr32: bool,
+) {
     if store {
-        plan.read(code, Ax, reg(rd));
+        plan.read(code, Ax, field.unwrap());
     }
-    if backend.is_shadow() && !plan.managed() {
+    if addr32 {
         code.emit(&[0x67]);
     }
     match (store, size) {
@@ -434,9 +487,49 @@ fn sized_access(
         (false, Size::SignedHalf) => code.emit(&[0x0f, 0xbf, 0x01]),
         (false, Size::Word) => code.emit(&[0x8b, 0x01]),
     }
-    if !store && rd != 15 {
-        plan.write(code, reg(rd), Ax);
+    if !store && let Some(dst) = field {
+        plan.write(code, dst, Ax);
     }
+}
+
+fn swap(code: &mut Code, plan: &Plan, backend: Backend, pc: u32, w: u32) -> bool {
+    let rn = (w >> 16 & 15) as usize;
+    let rd = (w >> 12 & 15) as usize;
+    let rm = (w & 15) as usize;
+    if [rn, rd, rm].contains(&15) || rn == rm || rn == rd {
+        return false;
+    }
+    let byte = w & (1 << 22) != 0;
+    plan.key32(code, pc);
+    plan.read(code, Cx, reg(rn));
+    if !byte {
+        plan.aligned(code, 3);
+    }
+    if plan.managed() {
+        // Check write permission before changing either operand. Device
+        // registers do not support the locked read-modify-write cycle.
+        access_args(
+            code,
+            plan,
+            None,
+            false,
+            crate::arm_system::SWAP_ACCESS | if byte { 1 } else { 4 },
+        );
+        plan.refill_address(code, true);
+    } else {
+        plan.byte_address(code, backend, true);
+    }
+    plan.read(code, Ax, reg(rm));
+    if backend.is_shadow() && !plan.managed() {
+        code.emit(&[0x67]);
+    }
+    if byte {
+        code.emit(&[0x86, 0x01, 0x0f, 0xb6, 0xc0]); // xchg al,[rcx]; movzx eax,al
+    } else {
+        code.emit(&[0x87, 0x01]);
+    }
+    plan.write(code, reg(rd), Ax);
+    true
 }
 
 fn link(code: &mut Code, plan: &Plan, return_key: u32) {
@@ -481,7 +574,7 @@ struct Multiple {
     up: bool,
     before: bool,
     writeback: bool,
-    exception_return: Option<u32>,
+    s_bit_word: Option<u32>, // LDM exception return or User-bank transfer
 }
 
 impl Multiple {
@@ -493,9 +586,21 @@ impl Multiple {
             up: pop,
             before: !pop,
             writeback: true,
-            exception_return: None,
+            s_bit_word: None,
         }
     }
+}
+
+fn compare_mode(code: &mut Code, plan: &Plan, mode: u32) {
+    plan.read(
+        code,
+        Ax,
+        Field {
+            offset: offset_of!(Context, sys.control),
+            width: Width::W32,
+        },
+    );
+    code.emit(&[0x83, 0xe0, 31, 0x3c, mode as u8]);
 }
 
 fn multiple(code: &mut Code, plan: &Plan, backend: Backend, key: u32, op: Multiple) -> bool {
@@ -506,30 +611,24 @@ fn multiple(code: &mut Code, plan: &Plan, backend: Backend, key: u32, op: Multip
         up,
         before,
         writeback,
-        exception_return,
+        s_bit_word,
     } = op;
+    let user_bank = s_bit_word.is_some() && list & 0x8000 == 0;
     let in_list = list & (1 << rn) != 0;
     if rn == 15
         || list == 0
-        || (list & 0x8000 != 0 && (!load || (list & 0x4000 != 0 && exception_return.is_none())))
+        || (user_bank && writeback)
+        || (list & 0x8000 != 0 && (!load || (list & 0x4000 != 0 && s_bit_word.is_none())))
         || (writeback && in_list && (load || list.trailing_zeros() as usize != rn))
     {
         return false;
     }
     plan.key32(code, key);
-    if exception_return.is_some() {
+    if s_bit_word.is_some() {
         // User and System have no SPSR. Reject before touching any registers.
-        plan.read(
-            code,
-            Ax,
-            Field {
-                offset: offset_of!(Context, sys.control),
-                width: Width::W32,
-            },
-        );
-        code.emit(&[0x83, 0xe0, 31, 0x3c, 0x10]);
+        compare_mode(code, plan, crate::arm_system::USR);
         let user = code.jcc(4);
-        code.emit(&[0x3c, 0x1f]);
+        code.emit(&[0x3c, crate::arm_system::SYS as u8]);
         let valid = code.jcc(5);
         code.patch(user);
         fault(code, plan, key, INSTRUCTION_FAULT);
@@ -548,7 +647,7 @@ fn multiple(code: &mut Code, plan: &Plan, backend: Backend, key: u32, op: Multip
     let overlap = load && in_list && list >> (rn + 1) != 0;
     // Under the base-restored abort model delay the load into Rn until
     // all later words succeed. Freestanding guests keep partial loads.
-    let delay = overlap && plan.managed();
+    let delay = overlap && plan.managed() && !(user_bank && rn >= 13);
     let temp = Field {
         offset: offset_of!(Context, scratch),
         width: Width::W32,
@@ -566,14 +665,36 @@ fn multiple(code: &mut Code, plan: &Plan, backend: Backend, key: u32, op: Multip
         if offset != 0 {
             code.emit(&[0x83, 0xc1, offset as u8]);
         }
-        if delay && rd == rn {
-            access(code, plan, backend, 15, false, false);
-            plan.write(code, temp, Ax);
+        // With S set and no PC, the transfer uses the User bank while
+        // the address always comes from the active mode. Only FIQ banks r8-r12.
+        let field = if delay && rd == rn {
+            Some(temp)
         } else {
-            access(code, plan, backend, rd, !load, false);
+            (rd != 15).then(|| reg(rd))
+        };
+        if user_bank && rd >= 13 {
+            let slot = Field {
+                offset: offset_of!(Context, sys.sp_lr) + (rd - 13) * 4,
+                width: Width::W32,
+            };
+            field_access(code, plan, backend, Some(slot), !load, Size::Word);
+        } else if user_bank && rd >= 8 {
+            compare_mode(code, plan, crate::arm_system::FIQ);
+            let normal = code.jcc(5);
+            let slot = Field {
+                offset: offset_of!(Context, sys.high) + (rd - 8) * 4,
+                width: Width::W32,
+            };
+            field_access(code, plan, backend, Some(slot), !load, Size::Word);
+            let done = code.jump();
+            code.patch(normal);
+            field_access(code, plan, backend, field, !load, Size::Word);
+            code.patch(done);
+        } else {
+            field_access(code, plan, backend, field, !load, Size::Word);
         }
         if rd == 15 {
-            if exception_return.is_some() {
+            if s_bit_word.is_some() {
                 plan.write(
                     code,
                     Field {
@@ -589,15 +710,26 @@ fn multiple(code: &mut Code, plan: &Plan, backend: Backend, key: u32, op: Multip
         offset += 4;
     }
     if delay {
+        let fiq = if user_bank && rn >= 8 {
+            compare_mode(code, plan, crate::arm_system::FIQ);
+            Some(code.jcc(4))
+        } else {
+            None
+        };
         plan.read(code, Ax, temp);
         plan.write(code, reg(rn), Ax);
+        if let Some(skip) = fiq {
+            code.patch(skip);
+        }
     }
     if writeback {
         plan.read(code, Ax, base);
         code.emit(&[0x83, 0xc0, (if up { size } else { -size }) as u8]);
         plan.write(code, reg(rn), Ax);
     }
-    if let Some(word) = exception_return {
+    if let Some(word) = s_bit_word
+        && !user_bank
+    {
         // Only the status restore and bank switch require synchronization.
         plan.instruction(code, word);
     } else if list & 0x8000 != 0 {
@@ -671,10 +803,7 @@ pub(super) fn block(
                 branch_register(&mut code, plan, pc, (w & 15) as usize, w & 0x20 != 0);
                 true
             }
-            _ if !trace
-                && w >> 25 == 4
-                && (w & (1 << 22) == 0 || plan.managed() && w & 0x0010_8000 == 0x0010_8000) =>
-            {
+            _ if !trace && w >> 25 == 4 && (w & (1 << 22) == 0 || plan.managed()) => {
                 end = w & 0x8000 != 0;
                 let op = Multiple {
                     rn: (w >> 16 & 15) as usize,
@@ -683,7 +812,7 @@ pub(super) fn block(
                     up: w & (1 << 23) != 0,
                     before: w & (1 << 24) != 0,
                     writeback: w & (1 << 21) != 0,
-                    exception_return: (w & (1 << 22) != 0).then_some(w),
+                    s_bit_word: (w & (1 << 22) != 0).then_some(w),
                 };
                 multiple(&mut code, plan, backend, pc, op)
             }
@@ -706,6 +835,10 @@ pub(super) fn block(
                 code.emit(&[0x83, 0xf0, 31]);
                 plan.write(&mut code, reg((w >> 12 & 15) as usize), Ax);
                 true
+            }
+            _ if !trace && w & 0x0fb0_0ff0 == 0x0100_0090 => {
+                end = false;
+                swap(&mut code, plan, backend, pc, w)
             }
             _ if w & 0x0fc0_00f0 == 0x90 || w & 0x0f80_00f0 == 0x0080_0090 => {
                 end = false;

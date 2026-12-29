@@ -1,4 +1,4 @@
-//! Minimal Versatile/PB. Device time advances on successful block dispatches.
+//! Versatile/PB subset. Device time advances on block dispatch and idle wakeup.
 //! All fields live in the partition's state page, separate from guest RAM.
 pub const RAM_BYTES: u32 = 128 << 20;
 pub const SYS: u32 = 0x1000_0000;
@@ -6,6 +6,8 @@ pub const VIC: u32 = 0x1014_0000;
 pub const SCTL: u32 = 0x101e_0000;
 pub const TIMER: u32 = 0x101e_2000;
 pub const UART: u32 = 0x101f_1000;
+pub const UART_LINE: u32 = 1 << 12;
+pub const POWEROFF: u32 = 0x1fc;
 pub const TIMER_LINE: u32 = 1 << 4;
 pub const TIMEBASE: u32 = 1_000_000;
 // Leave room for writes in the rest of the current translated block.
@@ -89,13 +91,118 @@ impl Counter {
     }
 }
 
+const RX: u32 = 1 << 4;
+const TX: u32 = 1 << 5;
+const RT: u32 = 1 << 6;
+
+// PL011 programmed I/O. Output drains immediately. Input is staged by
+// the host only while the VP is stopped, with excess bytes kept on the host.
+#[repr(C)]
+struct Uart {
+    fifo: [u8; 16],
+    head: u32,
+    len: u32,
+    ibrd: u32,
+    fbrd: u32,
+    lcrh: u32,
+    cr: u32,
+    ifls: u32,
+    mask: u32,
+    raw: u32,
+    timeout: u64,
+}
+
+impl Uart {
+    fn capacity(&self) -> u32 {
+        if self.lcrh & 16 == 0 { 1 } else { 16 }
+    }
+
+    fn threshold(&self) -> u32 {
+        if self.capacity() == 1 {
+            return 1;
+        }
+        match self.ifls >> 3 & 7 {
+            0 => 2,
+            1 => 4,
+            3 => 12,
+            4 => 14,
+            _ => 8,
+        }
+    }
+
+    fn restart_timeout(&mut self, now: u64) {
+        self.raw &= !RT;
+        // 32 serial bits at UARTCLK / (16 * (IBRD + FBRD/64)), 24 MHz.
+        let divisor = u64::from(64 * self.ibrd + self.fbrd);
+        self.timeout = now + divisor.div_ceil(3).max(1);
+    }
+
+    fn access(&mut self, now: u64, offset: u32, write: Option<u32>) -> Option<u32> {
+        match (offset, write) {
+            (0, None) if self.len != 0 => {
+                let byte = self.fifo[(self.head & 15) as usize];
+                self.head = (self.head + 1) & 15;
+                self.len -= 1;
+                if self.len < self.threshold() {
+                    self.raw &= !RX;
+                }
+                self.restart_timeout(now);
+                return Some(byte.into());
+            }
+            (0, None) | (4, _) | (0x48, _) => {} // no errors or DMA
+            (0x18, None) => {
+                return Some(
+                    0x80 | if self.len == 0 {
+                        0x10
+                    } else if self.len >= self.capacity() {
+                        0x40
+                    } else {
+                        0
+                    },
+                );
+            }
+            (0x24, None) => return Some(self.ibrd),
+            (0x24, Some(v)) => self.ibrd = v & 0xffff,
+            (0x28, None) => return Some(self.fbrd),
+            (0x28, Some(v)) => self.fbrd = v & 63,
+            (0x2c, None) => return Some(self.lcrh),
+            (0x2c, Some(v)) => self.lcrh = v & 255,
+            (0x30, None) => return Some(self.cr),
+            (0x30, Some(v)) => self.cr = v & 0xffff,
+            (0x34, None) => return Some(self.ifls),
+            (0x34, Some(v)) => self.ifls = v & 63,
+            (0x38, None) => return Some(self.mask),
+            (0x38, Some(v)) => self.mask = v & 0x7ff,
+            (0x3c, None) => return Some(self.raw),
+            (0x40, None) => return Some(self.raw & self.mask),
+            (0x44, Some(v)) => {
+                self.raw &= !v;
+                if v & RT != 0 {
+                    self.restart_timeout(now);
+                }
+            }
+            (0x44, None) => {}
+            _ => return None,
+        }
+        Some(0)
+    }
+}
+
 #[repr(C)]
 pub struct Board {
     pub ram_bytes: u32,
     pub ticks: u64,
     pub deadline: u64,
     pub irq_tick: u64,
-    pub interrupts: u32,
+    pub idle_ticks: u64,
+    pub interrupts: u64,
+    pub uart_interrupts: u64,
+    pub rx_bytes: u64,
+    pub event: u32,
+    pub poweroff: u32,
+    pub session: u32,
+    pub more_input: u32,
+    uart: Uart,
     pub acks: u32,
     pub interrupted_pc: u32,
     pub ack_pc: u32,
@@ -107,6 +214,9 @@ pub struct Board {
     pub fault_pc: u32,
     pub fault_kind: u32,
     pub fault_word: u32,
+    pub undefined: u32,
+    pub undefined_pc: u32,
+    pub undefined_word: u32,
     pub data: u32,
     pub used: u32,
     pub serial: [u8; 1024],
@@ -125,12 +235,59 @@ impl Board {
             self.fault_kind = kind;
             self.fault_word = word;
         }
+        // The first fault can be an ordinary demand page fault. Preserve
+        // the first rejected instruction separately for userspace diagnosis.
+        if kind == super::INSTRUCTION_FAULT {
+            if self.undefined == 0 {
+                self.undefined_pc = pc;
+                self.undefined_word = word;
+            }
+            self.undefined += 1;
+        }
         self.exceptions += 1;
     }
 
     pub fn start(&mut self) {
         self.ram_bytes = RAM_BYTES;
+        self.uart.cr = 0x300;
+        self.uart.ifls = 0x12;
         self.deadline = u64::MAX;
+    }
+
+    // Only start a fresh batch when Linux has consumed the previous one.
+    // Translation exits vary by backend and must not refill a partial FIFO.
+    pub fn input_ready(&self) -> bool {
+        self.uart.len == 0 && self.uart.cr & 0x201 == 0x201
+    }
+
+    pub fn receive(&mut self, byte: u8) -> bool {
+        let u = &mut self.uart;
+        if u.cr & 0x201 != 0x201 || u.len >= u.capacity() {
+            return false;
+        }
+        u.fifo[((u.head + u.len) & 15) as usize] = byte;
+        u.len += 1;
+        if u.len == u.threshold() {
+            u.raw |= RX;
+        }
+        u.restart_timeout(self.ticks);
+        self.advance();
+        self.schedule();
+        true
+    }
+
+    // IRQ masking in CPSR delays exception entry, not wakeup. Do not
+    // skip a pending source or invent ticks when no wakeup is scheduled.
+    pub fn wait(&mut self) {
+        if self.used != 0 {
+            self.event = 1;
+        }
+        if self.deadline > self.ticks && self.deadline != u64::MAX {
+            self.idle_ticks += self.deadline - self.ticks;
+            self.ticks = self.deadline;
+            self.advance();
+            self.schedule();
+        }
     }
 
     fn lines(&self) -> u32 {
@@ -138,11 +295,8 @@ impl Board {
             .timers
             .iter()
             .any(|t| t.pending != 0 && t.control & INT_ENABLE != 0);
-        if timer {
-            self.soft | TIMER_LINE
-        } else {
-            self.soft
-        }
+        let uart = self.uart.raw & self.uart.mask != 0;
+        self.soft | (if timer { TIMER_LINE } else { 0 }) | (if uart { UART_LINE } else { 0 })
     }
 
     // Versatile selects the 32 kHz reference or the 1 MHz timer clock
@@ -162,6 +316,9 @@ impl Board {
     fn schedule(&mut self) {
         self.deadline = u64::MAX;
         let mask = self.enable & !self.select;
+        if mask & UART_LINE != 0 && self.uart.mask & RT != 0 && self.uart.len != 0 {
+            self.deadline = self.uart.timeout;
+        }
         if self.lines() & mask != 0 {
             self.deadline = 0;
         } else if mask & TIMER_LINE != 0 {
@@ -175,6 +332,9 @@ impl Board {
     }
 
     fn advance(&mut self) {
+        if self.uart.len != 0 && self.ticks >= self.uart.timeout {
+            self.uart.raw |= RT;
+        }
         for i in 0..self.timers.len() {
             let now = self.counter_time(i);
             self.timers[i].update(now);
@@ -183,14 +343,19 @@ impl Board {
 
     pub fn irq(&mut self, pc: u32) {
         self.advance();
-        self.interrupted_pc = pc;
-        self.irq_tick = self.ticks;
-        self.interrupts += 1;
-        self.delivered = u32::from(
-            self.timers[0].pending != 0
-                && self.timers[0].control & INT_ENABLE != 0
-                && self.enable & !self.select & TIMER_LINE != 0,
-        );
+        let enabled = self.enable & !self.select;
+        if self.uart.raw & self.uart.mask != 0 && enabled & UART_LINE != 0 {
+            self.uart_interrupts += 1;
+        }
+        if self.timers[0].pending != 0
+            && self.timers[0].control & INT_ENABLE != 0
+            && enabled & TIMER_LINE != 0
+        {
+            self.interrupted_pc = pc;
+            self.irq_tick = self.ticks;
+            self.interrupts += 1;
+            self.delivered = 1;
+        }
         self.schedule();
     }
 
@@ -224,6 +389,12 @@ impl Board {
         self.advance();
         let value = match (base, offset, write) {
             (SYS, 0, None) => 0x4100_7004,
+            (SYS, POWEROFF, None) => self.poweroff,
+            (SYS, POWEROFF, Some(1)) => {
+                self.poweroff = 1;
+                self.event = 1;
+                0
+            }
             (SCTL, 0, None) => self.sctl,
             (SCTL, 0, Some(v)) => {
                 // Changing a clock preserves the remaining counter value.
@@ -240,9 +411,23 @@ impl Board {
             (UART, 0, Some(v)) => {
                 *self.serial.get_mut(self.used as usize)? = v as u8;
                 self.used += 1;
+                self.uart.raw |= TX;
+                if self.session != 0 && v as u8 == b'\n' {
+                    self.event = 1;
+                }
                 0
             }
-            (UART, 0x18, None) => 0x90, // TX empty, RX empty, never busy
+            (UART, 0..=0x48, _) => {
+                let received = offset == 0 && self.uart.len != 0;
+                let v = self.uart.access(self.ticks, offset, write)?;
+                if received {
+                    self.rx_bytes += 1;
+                    if self.uart.len == 0 && self.more_input != 0 {
+                        self.event = 1;
+                    }
+                }
+                v
+            }
             (_, 0xfe0..=0xffc, None) => {
                 let id: u32 = match base {
                     VIC => 0x0004_1190,
@@ -264,6 +449,9 @@ impl Board {
                     && self.timers[0].pending != 0
                 {
                     self.acks += 1;
+                    if self.acks == 1 {
+                        self.event = 1;
+                    }
                     self.ack_pc = pc;
                     self.delivered = 0;
                 }

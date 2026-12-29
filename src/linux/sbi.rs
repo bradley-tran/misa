@@ -1,6 +1,6 @@
 //! Host side of SBI v2.0. Only supervisor ECALLs from the Linux profile arrive here.
+pub use super::session::Console;
 use crate::abi::Cpu;
-use std::collections::VecDeque;
 
 const BASE: u32 = 0x10;
 pub const TIME: u32 = 0x5449_4d45;
@@ -8,22 +8,6 @@ pub const DBCN: u32 = 0x4442_434e;
 pub const SRST: u32 = 0x5352_5354;
 const NOT_SUPPORTED: i32 = -2;
 const INVALID_PARAM: i32 = -3;
-
-#[derive(Default)]
-pub struct Console {
-    input: VecDeque<u8>,
-    pub output: Vec<u8>,
-}
-
-impl Console {
-    pub fn enqueue(&mut self, bytes: &[u8]) -> Result<(), String> {
-        if bytes.len() > 4096 - self.input.len() {
-            return Err("console input queue full".into());
-        }
-        self.input.extend(bytes);
-        Ok(())
-    }
-}
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -39,7 +23,7 @@ pub fn call(cpu: &mut Cpu, ram: &mut [u8], console: &mut Console) -> Action {
     let (error, value) = match (eid, fid) {
         (BASE, 0) => (0, 2 << 24),
         (BASE, 1) => (0, 0x4d49_5341), // private implementation ID
-        (BASE, 2) => (0, 0x0000_0601),
+        (BASE, 2) => (0, 0x0000_0602),
         (BASE, 3) => (0, u32::from(matches!(a0, BASE | TIME | DBCN | SRST))),
         (BASE, 4..=6) => (0, 0),
         (TIME, 0) => {

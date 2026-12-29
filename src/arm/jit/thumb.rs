@@ -146,7 +146,7 @@ pub(in crate::arm) fn block(
                     up: true,
                     before: false,
                     writeback: !load || list & (1 << rn) == 0,
-                    exception_return: None,
+                    s_bit_word: None,
                 };
                 multiple(&mut code, plan, backend, key, op)
             }

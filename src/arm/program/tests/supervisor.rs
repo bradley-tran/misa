@@ -597,3 +597,137 @@ fn arm926_cache_maintenance_and_kernel_irq_return() {
     assert_eq!(e.cpu.r, frame[..15]);
     assert_eq!((e.cpu.n, e.cpu.z, e.cpu.c, e.cpu.q), (1, 0, 1, 1));
 }
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn syscall_user_bank_transfers_and_idle() {
+    for (mode, high) in [(arm::SVC, 9), (arm::FIQ, 27)] {
+        let mut case = Case::bare(&[
+            0xe948_6200, // STMDB r8,{r9,sp,lr}^
+            0xe952_6300, // LDMDB r2,{r8,r9,sp,lr}^ (base in shared bank)
+            0xe8c3_6300, // STMIA r3,{r8,r9,sp,lr}^
+            0xee07_0f90, // wait for interrupt (no devices)
+            0xe321_f0d3, // return to SVC
+            0xe3a0_002b,
+            SVC,
+        ]);
+        case.sys.control = mode | 0xc0;
+        case.sys.high[1] = 27;
+        case.sys.sp_lr[0] = [0xaaaa, 0xbbbb];
+        case.cpu.r[8] = 0x200c;
+        case.cpu.r[9] = 9;
+        case.cpu.r[2] = 0x3010;
+        case.cpu.r[3] = 0x4000;
+        case.cpu.r[13] = 0x8888;
+        code(&mut case.image, 0x3000, &[21, 22, 23, 24]);
+        let e = case.check(RESULT);
+        let data = |at| u32::from_le_bytes(e.ram[at..at + 4].try_into().unwrap());
+        assert_eq!(
+            [data(0x2000), data(0x2004), data(0x2008)],
+            [high, 0xaaaa, 0xbbbb]
+        );
+        assert_eq!(&e.ram[0x3000..0x3010], &e.ram[0x4000..0x4010]);
+        let sys = e.system.unwrap();
+        assert_eq!(sys.sp_lr[0], [23, 24]);
+        if mode == arm::FIQ {
+            assert_eq!(sys.sp_lr[1][0], 0x8888);
+            assert_eq!(&sys.high[..2], &[0x200c, 9]);
+        } else {
+            assert_eq!(e.cpu.r[13], 0x8888);
+        }
+    }
+    // Linux restores a frame with the base itself in the list.
+    let mut case = Case::bare(&[0xe952_6006, SVC]);
+    case.cpu.r[0] = 43;
+    case.cpu.r[2] = 0x3010;
+    code(&mut case.image, 0x3000, &[1, 2, 13, 14]);
+    let e = case.check(RESULT);
+    assert_eq!(&e.cpu.r[1..3], &[1, 2]);
+    assert_eq!(e.system.unwrap().sp_lr[0], [13, 14]);
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn partial_user_bank_load_and_illegal_modes() {
+    // LDMIA r1,{r1,sp,lr}^ crosses a permission boundary after loading
+    // User SP. Preserve that load and restore the active base on abort.
+    let mut case = Case::paged(&[0xe8d1_6002, SVC]);
+    case.cpu.r[0] = 43;
+    case.cpu.r[1] = USER + 1016;
+    case.cpu.r[13] = 0x2000;
+    code(&mut case.image, 0x8000, &[0x10032]);
+    code(&mut case.image, 0x103f8, &[34, 35, 36]);
+    let e = case.check(RESULT);
+    let sys = e.system.unwrap();
+    assert_eq!(sys.sp_lr[0], [35, 0]);
+    assert_eq!(
+        (sys.cp.far, e.cpu.r[1], e.cpu.r[13]),
+        (USER + 1024, USER + 1016, 0x2000)
+    );
+
+    for mode in [arm::USR, arm::SYS] {
+        let mut case = Case::bare(&[0xe8c1_6000, 0xe3a0_0000, SVC]);
+        case.sys.control = mode;
+        case.cpu.r[0] = 43;
+        case.cpu.r[1] = 0x2000;
+        case.cpu.r[13] = 73;
+        let e = case.check(RESULT);
+        assert_eq!(e.system.unwrap().saved[5], mode);
+        assert_eq!(e.ram[0x2000], 0);
+    }
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn user_access_never_reuses_privileged_permissions() {
+    // Warm an ordinary writable entry before a user-denied transfer.
+    for (desc, instruction) in [(0x432, 0xe4b1_2004), (0x832, 0xe4e1_3001)] {
+        let mut case = Case::paged(&[0xe581_0000, instruction, 0xe3a0_0000, SVC]);
+        case.cpu.r[0] = 43;
+        code(&mut case.image, 0x5000, &[desc | 0x100000]);
+        let e = case.check(RESULT);
+        assert_eq!((e.cpu.r[1], e.cpu.r[2], e.ram[0x100000]), (USER, 0, 43));
+        let cp = e.system.unwrap().cp;
+        assert_eq!((cp.far, cp.dfsr), (USER, 0x1d));
+    }
+    let mut case = Case::paged(&[
+        0x04a1_2004, // skipped
+        0xe4a1_2004, // STRT r2,[r1],#4
+        0xe4e1_3001, // STRBT r3,[r1],#1
+        0xe471_4001, // LDRBT r4,[r1],#-1
+        0xe671_5006, // LDRBT r5,[r1],-r6
+        0xe4b1_0000, // LDRT r0,[r1],#0
+        SVC,
+    ]);
+    case.cpu.r[2..4].copy_from_slice(&[43, 0x1ff]);
+    case.cpu.r[6] = 4;
+    code(&mut case.image, 0x5000, &[0x100c32]);
+    let e = case.check(RESULT);
+    assert_eq!((e.cpu.r[1], e.cpu.r[4], e.cpu.r[5]), (USER, 0, 255));
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn swap_checks_permissions_and_alignment_before_committing() {
+    let mut case = Case::paged(&[
+        0xe101_3092, // SWP r3,r2,[r1]
+        0xe141_0090, // SWPB r0,r0,[r1]
+        SVC,
+    ]);
+    case.cpu.r[0] = 0xab;
+    case.cpu.r[2] = 0x1234002b;
+    code(&mut case.image, 0x5000, &[0x100c32]);
+    code(&mut case.image, 0x100000, &[17]);
+    let e = case.check(RESULT);
+    assert_eq!(e.cpu.r[3], 17);
+    assert_eq!(&e.ram[0x100000..0x100004], &0x123400abu32.to_le_bytes());
+    case.cpu.r[0] = 43;
+    case.sys.control = arm::USR;
+    code(&mut case.image, 0x5000, &[0x100832]);
+    for (offset, fsr) in [(0, 0x1d), (1, 1)] {
+        case.cpu.r[1] = USER + offset;
+        let e = case.check(RESULT);
+        assert_eq!((e.cpu.r[3], e.ram[0x100000]), (0, 17));
+        assert_eq!(e.system.unwrap().cp.dfsr, fsr);
+    }
+}

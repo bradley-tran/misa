@@ -132,7 +132,7 @@ arm_dispatch:
     je exit_budget
     lookup 0, arm_miss, {exec_key}, {exec_left}, 1
 arm_linux_dispatch:
-    cmp dword ptr [r15 + {arm_acks}], 0
+    cmp dword ptr [r15 + {arm_event}], 0
     jne arm_event
     cmp dword ptr [r15 + {arm_used}], {arm_limit}
     jae arm_event
@@ -144,7 +144,7 @@ arm_linux_dispatch:
     cmp rax, [r15 + {arm_deadline}]
     jb arm_lookup
     // The trap stub saves every live pin before switching banks.
-    mov dword ptr [r15 + {exec_kind}], {timer_irq}
+    mov dword ptr [r15 + {exec_kind}], {board_irq}
     jmp [r15 + {exec_trap}]
 arm_event:
     mov edx, {arm_event_port}
@@ -241,9 +241,9 @@ arm_fault:
     arm_deadline = const core::mem::offset_of!(arm_system::Context, board.deadline),
     arm_control = const core::mem::offset_of!(arm_system::Context, sys.control),
     arm_used = const core::mem::offset_of!(arm_system::Context, board.used),
-    arm_acks = const core::mem::offset_of!(arm_system::Context, board.acks),
+    arm_event = const core::mem::offset_of!(arm_system::Context, board.event),
     arm_limit = const arm_system::board::BUFFER_LIMIT,
-    timer_irq = const arm_system::TIMER_IRQ,
+    board_irq = const arm_system::BOARD_IRQ,
     arm_event_port = const ARM_EVENT,
     exec_left = const core::mem::offset_of!(Execution, left),
     exec_trap = const core::mem::offset_of!(Execution, trap),

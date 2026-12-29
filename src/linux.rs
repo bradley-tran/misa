@@ -11,9 +11,9 @@ mod disk;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod measure;
 pub mod sbi;
-mod session;
+pub(crate) mod session;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
-mod terminal;
+pub(crate) mod terminal;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 pub use boot::run;
 
@@ -97,8 +97,12 @@ impl<'a> Options<'a> {
         }
         let mode = mode.unwrap_or(Mode::Shell);
         let arm = arch == Some("arm");
-        if arm && (mode != Mode::Timer || ram_only || mib.unwrap_or(128) != 128) {
-            return Err("ARM Linux requires --timer and 128 MiB without disk options".into());
+        if arm
+            && (mode == Mode::Bench
+                || mib.unwrap_or(128) != 128
+                || (mode == Mode::Timer && ram_only))
+        {
+            return Err("ARM Linux requires 128 MiB and supports --shell, --smoke or --timer (--ram-only is for sessions)".into());
         }
         if arm
             && selection.is_some_and(|s| {
@@ -133,7 +137,7 @@ impl<'a> Options<'a> {
             arm,
             mode,
             mib: mib.unwrap_or(128),
-            disk: !ram_only && mode != Mode::Timer,
+            disk: !arm && !ram_only && mode != Mode::Timer,
             quick,
             compare_cache,
             backends,
@@ -287,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn arm_linux_timer_options() {
+    fn arm_linux_options() {
         let opts = Options::parse(&["--arch", "arm", "--timer", "Image"]).unwrap();
         assert!(opts.arm && !opts.disk);
         assert_eq!(opts.backends, &[Backend::Shadow]);
@@ -306,10 +310,29 @@ mod tests {
             .is_ok()
         );
         for flags in [
-            &["--shell"][..],
-            &["--smoke"],
+            &[][..],
+            &["--shell"],
+            &["--ram-only", "--backend", "tlb256"],
+            &["--smoke", "--backend", "all"],
+            &["--smoke", "--ram-only"],
+        ] {
+            let mut args = vec!["Image", "--arch", "arm"];
+            args.extend_from_slice(flags);
+            let opts = Options::parse(&args).unwrap();
+            assert!(opts.arm && !opts.disk);
+            assert_eq!(
+                opts.mode,
+                if flags.contains(&"--smoke") {
+                    Mode::Smoke
+                } else {
+                    Mode::Shell
+                }
+            );
+        }
+        for flags in [
+            &["--shell", "--backend", "all"][..],
+            &["--smoke", "--ram", "64"],
             &["--bench"],
-            &[],
             &["--timer", "--ram-only"],
             &["--timer", "--ram", "256"],
             &["--timer", "--backend", "tlb64"],

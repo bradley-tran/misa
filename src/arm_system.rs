@@ -7,7 +7,10 @@ pub mod mmu;
 pub const TARGET_FAULT: u32 = 4;
 pub const INSTRUCTION_FAULT: u32 = 5;
 pub const FETCH_FAULT: u32 = 6;
-pub const TIMER_IRQ: u32 = 7;
+pub const BOARD_IRQ: u32 = 7;
+// Low byte is the width. These accesses must bypass both mapping caches.
+pub const USER_ACCESS: u32 = 1 << 8;
+pub const SWAP_ACCESS: u32 = 1 << 9;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -176,7 +179,7 @@ impl Context {
     pub fn trap(&mut self) -> Option<Effect> {
         let pc = self.exec.key as u32 & !1;
         Some(match self.exec.fault_kind {
-            TIMER_IRQ => {
+            BOARD_IRQ => {
                 self.board.irq(pc);
                 self.enter(IRQ, 0x18, pc.wrapping_add(4))
             }
@@ -327,6 +330,12 @@ impl Context {
             (5, 0, 0) => (&mut cp.dfsr, 255),
             (5, 0, 1) => (&mut cp.ifsr, 255),
             (6, 0, 0) => (&mut cp.far, u32::MAX),
+            (7, 0, 4) if !read => {
+                if self.board.ram_bytes != 0 {
+                    self.board.wait();
+                }
+                return Some(Effect::Continue);
+            }
             (7, 5, 0 | 1) | (7, 7, 0) if !read => return Some(Effect::Code),
             (7, 6 | 10 | 14, 0..=2) if !read => return Some(Effect::Continue),
             (7, 10, 4) if !read => return Some(Effect::Continue), // drain write buffer

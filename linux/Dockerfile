@@ -17,7 +17,8 @@ WORKDIR /buildroot
 RUN echo '858c945fd98894e68c0ee92ed70fe3f083eff32776da25c42605394993ac0a07  /buildroot.tar.xz' | sha256sum -c - && \
     tar xf /buildroot.tar.xz --strip-components=1
 COPY --from=sources /linux.tar.xz /src/linux-6.12.123.tar.xz
-COPY buildroot.config /buildroot.config
+ARG USER_CONFIG=buildroot.config
+COPY $USER_CONFIG /buildroot.config
 ENV FORCE_UNSAFE_CONFIGURE=1
 RUN sed -i 's/\r$//' /buildroot.config && make BR2_DEFCONFIG=/buildroot.config defconfig
 RUN --mount=type=cache,target=/buildroot/dl make source
@@ -38,6 +39,7 @@ RUN --mount=type=cache,target=/buildroot/dl set -eu; \
     while read -r option; do grep -Fxq "$option" "$bb/.config" || { echo "Missing $option"; exit 1; }; done </misa-busybox.config; \
     mkdir /guest; cp .config /guest/buildroot.config; cp "$bb/.config" /guest/busybox.config; \
     cross=output/host/bin/riscv32-buildroot-linux-musl-; \
+    if [ "$USER_CONFIG" = arm-buildroot.config ]; then cross=output/host/bin/arm-buildroot-linux-musleabi-; fi; \
     "$cross"strip -o /guest/busybox output/target/bin/busybox; \
     "$cross"readelf -hlA /guest/busybox > /guest/busybox.elf.txt
 # Binutils also lists the multiply and atomic subsets implied by M and A.
@@ -45,10 +47,17 @@ RUN cd /guest && cat busybox.elf.txt && \
     grep -Eq 'Class: +ELF32' busybox.elf.txt && \
     grep -Eq 'Data: .*little endian' busybox.elf.txt && \
     grep -Eq 'Type: +EXEC ' busybox.elf.txt && \
-    grep -Eq 'Machine: +RISC-V' busybox.elf.txt && \
-    grep -Eq 'Flags: +0x0$' busybox.elf.txt && \
-    grep -Fq 'Tag_RISCV_arch: "rv32i2p1_m2p0_a2p1_zicsr2p0_zifencei2p0_zmmul1p0_zaamo1p0_zalrsc1p0"' busybox.elf.txt && \
-    ! grep -Eq 'INTERP|DYNAMIC' busybox.elf.txt
+    ! grep -Eq 'INTERP|DYNAMIC' busybox.elf.txt && \
+    if [ "$USER_CONFIG" = arm-buildroot.config ]; then \
+        grep -Eq 'Machine: +ARM' busybox.elf.txt && \
+        grep -Eq 'Flags: .*Version5 EABI, soft-float ABI' busybox.elf.txt && \
+        grep -Eq 'Tag_CPU_arch: v5TEJ?$' busybox.elf.txt && \
+        ! grep -Eq 'Tag_FP_arch|Tag_ABI_VFP_args' busybox.elf.txt; \
+    else \
+        grep -Eq 'Machine: +RISC-V' busybox.elf.txt && \
+        grep -Eq 'Flags: +0x0$' busybox.elf.txt && \
+        grep -Fq 'Tag_RISCV_arch: "rv32i2p1_m2p0_a2p1_zicsr2p0_zifencei2p0_zmmul1p0_zaamo1p0_zalrsc1p0"' busybox.elf.txt; \
+    fi
 
 FROM builder AS arm-sources
 ADD --checksum=sha256:11db633415164c2b99b1616b67cdc2ebdbe7a57e19f88734e2104dc8449c2642 https://cdn.kernel.org/pub/tools/crosstool/files/bin/x86_64/14.2.0/x86_64-gcc-14.2.0-nolibc-arm-linux-gnueabi.tar.xz /toolchain.tar.xz
@@ -61,12 +70,16 @@ FROM arm-sources AS arm-kernel
 ENV ARCH=arm CROSS_COMPILE=/opt/gcc-14.2.0-nolibc/arm-linux-gnueabi/bin/arm-linux-gnueabi- \
     KBUILD_BUILD_VERSION=1 KBUILD_BUILD_USER=misa KBUILD_BUILD_HOST=builder \
     KBUILD_BUILD_TIMESTAMP="2025-07-01 00:00:00 UTC" SOURCE_DATE_EPOCH=1751328000
-COPY arm.config /arm.config
-RUN sed -i 's/\r$//' /arm.config && make KCONFIG_ALLCONFIG=/arm.config allnoconfig && \
+COPY arm.config init initramfs.list /
+COPY arm-inittab /inittab
+RUN sed -i 's/\r$//' /arm.config /init /initramfs.list /inittab && make KCONFIG_ALLCONFIG=/arm.config allnoconfig && \
     for option in $(grep '=y$' /arm.config); do grep -qx "$option" .config || { echo "Missing $option"; exit 1; }; done && \
     for name in $(sed -n 's/=n$//p' /arm.config); do if grep -qx "$name=y" .config; then echo "Unexpected $name"; exit 1; fi; done
-RUN make -j"$(nproc)" Image && mkdir /out && cp arch/arm/boot/Image System.map /out/ && \
-    cp .config /out/kernel.config && cd /out && sha256sum Image System.map kernel.config > SHA256SUMS
+COPY --from=busybox /guest/ /out/
+RUN grep -Fxq 'CONFIG_INITRAMFS_SOURCE="/initramfs.list"' .config && \
+    cp /out/busybox /busybox && make -j"$(nproc)" Image && \
+    cp arch/arm/boot/Image System.map /out/ && cp .config /out/kernel.config && \
+    cd /out && sha256sum Image System.map kernel.config buildroot.config busybox.config busybox busybox.elf.txt > SHA256SUMS
 
 FROM scratch AS arm-artifacts
 COPY --from=arm-kernel /out/ /

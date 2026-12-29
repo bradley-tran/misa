@@ -181,6 +181,48 @@ impl Expected {
         let op = word >> 20 & 255;
         let immediate = (word & 255).rotate_right(2 * ((word >> 8) & 15));
         match op {
+            0x80..=0x9f if saved && word & 0x8000 == 0 => {
+                let rn = (word >> 16 & 15) as usize;
+                let list = word & 0x7fff;
+                if bank == 0 || rn == 15 || list == 0 || op & 2 != 0 {
+                    return Err(invalid);
+                }
+                let base = self.cpu.r[rn];
+                let load = op & 1 != 0;
+                let up = op & 8 != 0;
+                let mut va = if up {
+                    base
+                } else {
+                    base.wrapping_sub(4 * list.count_ones())
+                };
+                if up == (op & 16 != 0) {
+                    va = va.wrapping_add(4);
+                }
+                for r in 0..15 {
+                    if list & (1 << r) == 0 {
+                        continue;
+                    }
+                    let at = match self.checked_address(perms, va, load, false) {
+                        Ok(at) => at,
+                        Err(e) => {
+                            self.cpu.r[rn] = base;
+                            return Err(e);
+                        }
+                    };
+                    let sys = self.system.as_mut().unwrap();
+                    let reg = match r {
+                        13..=14 => &mut sys.sp_lr[0][r - 13],
+                        8..=12 if bank == 1 => &mut sys.high[r - 8],
+                        _ => &mut self.cpu.r[r],
+                    };
+                    if load {
+                        *reg = u32::from_le_bytes(self.ram[at..at + 4].try_into().unwrap());
+                    } else {
+                        self.ram[at..at + 4].copy_from_slice(&reg.to_le_bytes());
+                    }
+                    va = va.wrapping_add(4);
+                }
+            }
             0x80..=0x9f if word & 0x0050_8000 == 0x0050_8000 => {
                 if bank == 0 {
                     return Err(invalid);
@@ -280,7 +322,8 @@ impl Expected {
                         0x500 => cp.dfsr = v % 256,
                         0x501 => cp.ifsr = v % 256,
                         0x600 => cp.far = v,
-                        0x760..=0x762
+                        0x704
+                        | 0x760..=0x762
                         | 0x7a0..=0x7a2
                         | 0x7e0..=0x7e2
                         | 0x750

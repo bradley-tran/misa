@@ -50,6 +50,18 @@ fn arithmetic(run: Runner) {
 }
 
 fn transfers(run: Runner) {
+    let e = run(
+        &program(&[0xe101_2093, 0x0141_2094, 0xe141_0094, SVC]),
+        &[(1, 0x2000), (3, 0x1234_002b), (4, 255), (7, RESULT_CALL)],
+        Stop::Result(43),
+    );
+    assert_eq!(&e.ram[0x2000..0x2004], &0x1234_00ffu32.to_le_bytes());
+    assert_eq!(e.cpu.r[2], 0);
+    run(
+        &program(&[0xe101_2093]),
+        &[(1, 0x1000)],
+        Stop::Write(0x1000),
+    );
     let mut image = program(&[
         0xe1c1_20b2, // STRH r2,[r1,#2]
         0xe1d1_30b2, // LDRH r3,[r1,#2]

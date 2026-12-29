@@ -2,7 +2,7 @@
 use super::{install_shadow, invalidate_mappings, stop};
 use crate::{
     abi::*,
-    arm_system::{Context, Effect, FETCH_FAULT, mmu},
+    arm_system::{Context, Effect, FETCH_FAULT, USER_ACCESS, SWAP_ACCESS, mmu},
 };
 
 // SAFETY: called only from the single VP with the host stopped. Each
@@ -64,7 +64,7 @@ extern "C" fn arm_fetch() -> u32 {
 #[unsafe(no_mangle)]
 extern "C" fn arm_trap() {
     let (ctx, ram) = unsafe { memory() };
-    if ctx.board.ram_bytes != 0 && ctx.exec.fault_kind != crate::arm_system::TIMER_IRQ {
+    if ctx.board.ram_bytes != 0 && ctx.exec.fault_kind != crate::arm_system::BOARD_IRQ {
         let pc = ctx.exec.key as u32 & !1;
         let word = mmu::walk(ram, &ctx.sys, pc, false).map_or(0, |h| ram[h.pa / 4]);
         ctx.board.fault(pc, ctx.exec.fault_kind, word);
@@ -96,14 +96,15 @@ enum Refill {
 
 fn resolve(va: u32, store: bool, shadow: bool, access: u64) -> Option<Refill> {
     let (ctx, ram) = unsafe { memory() };
-    if ctx.exec.tlb_mask != if shadow { 0 } else { 255 } {
+    let special = access as u32 & (USER_ACCESS | SWAP_ACCESS);
+    if special == 0 && ctx.exec.tlb_mask != if shadow { 0 } else { 255 } {
         stop::<BUG>()
     }
     ctx.exec.faults += u32::from(shadow);
-    let fsr = match mmu::translate(ram, &ctx.sys, va, store) {
+    let fsr = match mmu::translate_as(ram, &ctx.sys, va, store, special == USER_ACCESS) {
         Ok(hit) if hit.pa / 4 < ram.len() => {
             ctx.exec.refills += 1;
-            return Some(if mmu::whole_page(ram, &ctx.sys, va, hit) {
+            return Some(if special == 0 && mmu::whole_page(ram, &ctx.sys, va, hit) {
                 Refill::Cached(hit)
             } else {
                 Refill::Once((HIGH + RAM + hit.pa) as u64)
@@ -114,10 +115,11 @@ fn resolve(va: u32, store: bool, shadow: bool, access: u64) -> Option<Refill> {
             // device operation once, then complete the generated access
             // against a private word without publishing a mapping.
             if ctx.board.ram_bytes != 0
+                && special != SWAP_ACCESS
                 && let Some(value) = ctx.board.access(
                     ctx.exec.key as u32,
                     hit.pa as u32,
-                    access as u32,
+                    access as u32 & 255,
                     store.then_some((access >> 32) as u32),
                 )
             {

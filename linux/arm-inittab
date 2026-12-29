@@ -1,0 +1,1 @@
+ttyAMA0::once:/bin/sh -c 'sh -i; poweroff'

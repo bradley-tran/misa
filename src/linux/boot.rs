@@ -129,7 +129,9 @@ fn boot(
                     }
                     let step = progress.session.benchmark_step;
                     let workload = progress.session.stage == Stage::Workload;
-                    progress.session.observe(mode, &mut console, &cpu)?;
+                    progress
+                        .session
+                        .observe(mode, &mut console, (&cpu).into())?;
                     if mode == Mode::Bench && (!workload || step != progress.session.benchmark_step)
                     {
                         progress
@@ -338,7 +340,7 @@ pub fn run(options: Options<'_>) -> Result<(), String> {
     let path = options.path;
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     if options.arm {
-        return crate::arm::run_linux(&bytes, options.backends);
+        return crate::arm::run_linux(&bytes, options.backends, options.mode);
     }
     let image = Image::load(&bytes, options.mib, options.disk)?;
     let seed = Path::new(path).with_file_name("rootfs.ext2");

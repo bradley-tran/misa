@@ -598,7 +598,7 @@ fn cache_eviction_preserves_stubs_bindings_and_data_mappings() {
         r[7] = RESULT_CALL;
         assert_eq!(m.execute(BLOCK_WORDS).unwrap(), Stop::Result(42));
         assert_eq!(m.translations, 513);
-        assert!(m.vm.flushes > 0);
+        assert!(m.vm.cache.flushes > 0);
         assert_eq!(m.vm.context().refills, 1);
         assert_eq!(m.vm.context().left, BLOCK_LIMIT - 513);
     }

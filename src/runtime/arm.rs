@@ -2,7 +2,7 @@
 use super::{install_shadow, invalidate_mappings, stop};
 use crate::{
     abi::*,
-    arm_system::{Context, Effect, FETCH_FAULT, USER_ACCESS, SWAP_ACCESS, mmu},
+    arm_system::{Context, Effect, FETCH_FAULT, SWAP_ACCESS, USER_ACCESS, mmu},
 };
 
 // SAFETY: called only from the single VP with the host stopped. Each
@@ -21,8 +21,30 @@ unsafe fn memory<'a>() -> (&'a mut Context, &'a [u32]) {
 
 #[unsafe(no_mangle)]
 extern "C" fn arm_fetch() -> u32 {
+    fetch::<false>()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn arm_reuse_fetch() -> u32 {
+    fetch::<true>()
+}
+
+// One permissions walk serves both reuse and translation. A denied fetch
+// takes the ordinary abort path exactly once, even with a matching L2 tag.
+fn fetch<const REUSE: bool>() -> u32 {
     let (ctx, ram) = unsafe { memory() };
-    let pc = ctx.exec.key as u32 & !1;
+    let key = ctx.exec.key as u32;
+    let pc = key & !1;
+    let index = HIGH + RAM + core::mem::size_of_val(ram);
+    let candidate = if REUSE {
+        ctx.reuse.probes += 1;
+        // SAFETY: only the reuse dispatcher has this read-only mapping
+        // following guest RAM. The slot hash yields a 16-bit index.
+        let block = unsafe { *(index as *const CachedBlock).add(CachedBlock::slot(key)) };
+        (ctx.exec.key == u64::from(key) && block.matches_arm(key)).then_some(block)
+    } else {
+        None
+    };
     match mmu::walk(ram, &ctx.sys, pc, false) {
         Ok(hit) => {
             ctx.fetch_pa = hit.pa as u32;
@@ -33,6 +55,17 @@ extern "C" fn arm_fetch() -> u32 {
             {
                 ctx.board.fetch_va = pc;
                 ctx.board.fetch_pa = ctx.fetch_pa;
+            }
+            if let Some(block) = candidate {
+                if same_instructions(ram, hit.pa, index, block) {
+                    let target = index + L2_INDEX + L2_SOURCE + block.code as usize;
+                    let slot = HIGH + dispatch_slot(ctx.exec.key);
+                    // SAFETY: the single VP owns the aligned two-qword L1 slot.
+                    unsafe { (slot as *mut [u64; 2]).write([ctx.exec.key, target as u64]) };
+                    ctx.reuse.hits += 1;
+                    return 2;
+                }
+                ctx.reuse.changed += 1;
             }
             // A Thumb call may need the first halfword of a discontiguous
             // subpage. Pass any lookahead fault to the translator, which
@@ -52,6 +85,9 @@ extern "C" fn arm_fetch() -> u32 {
             1
         }
         Err(fsr) => {
+            if candidate.is_some() {
+                ctx.reuse.denied += 1;
+            }
             ctx.exec.left -= 1;
             ctx.exec.fault_kind = FETCH_FAULT;
             ctx.exec.fault_va = pc;
@@ -59,6 +95,36 @@ extern "C" fn arm_fetch() -> u32 {
             0
         }
     }
+}
+
+// The walker preserves the low 10 bits. matches_arm bounds the entire
+// block to that subpage and bounds the aligned read-only snapshot.
+fn same_instructions(ram: &[u32], pa: usize, index: usize, block: CachedBlock) -> bool {
+    let source = index + L2_INDEX + block.source as usize;
+    if block.pc & 1 == 0 {
+        for i in 0..block.bytes as usize / 4 {
+            // SAFETY: each snapshot word lies inside the checked range.
+            let Some(&word) = ram.get(pa / 4 + i) else {
+                stop::<BUG>()
+            };
+            if word != unsafe { *(source as *const u32).add(i) } {
+                return false;
+            }
+        }
+    } else {
+        for i in 0..block.bytes as usize / 2 {
+            let offset = pa + i * 2;
+            let Some(&word) = ram.get(offset / 4) else {
+                stop::<BUG>()
+            };
+            let half = (word >> ((offset & 2) * 8)) as u16;
+            // SAFETY: each snapshot halfword lies inside the checked range.
+            if half != unsafe { *(source as *const u16).add(i) } {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[unsafe(no_mangle)]

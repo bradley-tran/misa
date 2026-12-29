@@ -16,6 +16,8 @@ Misa translates guest instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
 whether the x64 MMU can accelerate RISC-V Sv32 and ARMv5TE data accesses.
 
+The [v0.6.3 measurements](benchmarks/v0.6.3/report.md) compare time to the
+ARM Linux prompt and time to run shell commands with and without block reuse.
 The [v0.4.1 measurements](benchmarks/v0.4.1/report.md) compare Linux
 with and without translated block reuse on all four public backends.
 The [v0.4.0 report](benchmarks/v0.4.0/report.md) compares shadow paging and
@@ -235,9 +237,10 @@ Compare both image digests before and after.
 
 ## Boot ARM Linux
 
-**Rebuild the ARM image when upgrading from v0.6.1.** Build the kernel and
-embedded BusyBox with Docker Buildx, then start the shell from a Windows
-console. The first build also compiles an ARM musl toolchain.
+Keep the existing v0.6.2 image. **Rebuild when upgrading from v0.6.1.**
+For a new installation, build the kernel and embedded BusyBox with Docker
+Buildx, then start the shell from a Windows console. The first build also
+compiles an ARM musl toolchain.
 
 ```powershell
 .\linux\build.ps1 -Arch arm
@@ -252,7 +255,8 @@ a stuck guest. All files disappear on shutdown. ARM never opens a disk.
 ARM uses 128 MiB of RAM and defaults to shadow paging. Select
 `--backend tlb256` to use the software TLB. The default mode and `--shell`
 both open a live session. `--ram-only` is optional for shell and smoke runs.
-Use `--backend all` with either unattended mode.
+Use `--backend all` with `--timer` or `--smoke`. Both backends use
+[translated block reuse](#arm-linux-translation-cache) by default.
 
 ```powershell
 cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --timer --backend all
@@ -272,7 +276,9 @@ platform tests and repeat both unattended modes twice per backend.
 Inspect `serial.log` and `status.txt` under `target/misa-linux/arm/<backend>/`.
 The script archives each attempt under `target/misa-linux/arm/smoke/`.
 Status includes CPU and fault state, translations, timer and UART activity,
-idle ticks, session progress, PIDs and the poweroff event. Timer checks
+idle ticks, session progress, PIDs and the poweroff event. The `cache`
+line reports L2 probes, hits, source mismatches and rejected fetches.
+The script checks L2 activity and matching transcripts for each mode. Timer checks
 have 120 seconds. Automated sessions and live startup have 300 seconds.
 There is no time limit after the live prompt appears.
 
@@ -284,6 +290,49 @@ with an ARM [inittab](linux/arm-inittab). Find `Image`, `System.map`,
 BusyBox, its ELF report, resolved configurations and `SHA256SUMS` in
 `target/misa-linux/arm/`. Run `.\linux\build.ps1 -Arch arm -Rebuild`
 to regenerate the artifacts with cached toolchains and compare digests.
+
+### ARM Linux translation cache
+
+ARM Linux uses 8 MiB of partition storage beyond the 128 MiB of guest RAM.
+The [cache](src/whp/cache.rs) holds a 65,536-entry index, 1 MiB of
+instruction snapshots and 6 MiB of generated x64 code. Each boot starts
+with empty caches. ARM ELF programs and register benchmarks keep their
+single-level dispatcher.
+
+After an L1 miss, the [runtime](src/runtime/arm.rs) checks the full virtual
+PC and ARM or Thumb state. It walks the current mapping and compares
+every instruction byte in the block. An exact match restores the L1
+entry inside WHP, even if the physical address changed. A denied fetch
+takes a prefetch abort. Changed code goes back to the translator.
+
+Instruction snapshots fit within a single 1 KiB subpage. A Thumb call
+that crosses this boundary stays in L1 because the second halfword can
+have different permissions or map to a noncontiguous physical address.
+Exception entry, mode changes and CP15 maintenance still clear L1 as
+before. Recycling code or snapshot storage clears both levels.
+
+### Measure ARM Linux block reuse
+
+```powershell
+cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --bench --compare-cache --quick
+cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --bench --compare-cache
+```
+
+The [paired benchmark](src/arm/program/linux/measure.rs) runs shadow and
+TLB256 with the classic 1 MiB code cache and with reuse. It rotates the
+backend order and reverses each pair every round. One warm-up precedes
+11 measured rounds, or three with `--quick`.
+
+Boot time runs from first guest entry to the first validated `misa#` prompt.
+Shell time covers creating a child process, writing and hashing a file,
+and returning to the prompt. The remaining sleep and poweroff checks run
+outside both intervals. The runner compares registers, CP15, virtual time
+and device state at both prompts and shutdown, plus complete serial logs.
+
+Find `samples.csv`, `summary.csv`, `host.json` and per-run logs under
+`target/misa-bench/linux/arm/compare-cache/` or its `quick/` subdirectory.
+The [reference report](benchmarks/v0.6.3/report.md) covers the combined
+effect of block reuse and additional code capacity.
 
 ### ARM Linux platform
 
@@ -794,7 +843,7 @@ The RV32 execution path works as follows.
 
 ### Linux translation cache
 
-After a first-level (L1) miss, the runtime probes a 65,536-entry table
+After a first-level (L1) miss, the RV32 runtime probes a 65,536-entry table
 (L2) indexed by a hash of the guest PC. A matching PC identifies a
 candidate. The runtime performs a fresh instruction fetch through the
 Sv32 walker, including execute and privilege checks and the accessed-bit
@@ -886,4 +935,6 @@ register shift boundaries, multiplication, signed loads, scaled offsets
 and PC writes. The [ARM Linux tests](src/arm/program/linux/tests.rs)
 exercise translated device accesses, IRQ masking, delivery inside cached
 loops, bank restoration, rearming, simultaneous timer and UART events,
-FIFO backpressure, idle wakeup and poweroff.
+FIFO backpressure, idle wakeup and poweroff. The cache tests cover
+both instruction sets at one PC, discontiguous Thumb calls, remaps,
+permission changes, instruction patches and eviction.

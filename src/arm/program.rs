@@ -48,13 +48,13 @@ struct Machine<'a> {
 }
 
 impl<'a> Machine<'a> {
-    fn services(plan: Plan, linux: bool) -> Plan {
+    fn services(plan: Plan, linux: Option<CacheMode>) -> Plan {
         let v = crate::whp::vectors();
         plan.with_services(crate::execution::Services {
-            dispatch: if linux {
-                v.arm_linux_dispatch
-            } else {
-                v.arm_dispatch
+            dispatch: match linux {
+                Some(CacheMode::Reuse) => v.arm_reuse_dispatch,
+                Some(CacheMode::Classic) => v.arm_linux_dispatch,
+                None => v.arm_dispatch,
             },
             handler: v.arm_fault,
             refill: v.arm_refill,
@@ -64,7 +64,7 @@ impl<'a> Machine<'a> {
     }
 
     fn supervisor(image: &'a ArmImage, backend: Backend, plan: Plan) -> Result<Self, String> {
-        Self::new(image, backend, Self::services(plan, false))
+        Self::new(image, backend, Self::services(plan, None))
     }
 
     fn new(image: &'a ArmImage, backend: Backend, plan: Plan) -> Result<Self, String> {
@@ -116,7 +116,7 @@ impl<'a> Machine<'a> {
             (image.ram.as_slice(), at, PAGE, suffix, 0)
         };
         let remaining = span - at % span;
-        let code = if key & 1 != 0 {
+        let (code, bytes) = if key & 1 != 0 {
             let n = limit.min(remaining / 2);
             let end = at + n * 2;
             let mut halves = [[0; 2]; BLOCK_WORDS + 1];
@@ -132,16 +132,26 @@ impl<'a> Machine<'a> {
             } else {
                 n
             };
-            jit::thumb::block(&halves[..count], n, fsr, pc, &self.plan, self.backend)
+            let (code, used) =
+                jit::thumb::block(&halves[..count], n, fsr, pc, &self.plan, self.backend);
+            (code, used * 2)
         } else {
             let n = limit.min(remaining / 4);
             let mut words = [0; BLOCK_WORDS];
             for (word, chunk) in words.iter_mut().zip(ram[at..at + n * 4].as_chunks::<4>().0) {
                 *word = u32::from_le_bytes(*chunk);
             }
-            jit::block(&words[..n], pc, &self.plan, self.backend, false)?.0
+            let (code, used) = jit::block(&words[..n], pc, &self.plan, self.backend, false)?;
+            (code, used * 4)
         };
-        self.vm.install(key.into(), &code)?;
+        // A call across a 1 KiB boundary may depend on another mapping
+        // or on the fault status of its suffix. Keep it local to L1.
+        let snapshot = if bytes <= remaining {
+            at..at + bytes
+        } else {
+            0..0
+        };
+        self.vm.install(key.into(), &code, snapshot)?;
         self.translations += 1;
         Ok(true)
     }
@@ -282,7 +292,7 @@ pub fn run_elf(bytes: &[u8], selection: &[Backend], supervisor: bool) -> Result<
             BLOCK_LIMIT - ctx.left,
             machine.translations,
             vm.code_bytes,
-            vm.flushes,
+            vm.cache.flushes,
             machine.returns
         );
     }

@@ -26,7 +26,7 @@ vectors:
     .quad legacy_dispatch, native_dispatch, legacy_fault, native_fault, flat_refill, exit_trap
     .quad mapped_fault, mapped_refill
     .quad arm_dispatch, arm_fault, arm_refill, arm_trap, arm_instruction
-    .quad arm_linux_dispatch
+    .quad arm_linux_dispatch, arm_reuse_dispatch
 trap:
     // Reached from the JIT, a redirected #PF, or a host fetch failure.
     // A data miss can instead request host MMIO. In both cases unwind
@@ -131,7 +131,7 @@ arm_dispatch:
     cmp dword ptr [r15 + {exec_left}], 0
     je exit_budget
     lookup 0, arm_miss, {exec_key}, {exec_left}, 1
-arm_linux_dispatch:
+    .macro arm_poll
     cmp dword ptr [r15 + {arm_event}], 0
     jne arm_event
     cmp dword ptr [r15 + {arm_used}], {arm_limit}
@@ -139,30 +139,48 @@ arm_linux_dispatch:
     cmp dword ptr [r15 + {exec_left}], 0
     je exit_budget
     test byte ptr [r15 + {arm_control}], 128
-    jnz arm_lookup
+    jnz 1f
     mov rax, [r15 + {arm_ticks}]
     cmp rax, [r15 + {arm_deadline}]
-    jb arm_lookup
+    jb 1f
     // The trap stub saves every live pin before switching banks.
     mov dword ptr [r15 + {exec_kind}], {board_irq}
     jmp [r15 + {exec_trap}]
+1:
+    .endm
 arm_event:
     mov edx, {arm_event_port}
     jmp [r15 + {leave}]
-arm_lookup:
-    lookup {arm_ticks}, arm_miss, {exec_key}, {exec_left}, 1
-arm_miss:
+
+    .macro checked_fetch helper
     // Fetch checks only CP15 and memory. Keep the volatile pins live
     // until the normal leave or synchronized trap stub saves them.
     push r9
     push r10
     push r11
     sub rsp, 40
-    call arm_fetch
+    call \helper
     add rsp, 40
     pop r11
     pop r10
     pop r9
+    .endm
+arm_reuse_dispatch:
+    arm_poll
+arm_retry:
+    lookup {arm_ticks}, arm_probe, {exec_key}, {exec_left}, 1
+arm_probe:
+    checked_fetch arm_reuse_fetch
+    // Rejoin after IRQ polling. Only lookup charges a tick for a hit.
+    cmp eax, 2
+    je arm_retry
+    jmp arm_fetched
+arm_linux_dispatch:
+    arm_poll
+    lookup {arm_ticks}, arm_miss, {exec_key}, {exec_left}, 1
+arm_miss:
+    checked_fetch arm_fetch
+arm_fetched:
     test eax, eax
     jnz exit_miss
     jmp [r15 + {exec_trap}]
@@ -375,7 +393,7 @@ extern "C" fn reuse_block() -> u32 {
     // machine's fixed backend/profile. A new physical page is fine if equal.
     let saved = (index + L2_INDEX + block.source as usize) as *const u32;
     let start = fetch.pa / 4;
-    let Some(words) = ram.get(start..start + block.words as usize) else {
+    let Some(words) = ram.get(start..start + block.bytes as usize / 4) else {
         stop::<BUG>();
     };
     for (i, &word) in words.iter().enumerate() {

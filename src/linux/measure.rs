@@ -100,7 +100,7 @@ impl Meter {
     }
 }
 
-fn variants(compare: bool, round: usize, backend: usize) -> &'static [CacheMode] {
+pub(crate) fn variants(compare: bool, round: usize, backend: usize) -> &'static [CacheMode] {
     use CacheMode::*;
     if !compare {
         &[Reuse]
@@ -213,7 +213,7 @@ pub(super) fn run(image: &Image, seed: &Path, quick: bool, compare: bool) -> Res
         }
     }
     let summary = if compare {
-        cache_summary(&classic, &reuse)
+        cache_summary(&PHASES, &Backend::ALL, &classic, &reuse)
     } else {
         backend_summary(&reuse)
     };
@@ -248,12 +248,17 @@ fn backend_summary(times: &[Round]) -> String {
     summary
 }
 
-fn cache_summary(classic: &[Round], reuse: &[Round]) -> String {
+pub(crate) fn cache_summary<const P: usize, const B: usize>(
+    phases: &[&str; P],
+    backends: &[Backend; B],
+    classic: &[[[f64; P]; B]],
+    reuse: &[[[f64; P]; B]],
+) -> String {
     let mut summary = String::from(
         "phase,backend,classic_q1_ns,classic_median_ns,classic_q3_ns,reuse_q1_ns,reuse_median_ns,reuse_q3_ns,paired_q1_ns,paired_median_ns,paired_q3_ns,reduction_pct\n",
     );
-    for (i, phase) in PHASES.iter().enumerate() {
-        for (j, backend) in Backend::ALL.iter().enumerate() {
+    for (i, phase) in phases.iter().enumerate() {
+        for (j, backend) in backends.iter().enumerate() {
             let a = quartiles(classic.iter().map(|r| r[j][i]));
             let b = quartiles(reuse.iter().map(|r| r[j][i]));
             let d = quartiles(reuse.iter().zip(classic).map(|(b, a)| b[j][i] - a[j][i]));
@@ -306,7 +311,7 @@ mod tests {
         let rounds = |values: [f64; 3]| values.map(|n| [[n; 4]; 4]);
         let classic = rounds([100., 120., 90.]);
         let reuse = rounds([85., 80., 60.]);
-        let csv = cache_summary(&classic, &reuse);
+        let csv = cache_summary(&PHASES, &Backend::ALL, &classic, &reuse);
         assert_eq!(csv.lines().count(), 17);
         assert_eq!(
             csv.lines().nth(1),

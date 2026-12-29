@@ -334,20 +334,23 @@ pub struct FlatVm {
     vm: Vm,
     ram_bytes: usize,
     entry: u64,
-    first_free: usize,
-    next: usize,
+    pub cache: whp::CodeCache,
     pub code_bytes: usize,
-    pub flushes: usize,
 }
 
 impl FlatVm {
     pub fn new(backend: Backend, plan: &Plan, blocks: &[(u64, Code)]) -> Result<Self, String> {
-        Self::start(backend, plan, blocks, None, RAM_SIZE)
+        Self::start(backend, plan, blocks, None, RAM_SIZE, CacheMode::Classic)
     }
 
-    pub fn managed(backend: Backend, plan: &Plan, ram_bytes: usize) -> Result<Self, String> {
+    pub fn managed(
+        backend: Backend,
+        plan: &Plan,
+        ram_bytes: usize,
+        cache: CacheMode,
+    ) -> Result<Self, String> {
         assert!(plan.managed());
-        Self::start(backend, plan, &[], None, ram_bytes)
+        Self::start(backend, plan, &[], None, ram_bytes, cache)
     }
 
     pub fn mapped(
@@ -356,7 +359,14 @@ impl FlatVm {
         permissions: &[u8; FLAT_PAGES],
     ) -> Result<Self, String> {
         assert!(!plan.legacy);
-        Self::start(backend, plan, &[], Some(permissions), RAM_SIZE)
+        Self::start(
+            backend,
+            plan,
+            &[],
+            Some(permissions),
+            RAM_SIZE,
+            CacheMode::Classic,
+        )
     }
 
     fn start(
@@ -365,8 +375,9 @@ impl FlatVm {
         blocks: &[(u64, Code)],
         permissions: Option<&[u8; FLAT_PAGES]>,
         ram_bytes: usize,
+        cache: CacheMode,
     ) -> Result<Self, String> {
-        let mut vm = Vm::new(ram_bytes, CacheMode::Classic)?;
+        let mut vm = Vm::new(ram_bytes, cache)?;
         let v = whp::vectors();
         let (dispatch, handler, refill) = if let Some(runtime) = &plan.runtime {
             assert!(permissions.is_none());
@@ -422,10 +433,8 @@ impl FlatVm {
             vm,
             ram_bytes,
             entry,
-            first_free: next,
-            next,
+            cache: whp::CodeCache::new(cache, ram_bytes, next),
             code_bytes: next - CODE_CACHE,
-            flushes: 0,
         };
         *machine.context() = Execution {
             tlb_mask: backend.entries().saturating_sub(1) as u32,
@@ -437,23 +446,15 @@ impl FlatVm {
         Ok(machine)
     }
 
-    // Only the stopped VP's host may replace a slot or recycle the arena.
-    // Entry and leave stubs stay resident below the first generated block.
-    pub fn install(&mut self, key: u64, code: &Code) -> Result<(), String> {
-        let len = code.0.len();
-        if len > SHADOW - self.first_free {
-            return Err("translated block exceeds code cache".into());
-        }
-        let mem = self.vm.memory();
-        if self.next + len > SHADOW {
-            mem[DISPATCH_TABLE..DISPATCH_TABLE + DISPATCH_SLOTS * SLOT_SIZE].fill(0);
-            self.next = self.first_free;
-            self.flushes += 1;
-        }
-        mem[self.next..self.next + len].copy_from_slice(&code.0);
-        whp::publish(mem, key, (HIGH + self.next) as u64);
-        self.next += len;
-        self.code_bytes += len;
+    pub fn install(
+        &mut self,
+        key: u64,
+        code: &Code,
+        snapshot: std::ops::Range<usize>,
+    ) -> Result<(), String> {
+        self.cache
+            .install(self.vm.memory(), key, &code.0, snapshot)?;
+        self.code_bytes += code.0.len();
         self.resume()
     }
 

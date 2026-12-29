@@ -57,6 +57,7 @@ pub struct Vectors {
     pub arm_trap: u64,
     pub arm_instruction: u64,
     pub arm_linux_dispatch: u64,
+    pub arm_reuse_dispatch: u64,
 }
 
 // Common prefix of an execution context. Guest registers and flags follow
@@ -101,21 +102,35 @@ pub struct CachedBlock {
     pub pc: u32,
     pub code: u32,
     pub source: u32,
-    pub words: u32, // zero is vacant, including at PC zero
+    pub bytes: u32, // zero is vacant, including at PC zero
 }
 
 impl CachedBlock {
     pub fn slot(pc: u32) -> usize {
-        ((pc >> 2).wrapping_mul(0x9e37_79b9) >> 16) as usize
+        (pc.rotate_right(2).wrapping_mul(0x9e37_79b9) >> 16) as usize
     }
 
     pub fn matches(&self, pc: u32) -> bool {
-        self.pc == pc
-            && pc & 3 == 0
-            && (1..=BLOCK_WORDS).contains(&(self.words as usize))
-            && pc as usize % PAGE + self.words as usize * 4 <= PAGE
+        pc & 3 == 0 && self.valid(pc, PAGE, 4, BLOCK_WORDS)
+    }
+
+    pub fn matches_arm(&self, key: u32) -> bool {
+        if key & 1 != 0 {
+            // The last Thumb call may consume a lookahead halfword.
+            self.valid(key, 1024, 2, BLOCK_WORDS + 1)
+        } else {
+            key & 3 == 0 && self.valid(key, 1024, 4, BLOCK_WORDS)
+        }
+    }
+
+    fn valid(&self, key: u32, span: usize, width: usize, limit: usize) -> bool {
+        let bytes = self.bytes as usize;
+        self.pc == key
+            && (width..=limit * width).contains(&bytes)
+            && bytes.is_multiple_of(width)
+            && (key as usize & !1) % span + bytes <= span
             && self.source & 3 == 0
-            && self.source as usize + self.words as usize * 4 <= L2_SOURCE
+            && self.source as usize + bytes <= L2_SOURCE
             && (self.code as usize) < L2_CODE
     }
 }
@@ -366,7 +381,7 @@ mod tests {
     fn cached_blocks_require_the_full_pc_and_bounded_offsets() {
         assert!(!CachedBlock::default().matches(0));
         let first = CachedBlock {
-            words: 1,
+            bytes: 4,
             ..CachedBlock::default()
         };
         assert!(first.matches(0));
@@ -381,15 +396,18 @@ mod tests {
             pc: 0xffff_fffc,
             code: L2_CODE as u32 - 1,
             source: L2_SOURCE as u32 - 4,
-            words: 1,
+            bytes: 4,
         };
         assert!(last.matches(last.pc));
         for invalid in [
             CachedBlock { pc: 2, ..first },
-            CachedBlock { words: 65, ..first },
+            CachedBlock {
+                bytes: 260,
+                ..first
+            },
             CachedBlock {
                 pc: 4092,
-                words: 2,
+                bytes: 8,
                 ..first
             },
             CachedBlock { source: 3, ..first },
@@ -404,6 +422,35 @@ mod tests {
         ] {
             assert!(!invalid.matches(invalid.pc));
         }
+    }
+
+    #[test]
+    fn arm_snapshots_require_mode_alignment_and_one_subpage() {
+        let matches = |pc, bytes| {
+            CachedBlock {
+                pc,
+                bytes,
+                ..CachedBlock::default()
+            }
+            .matches_arm(pc)
+        };
+        assert!(matches(0, 256));
+        assert!(!matches(0, 258));
+        assert!(!matches(2, 4));
+        assert!(!matches(1020, 8));
+        assert!(matches(1023, 2));
+        assert!(!matches(1023, 4));
+        assert!(matches(3, 130));
+        assert!(!matches(3, 131));
+        assert!(!matches(3, 132));
+        assert!(!matches(3, 0));
+        assert_ne!(CachedBlock::slot(0), CachedBlock::slot(1));
+        assert_ne!(CachedBlock::slot(1), CachedBlock::slot(3));
+        let arm = CachedBlock {
+            bytes: 4,
+            ..CachedBlock::default()
+        };
+        assert!(!arm.matches_arm(1));
     }
 
     #[test]

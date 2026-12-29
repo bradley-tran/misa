@@ -9,7 +9,7 @@ pub(crate) mod devices;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod disk;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
-mod measure;
+pub(crate) mod measure;
 pub mod sbi;
 pub(crate) mod session;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
@@ -97,12 +97,11 @@ impl<'a> Options<'a> {
         }
         let mode = mode.unwrap_or(Mode::Shell);
         let arm = arch == Some("arm");
-        if arm
-            && (mode == Mode::Bench
-                || mib.unwrap_or(128) != 128
-                || (mode == Mode::Timer && ram_only))
-        {
-            return Err("ARM Linux requires 128 MiB and supports --shell, --smoke or --timer (--ram-only is for sessions)".into());
+        if arm && (mib.unwrap_or(128) != 128 || (mode == Mode::Timer && ram_only)) {
+            return Err("ARM Linux requires 128 MiB (--ram-only is for sessions)".into());
+        }
+        if arm && mode == Mode::Bench && !compare_cache {
+            return Err("ARM Linux --bench requires --compare-cache".into());
         }
         if arm
             && selection.is_some_and(|s| {
@@ -122,7 +121,7 @@ impl<'a> Options<'a> {
                 || mib.unwrap_or(128) != 128
                 || selection.is_some_and(|b| b != Backend::ALL))
         {
-            return Err("--bench requires a disk, 128 MiB and all backends".into());
+            return Err("--bench requires 128 MiB, all backends and no --ram-only flag".into());
         }
         let backends = selection.unwrap_or(if mode == Mode::Bench {
             &Backend::ALL
@@ -345,6 +344,23 @@ mod tests {
             assert!(Options::parse(&args).is_err(), "{args:?}");
         }
         assert!(Options::parse(&["Image", "--arch", "arm64"]).is_err());
+        let bench = ["Image", "--arch", "arm", "--bench", "--compare-cache"];
+        let options = Options::parse(&bench).unwrap();
+        assert!(options.arm && !options.disk && options.compare_cache && !options.quick);
+        assert_eq!(options.backends, Backend::ALL);
+        let mut args = bench.to_vec();
+        args.extend(["--quick", "--backend", "all"]);
+        assert!(Options::parse(&args).unwrap().quick);
+        for flags in [
+            &["--ram-only"][..],
+            &["--backend", "shadow"],
+            &["--ram", "64"],
+            &["--smoke"],
+        ] {
+            let mut args = bench.to_vec();
+            args.extend_from_slice(flags);
+            assert!(Options::parse(&args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

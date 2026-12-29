@@ -101,6 +101,8 @@ fn memory(code: &mut Code, plan: &Plan, backend: Backend, pc: u32, h: u32) {
 
 // A call consumes two halfwords but always terminates the block. 'n'
 // excludes the optional lookahead halfword, which is only a legal suffix.
+// Return the number of halfwords needed, including an inaccessible suffix.
+// This keeps any block with a deferred fetch fault out of L2.
 pub(in crate::arm) fn block(
     halves: &[[u8; 2]],
     n: usize,
@@ -108,7 +110,7 @@ pub(in crate::arm) fn block(
     start: u32,
     plan: &Plan,
     backend: Backend,
-) -> Code {
+) -> (Code, usize) {
     let mut code = Code::default();
     for (i, &bytes) in halves[..n].iter().enumerate() {
         let pc = start + 2 * i as u32;
@@ -117,7 +119,7 @@ pub(in crate::arm) fn block(
         let supported = match h {
             0x4700..=0x47ff if h & 7 == 0 && h & 0x78 != 0x78 => {
                 branch_register(&mut code, plan, key, (h >> 3 & 15) as usize, h & 128 != 0);
-                return code;
+                return (code, i + 1);
             }
             0x4800..=0x7fff | 0x9000..=0x9fff if h & 0xf200 != 0x5200 => {
                 memory(&mut code, plan, backend, pc, h);
@@ -131,7 +133,7 @@ pub(in crate::arm) fn block(
                 }
                 let ok = multiple(&mut code, plan, backend, key, Multiple::stack(list, pop));
                 if ok && list & 0x8000 != 0 {
-                    return code;
+                    return (code, i + 1);
                 }
                 ok
             }
@@ -168,7 +170,7 @@ pub(in crate::arm) fn block(
                     plan.key32(&mut code, key.wrapping_add(2));
                     code.dispatch();
                 }
-                return code;
+                return (code, i + 1);
             }
             0xdf00..=0xdfff => {
                 plan.key32(&mut code, key);
@@ -177,7 +179,7 @@ pub(in crate::arm) fn block(
                 } else {
                     code.stop(RESULT);
                 }
-                return code;
+                return (code, i + 1);
             }
             0xf000..=0xf7ff => {
                 let Some(&bytes) = halves.get(i + 1) else {
@@ -186,7 +188,7 @@ pub(in crate::arm) fn block(
                         code.put32(offset_of!(Execution, fault_va), pc.wrapping_add(2));
                     }
                     fault(&mut code, plan, key, FETCH_FAULT);
-                    return code;
+                    return (code, i + 2);
                 };
                 let tail = u32::from(u16::from_le_bytes(bytes));
                 let high = ((h << 21) as i32) >> 9;
@@ -198,22 +200,22 @@ pub(in crate::arm) fn block(
                     0xe800..=0xefff if tail & 1 == 0 => addr & !3,
                     _ => {
                         fault(&mut code, plan, key, INSTRUCTION_FAULT);
-                        return code;
+                        return (code, i + 2);
                     }
                 };
                 link(&mut code, plan, key.wrapping_add(4));
                 plan.key32(&mut code, target);
                 code.dispatch();
-                return code;
+                return (code, i + 2);
             }
             _ => data(&mut code, plan, h),
         };
         if !supported {
             fault(&mut code, plan, key, INSTRUCTION_FAULT);
-            return code;
+            return (code, i + 1);
         }
     }
     plan.key32(&mut code, start.wrapping_add(2 * n as u32) | 1);
     code.dispatch();
-    code
+    (code, n)
 }

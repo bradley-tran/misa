@@ -18,7 +18,7 @@ const INT_ENABLE: u32 = 32;
 const ONE_SHOT: u32 = 1;
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 struct Counter {
     load: u32,
     control: u32,
@@ -98,6 +98,7 @@ const RT: u32 = 1 << 6;
 // PL011 programmed I/O. Output drains immediately. Input is staged by
 // the host only while the VP is stopped, with excess bytes kept on the host.
 #[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Uart {
     fifo: [u8; 16],
     head: u32,
@@ -189,6 +190,7 @@ impl Uart {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Board {
     pub ram_bytes: u32,
     pub ticks: u64,

@@ -4,7 +4,7 @@ use crate::{
     elf::Image,
     jit,
     sv32::{self, *},
-    whp::{self, Vm},
+    whp::{self, CodeCache, Vm},
 };
 
 pub const ROOT: usize = PAGE;
@@ -85,68 +85,6 @@ fn setup_guest(mem: &mut [u8], program: &[u32]) {
     words[(ROM + VECTOR_OFFSET) / 4..(ROM + PAGE) / 4].copy_from_slice(&HANDLER);
 }
 
-// Both arenas are append-only. The host publishes blocks only while the VP
-// is stopped, and clears every entry point before recycling either arena.
-struct CodeCache {
-    index: Option<usize>,
-    next: usize,
-    source: usize,
-    flushes: usize,
-}
-
-impl CodeCache {
-    fn new(mode: CacheMode, ram_bytes: usize) -> Self {
-        Self {
-            index: (mode == CacheMode::Reuse).then_some(RAM + ram_bytes),
-            next: 0,
-            source: 0,
-            flushes: 0,
-        }
-    }
-
-    fn install(&mut self, mem: &mut [u8], pc: u32, code: &[u8], pa: usize, words: usize) {
-        let (base, capacity) = match self.index {
-            Some(index) => (index + L2_INDEX + L2_SOURCE, L2_CODE),
-            None => (CODE_CACHE, SHADOW - CODE_CACHE),
-        };
-        assert!(code.len() <= capacity);
-        let bytes = words * 4;
-        if self.next + code.len() > capacity || self.source + bytes > L2_SOURCE {
-            mem[DISPATCH_TABLE..DISPATCH_TABLE + DISPATCH_SLOTS * SLOT_SIZE].fill(0);
-            if let Some(index) = self.index {
-                mem[index..index + L2_INDEX].fill(0);
-            }
-            self.next = 0;
-            self.source = 0;
-            self.flushes += 1;
-        }
-        let entry = base + self.next;
-        mem[entry..entry + code.len()].copy_from_slice(code);
-        if let Some(index) = self.index {
-            let block = CachedBlock {
-                pc,
-                code: self.next as u32,
-                source: self.source as u32,
-                words: words as u32,
-            };
-            debug_assert!(block.matches(pc) && RAM + pa + bytes <= index);
-            mem.copy_within(RAM + pa..RAM + pa + bytes, index + L2_INDEX + self.source);
-            let at = index + CachedBlock::slot(pc) * size_of::<CachedBlock>();
-            // SAFETY: the slice covers a complete record, with no padding.
-            // The VP is stopped and will read it through the read-only map.
-            unsafe {
-                mem[at..at + size_of::<CachedBlock>()]
-                    .as_mut_ptr()
-                    .cast::<CachedBlock>()
-                    .write_unaligned(block)
-            };
-            self.source += bytes;
-        }
-        whp::publish(mem, pc.into(), (HIGH + entry) as u64);
-        self.next += code.len();
-    }
-}
-
 pub struct Machine {
     vm: Vm,
     dispatch: u64,
@@ -224,7 +162,7 @@ impl Machine {
             trap,
             backend,
             profile,
-            cache: CodeCache::new(cache, ram_bytes),
+            cache: CodeCache::new(cache, ram_bytes, CODE_CACHE),
             emitted: 0,
             whp_returns: 0,
             translations: 0,
@@ -302,9 +240,15 @@ impl Machine {
         if clear_prefix {
             code.splice(..0, jit::clear_prefix(backend));
         }
-        debug_assert!(!step || self.cache.index.is_none());
+        debug_assert!(!step || !self.cache.reuse());
         self.cache
-            .install(self.vm.memory(), pc, &code, fetch.pa, consumed);
+            .install(
+                self.vm.memory(),
+                pc.into(),
+                &code,
+                fetch.pa..fetch.pa + 4 * consumed,
+            )
+            .expect("RV32 block exceeds code cache");
         self.emitted += code.len();
         self.translations += 1;
         Ok(())
@@ -438,36 +382,6 @@ pub static WHP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 mod tests {
     use super::*;
 
-    #[test]
-    fn either_full_arena_discards_both_levels_before_reuse() {
-        let index = RAM + RAM_SIZE;
-        let mut backing = vec![0u32; (index + L2_SIZE) / 4];
-        let mem = object::pod::bytes_of_slice_mut(&mut backing);
-        for code_full in [true, false] {
-            let mut cache = CodeCache::new(CacheMode::Reuse, RAM_SIZE);
-            cache.next = if code_full { L2_CODE - 1 } else { 0 };
-            cache.source = if code_full { 0 } else { L2_SOURCE - 4 };
-            mem[RAM..RAM + 8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-            cache.install(mem, 0, &[0x90], 0, 1);
-            assert_eq!(cache.flushes, 0);
-            assert_ne!(
-                &mem[DISPATCH_TABLE..DISPATCH_TABLE + SLOT_SIZE],
-                &[0; SLOT_SIZE]
-            );
-            assert_ne!(&mem[index..index + 16], &[0; 16]);
-            cache.install(mem, 4, &[0xcc], 4, 1);
-            assert_eq!((cache.flushes, cache.next, cache.source), (1, 1, 4));
-            assert_eq!(
-                &mem[DISPATCH_TABLE..DISPATCH_TABLE + SLOT_SIZE],
-                &[0; SLOT_SIZE]
-            );
-            assert_eq!(&mem[index..index + 16], &[0; 16]);
-            let source = index + L2_INDEX;
-            assert_eq!(&mem[source..source + 4], &[5, 6, 7, 8]);
-            assert_eq!(mem[source + L2_SOURCE], 0xcc);
-        }
-    }
-
     fn check_all(program: &[u32], check: impl Fn(Backend, &Report)) {
         let mut first: Option<Report> = None;
         for backend in Backend::BENCH {
@@ -503,11 +417,7 @@ mod tests {
             assert_eq!(vm.ram().len() * 4, size);
             assert!(vm.translate(size as u32, false).is_err());
             vm.translate(initial.pc, false).unwrap();
-            if mib == 64 {
-                vm.cache.next = L2_CODE;
-            } else {
-                vm.cache.source = L2_SOURCE;
-            }
+            vm.cache.exhaust(mib == 64);
             vm.translate(0, false).unwrap();
             assert_eq!(vm.code_flushes(), 1);
             assert_eq!(vm.enter().unwrap(), TRANSLATE);

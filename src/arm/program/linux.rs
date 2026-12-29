@@ -9,10 +9,12 @@ use crate::linux::{
 use std::{
     fs,
     io::{self, Write},
+    path::Path,
     time::{Duration, Instant},
 };
 use vm_fdt::{FdtWriter, FdtWriterResult};
 
+mod measure;
 #[cfg(test)]
 mod tests;
 
@@ -140,9 +142,10 @@ fn machine(
     plan: Plan,
     kernel: &[u8],
     dtb: &[u8],
+    cache: CacheMode,
 ) -> Result<Machine<'static>, String> {
-    let plan = Machine::services(plan, true);
-    let mut vm = FlatVm::managed(backend, &plan, RAM_BYTES as usize)?;
+    let plan = Machine::services(plan, Some(cache));
+    let mut vm = FlatVm::managed(backend, &plan, RAM_BYTES as usize, cache)?;
     vm.ram()[ENTRY as usize..][..kernel.len()].copy_from_slice(kernel);
     vm.ram()[DTB as usize..][..dtb.len()].copy_from_slice(dtb);
     let ctx = context(&mut vm);
@@ -168,6 +171,7 @@ struct Output {
     clocksource: bool,
     session: Session,
     console: Console,
+    meter: measure::Meter,
 }
 
 impl Output {
@@ -193,17 +197,25 @@ impl Output {
         let bytes = &b.serial[..std::mem::take(&mut b.used) as usize];
         if !bytes.is_empty() {
             log.write_all(bytes).map_err(|e| e.to_string())?;
-            let mut stdout = io::stdout().lock();
-            stdout
-                .write_all(bytes)
-                .and_then(|_| stdout.flush())
-                .map_err(|e| e.to_string())?;
+            if mode != Mode::Bench {
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(bytes)
+                    .and_then(|_| stdout.flush())
+                    .map_err(|e| e.to_string())?;
+            }
             self.observe(bytes)?;
             if mode != Mode::Timer {
                 self.console.output.clear();
                 self.console.output.extend_from_slice(bytes);
+                // Use the RAM smoke script. The RV32 disk benchmark has
+                // a separate workload that is absent from the ARM image.
                 self.session.observe(
-                    mode,
+                    if mode == Mode::Bench {
+                        Mode::Smoke
+                    } else {
+                        mode
+                    },
                     &mut self.console,
                     Sample {
                         console: "ttyAMA0",
@@ -236,6 +248,9 @@ fn boot(
     context(&mut m.vm).board.session = u32::from(mode != Mode::Timer);
     let start = Instant::now();
     let mut poll = start;
+    if mode == Mode::Bench {
+        output.meter.start(m);
+    }
     while output.session.stage == Stage::Interactive || start.elapsed() < timeout {
         if let Some(input) = &mut terminal
             && poll.elapsed() >= Duration::from_millis(5)
@@ -261,6 +276,9 @@ fn boot(
             _ => return Err(format!("unexpected ARM Linux exit {port:#x}")),
         }
         output.drain(&mut m.vm, log, mode)?;
+        if mode == Mode::Bench {
+            output.meter.observe(&output.session.stage, m);
+        }
         let board = &mut context(&mut m.vm).board;
         board.event = 0;
         if board.acks != 0 {
@@ -273,10 +291,16 @@ fn boot(
             }
         }
         if board.poweroff != 0 {
-            if mode == Mode::Smoke && (board.uart_interrupts == 0 || board.rx_bytes == 0) {
+            if matches!(mode, Mode::Smoke | Mode::Bench)
+                && (board.uart_interrupts == 0 || board.rx_bytes == 0)
+            {
                 return Err("no ARM UART input interrupts".into());
             }
-            return output.session.shutdown();
+            output.session.shutdown()?;
+            if mode == Mode::Bench {
+                output.meter.finish(m)?;
+            }
+            return Ok(());
         }
         m.vm.resume()?;
     }
@@ -286,24 +310,30 @@ fn boot(
     ))
 }
 
-fn run_one(backend: Backend, kernel: &[u8], dtb: &[u8], mode: Mode) -> Result<(), String> {
-    let dir = std::path::Path::new("target/misa-linux/arm").join(backend.name());
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+fn run_one(
+    backend: Backend,
+    kernel: &[u8],
+    dtb: &[u8],
+    mode: Mode,
+    cache: CacheMode,
+    dir: &Path,
+) -> Result<measure::Meter, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut log = fs::File::create(dir.join("serial.log")).map_err(|e| e.to_string())?;
     let mut info = fs::File::create(dir.join("status.txt")).map_err(|e| e.to_string())?;
-    let mut m = match machine(backend, Plan::new(false, &[]), kernel, dtb) {
+    let mut m = match machine(backend, Plan::new(false, &[]), kernel, dtb, cache) {
         Ok(m) => m,
         Err(e) => {
             writeln!(info, "{e}").map_err(|err| err.to_string())?;
             return Err(e);
         }
     };
-    println!("--- ARM {} (128 MiB) ---", backend.name());
+    println!("--- ARM {} (128 MiB, {cache:?}) ---", backend.name());
     let mut output = Output::default();
     let result = boot(&mut m, &mut output, &mut log, mode);
     let drained = output.drain(&mut m.vm, &mut log, mode);
     let result = result.and(drained);
-    let (code_bytes, flushes) = (m.vm.code_bytes, m.vm.flushes);
+    let (code_bytes, flushes) = (m.vm.code_bytes, m.vm.cache.flushes);
     let ctx = context(&mut m.vm);
     let cp = ctx.sys.cp;
     let b = &ctx.board;
@@ -317,7 +347,8 @@ fn run_one(backend: Backend, kernel: &[u8], dtb: &[u8], mode: Mode) -> Result<()
         ticks={} deadline={} irq_tick={} timer_interrupts={} timer_acks={} interrupted_pc={:#010x} ack_pc={:#010x}\n\
         mode={mode:?} stage={:?} shell_pid={} child_pid={} sleep_ticks={} sleep_irqs={}\n\
         idle_ticks={} uart_interrupts={} rx_bytes={} poweroff={}\n\
-        mmio={} last_pa={:#010x} refills={} faults={} blocks={} translations={} bytes={} flushes={} whp_returns={}\n",
+        mmio={} last_pa={:#010x} refills={} faults={} blocks={} translations={} bytes={} flushes={} whp_returns={}\n\
+        cache={cache:?} l2_probes={} l2_hits={} l2_source_mismatches={} l2_fetch_rejections={}\n",
         result.as_ref().err().map_or("PASS", String::as_str),
         output.banner,
         b.fetch_va,
@@ -360,7 +391,11 @@ fn run_one(backend: Backend, kernel: &[u8], dtb: &[u8], mode: Mode) -> Result<()
         m.translations,
         code_bytes,
         flushes,
-        m.returns
+        m.returns,
+        ctx.reuse.probes,
+        ctx.reuse.hits,
+        ctx.reuse.changed,
+        ctx.reuse.denied
     );
     info.write_all(status.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -376,18 +411,22 @@ fn run_one(backend: Backend, kernel: &[u8], dtb: &[u8], mode: Mode) -> Result<()
             dir.display()
         );
     }
-    result
+    result.map(|()| output.meter)
 }
 
-pub fn run(kernel: &[u8], selection: &[Backend], mode: Mode) -> Result<(), String> {
+pub fn run(kernel: &[u8], selection: &[Backend], mode: Mode, quick: bool) -> Result<(), String> {
     validate(kernel)?;
     let dtb = device_tree().map_err(|e| format!("ARM device tree: {e}"))?;
     if dtb.len() > (RAM_BYTES - DTB) as usize {
         return Err("ARM device tree too large".into());
     }
+    if mode == Mode::Bench {
+        return measure::run(kernel, &dtb, quick);
+    }
     let mut errors = vec![];
     for &backend in backends(selection)? {
-        if let Err(e) = run_one(backend, kernel, &dtb, mode) {
+        let dir = Path::new("target/misa-linux/arm").join(backend.name());
+        if let Err(e) = run_one(backend, kernel, &dtb, mode, CacheMode::Reuse, &dir) {
             errors.push(format!("{}: {e}", backend.name()));
         }
     }

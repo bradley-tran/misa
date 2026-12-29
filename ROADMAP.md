@@ -5,6 +5,8 @@ and [ARM Linux](README.md#boot-arm-linux) into a RAM-only BusyBox shell.
 It runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
 and [ARM supervisors](README.md#arm-supervisor-guest-contract).
 The [ARMv5TE plan](#armv5te-guest-support) works toward a persistent Linux shell.
+The [ARM measurements](benchmarks/v0.6.3/report.md) compare time to the
+BusyBox prompt and time to run shell commands with and without block reuse.
 The [RV32 measurements](benchmarks/v0.4.1/report.md) compare Linux boot,
 memory access and disk I/O with and without translated block reuse on
 shadow paging and three software TLB sizes.
@@ -269,6 +271,29 @@ the interpreter. The [platform tests](src/arm/program/linux/tests.rs)
 covered FIFO backpressure, simultaneous interrupts, idle wakeup and
 poweroff. All 169 release tests, 300 quick ARM benchmark trials, five
 ARM ELF examples and the RV32 Linux smoke suite passed.
+
+## v0.6.3 — Faster ARM Linux boot and shell (complete)
+
+[ARM Linux](README.md#arm-linux-translation-cache) now recovers translated
+blocks inside WHP after L1 misses. The runtime rechecks permission and
+instruction bytes for the current ARM or Thumb PC. The cache uses 8 MiB
+outside guest RAM. The v0.6.2 kernel and embedded BusyBox work unchanged.
+
+The [paired comparison](benchmarks/v0.6.3/report.md) beat both 20% targets
+on each backend over 11 measured rounds. Median times in milliseconds
+cover boot to the prompt and the child-process and file-hash commands.
+
+| Backend | Boot classic | Boot reuse | Reduction | Shell classic | Shell reuse | Reduction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shadow | 4,700.87 | 458.28 | 90.25% | 1,136.03 | 56.41 | 95.03% |
+| TLB256 | 4,903.91 | 566.62 | 88.45% | 1,155.15 | 57.39 | 95.03% |
+
+All 48 sessions matched guest state at both prompts and shutdown, with
+byte-identical serial logs. The [cache tests](src/arm/program/linux/tests.rs)
+covered collisions, eviction, remapping, denied fetches, instruction
+patches, split Thumb calls and IRQ timing. All 179 release tests, 300
+quick ARM benchmark trials, five ARM ELF examples and both Linux smoke
+suites passed. Persistent ARM storage remains the next milestone.
 
 ## ARMv5TE guest support
 

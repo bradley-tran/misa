@@ -47,7 +47,7 @@ fn image_and_versatile_tree() {
     }
 }
 
-fn board() -> board::Board {
+pub(super) fn board() -> board::Board {
     // SAFETY: mirrors the zeroed partition state. Board contains only integers.
     let mut b = unsafe { std::mem::zeroed::<board::Board>() };
     b.start();
@@ -88,6 +88,7 @@ fn masked_periodic_timer_rearms_and_requires_delivery_before_ack() {
 
 fn run_until_event(m: &mut Machine<'_>) -> u8 {
     loop {
+        m.returns += 1;
         let port = m.vm.run().unwrap();
         if port != TRANSLATE {
             return port;
@@ -121,9 +122,13 @@ fn masked_and_cached_loop_irq_save_banks_and_return() {
                     variant.plan(),
                     object::pod::bytes_of_slice(&program),
                     &[],
+                    CacheMode::Reuse,
                 )
                 .unwrap();
                 m.vm.ram()[0x18..0x24].copy_from_slice(object::pod::bytes_of_slice(&handler));
+                // IRQ entry clears L1. The handler must still be recovered
+                // inside WHP at the exact deadline (or on unmasking).
+                warm(&mut m, 0x18);
                 let ctx = context(&mut m.vm);
                 assert_eq!(ctx.status(), 0xd3);
                 assert_eq!(&ctx.cpu.r[..3], &[0, u32::MAX, DTB]);
@@ -136,6 +141,9 @@ fn masked_and_cached_loop_irq_save_banks_and_return() {
                 let b = &ctx.board;
                 assert_eq!((b.interrupts, b.acks, b.exceptions, b.mmio), (1, 1, 0, 5));
                 assert_eq!((b.interrupted_pc, b.ack_pc), (ENTRY + 24, 0x1c));
+                assert_eq!(b.irq_tick, if delay == 1 { 33 } else { 17 });
+                assert_eq!(b.ticks, b.irq_tick + 1);
+                assert_eq!(ctx.reuse.hits, 1);
                 assert_eq!((ctx.cpu.r[0], ctx.cpu.r[8]), (expected, 1));
                 assert_eq!(ctx.cpu.r[13], 0x800000);
                 assert_eq!(ctx.sys.sp_lr[2], [0x100000, ENTRY + 28]);
@@ -169,6 +177,7 @@ fn translated_uart_never_cached_and_checks_permissions_and_width() {
                     variant.plan(),
                     object::pod::bytes_of_slice(&program),
                     &[],
+                    CacheMode::Reuse,
                 )
                 .unwrap();
                 let ram = m.vm.ram();
@@ -308,6 +317,7 @@ fn masked_idle_resumes_for_uart_then_guest_powers_off() {
                 variant.plan(),
                 object::pod::bytes_of_slice(&program),
                 &[],
+                CacheMode::Reuse,
             )
             .unwrap();
             m.vm.ram()[0x18..0x20].copy_from_slice(object::pod::bytes_of_slice(&handler));
@@ -347,6 +357,7 @@ fn user_transfer_and_swap_cannot_power_off_through_kernel_mapping() {
                 VARIANTS[4].plan(),
                 object::pod::bytes_of_slice(&program),
                 &[],
+                CacheMode::Reuse,
             )
             .unwrap();
             m.vm.ram()[0x4000..0x4004].copy_from_slice(&0xc12u32.to_le_bytes());
@@ -366,4 +377,290 @@ fn user_transfer_and_swap_cannot_power_off_through_kernel_mapping() {
             assert_eq!((ctx.board.poweroff, ctx.board.mmio), (0, 1));
         }
     }
+}
+
+// Pretranslate identity-mapped RAM while stopped, without charging ticks.
+fn warm(m: &mut Machine<'_>, key: u32) {
+    context(&mut m.vm).fetch_pa = key & !1;
+    assert!(m.translate(key, BLOCK_WORDS).unwrap());
+}
+
+fn put(m: &mut Machine<'_>, address: u32, words: &[u32]) {
+    let bytes = object::pod::bytes_of_slice(words);
+    m.vm.ram()[address as usize..][..bytes.len()].copy_from_slice(bytes);
+}
+
+fn each_plan(mut test: impl FnMut(Backend, Variant)) {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    for backend in BACKENDS {
+        for variant in [VARIANTS[1], VARIANTS[4]] {
+            test(backend, variant);
+        }
+    }
+}
+
+fn reuse(backend: Backend, variant: Variant, words: &[u32]) -> Machine<'static> {
+    machine(
+        backend,
+        variant.plan(),
+        object::pod::bytes_of_slice(words),
+        &[],
+        CacheMode::Reuse,
+    )
+    .unwrap()
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn l1_collisions_preserve_pins_and_charge_one_tick_per_block() {
+    let alias = ENTRY + 0x4000;
+    assert_eq!(dispatch_slot(ENTRY.into()), dispatch_slot(alias.into()));
+    assert_ne!(CachedBlock::slot(ENTRY), CachedBlock::slot(alias));
+    each_plan(|backend, variant| {
+        let mut m = reuse(backend, variant, &[0xe287_7001, 0xe12f_ff11]); // ADD r7,#1; BX r1
+        put(&mut m, alias, &[0xe286_6001, 0xe12f_ff12]); // ADD r6,#1; BX r2
+        warm(&mut m, ENTRY);
+        warm(&mut m, alias);
+        let ctx = context(&mut m.vm);
+        ctx.cpu.r[1..3].copy_from_slice(&[alias, ENTRY]);
+        ctx.exec.left = 7;
+        assert_eq!(m.vm.run().unwrap(), BUDGET);
+        let ctx = context(&mut m.vm);
+        assert_eq!((ctx.reuse.probes, ctx.reuse.hits), (7, 7));
+        assert_eq!(
+            (ctx.exec.left, ctx.board.ticks, ctx.exec.key),
+            (0, 7, alias.into())
+        );
+        assert_eq!(&ctx.cpu.r[6..8], &[3, 4]);
+    });
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn l2_collisions_and_recycling_never_execute_stale_targets() {
+    let alias = (1..RAM_BYTES / 4)
+        .map(|i| i * 4)
+        .find(|&pc| pc != ENTRY && CachedBlock::slot(pc) == CachedBlock::slot(ENTRY))
+        .unwrap();
+    each_plan(|backend, variant| {
+        for exhaust in [None, Some(true), Some(false)] {
+            let mut m = reuse(backend, variant, &[0xe3a0_702a, 0xeaff_fffe]);
+            assert_eq!(m.vm.ram().len(), RAM_BYTES as usize);
+            warm(&mut m, ENTRY);
+            if let Some(code) = exhaust {
+                m.vm.cache.exhaust(code);
+            }
+            // Overwrite L2 or recycle its storage, then evict ENTRY from L1.
+            for key in [alias, ENTRY + 0x4000] {
+                put(&mut m, key, &[0xe3a0_7001, 0xeaff_fffe]);
+                warm(&mut m, key);
+            }
+            assert_eq!(m.vm.cache.flushes, usize::from(exhaust.is_some()));
+            m.vm.context().left = 1;
+            assert_eq!(run_until_event(&mut m), BUDGET);
+            assert_eq!(m.returns, 2);
+            let ctx = context(&mut m.vm);
+            assert_eq!((ctx.cpu.r[7], ctx.reuse.hits, ctx.board.ticks), (42, 0, 1));
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn ttbr_switch_rechecks_fetch_and_the_exact_block() {
+    each_plan(|backend, variant| {
+        // Change TTBR to 0xc000. The same virtual PC now uses a different
+        // section. Only a change to the final BX should force translation.
+        for (section, tail, expected) in [
+            (0x10_0c12, 0xe12f_ff12, 0x5000),
+            (0x10_0c12, 0xe12f_ff11, 0x6000),
+            (0x10_0c32, 0xe12f_ff12, 12),         // domain 1 denied
+            (RAM_BYTES | 0xc12, 0xe12f_ff12, 12), // outside RAM, including L2
+        ] {
+            let mut m = reuse(
+                backend,
+                variant,
+                &[0xee02_3f10, 0xe3a0_702a, 0xe12f_ff12, 1],
+            );
+            put(&mut m, 0x4000, &[0xc12]);
+            put(&mut m, 0xc000, &[section]);
+            put(&mut m, 0x10_0000 + ENTRY + 4, &[0xe3a0_702a, tail, 2]);
+            warm(&mut m, ENTRY + 4);
+            let ctx = context(&mut m.vm);
+            ctx.exec.left = 2;
+            ctx.sys.cp.c1 |= 1;
+            ctx.sys.cp.ttbr = 0x4000;
+            ctx.sys.cp.domains = 1;
+            ctx.cpu.r[1..4].copy_from_slice(&[0x6000, 0x5000, 0xc000]);
+            assert_eq!(run_until_event(&mut m), BUDGET);
+            let ctx = context(&mut m.vm);
+            assert_eq!((ctx.exec.key, ctx.exec.left), (expected, 0));
+            assert_eq!(ctx.reuse.hits, u64::from(expected == 0x5000));
+            assert_eq!(ctx.reuse.changed, u64::from(expected == 0x6000));
+            assert_eq!(ctx.reuse.denied, u64::from(expected == 12));
+            if expected == 12 {
+                assert_eq!(
+                    (ctx.board.ticks, ctx.cpu.r[7], ctx.cpu.r[14]),
+                    (1, 0, ENTRY + 8)
+                );
+                assert_eq!(ctx.sys.cp.ifsr, if section & 32 != 0 { 0x19 } else { 8 });
+            } else {
+                assert_eq!((ctx.board.ticks, ctx.cpu.r[7]), (2, 42));
+            }
+            assert_eq!(m.returns, 2 + usize::from(expected == 0x6000));
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn exception_return_cannot_restore_privileged_code_for_user() {
+    each_plan(|backend, variant| {
+        let mut m = reuse(backend, variant, &[0xe1b0_f00e, 0xe3a0_702a, 0xeaff_fffe]);
+        put(&mut m, 0x4000, &[0x412]); // privileged section
+        warm(&mut m, ENTRY + 4);
+        let ctx = context(&mut m.vm);
+        ctx.exec.left = 2;
+        ctx.sys.cp.c1 |= 1;
+        ctx.sys.cp.ttbr = 0x4000;
+        ctx.sys.cp.domains = 1;
+        ctx.cpu.r[14] = ENTRY + 4;
+        ctx.sys.saved[3] = USR;
+        assert_eq!(run_until_event(&mut m), BUDGET);
+        let ctx = context(&mut m.vm);
+        assert_eq!(
+            (ctx.exec.key, ctx.sys.cp.ifsr, ctx.sys.saved[4]),
+            (12, 13, USR)
+        );
+        assert_eq!(
+            (
+                ctx.cpu.r[7],
+                ctx.reuse.denied,
+                ctx.reuse.hits,
+                ctx.board.ticks
+            ),
+            (0, 1, 0, 1)
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn instruction_invalidation_rechecks_last_word_only_inside_block() {
+    each_plan(|backend, variant| {
+        for patch in [true, false] {
+            // Store through a writable address and invalidate I-cache by MVA.
+            let mut words = [0xe1a0_0000u32; BLOCK_WORDS + 3];
+            words[0] = 0xe581_2000;
+            words[1] = 0xee07_1f35;
+            words[BLOCK_WORDS + 1] = 0xe3a0_7001;
+            let mut m = reuse(backend, variant, &words);
+            warm(&mut m, ENTRY + 8);
+            let ctx = context(&mut m.vm);
+            ctx.exec.left = 2;
+            ctx.cpu.r[1] = ENTRY + 8 + 4 * (BLOCK_WORDS as u32 - u32::from(patch));
+            ctx.cpu.r[2] = 0xe3a0_7002;
+            assert_eq!(run_until_event(&mut m), BUDGET);
+            let ctx = context(&mut m.vm);
+            assert_eq!((ctx.board.ticks, ctx.cpu.r[7]), (2, 1 + u32::from(patch)));
+            assert_eq!(
+                (ctx.reuse.hits, ctx.reuse.changed),
+                (u64::from(!patch), u64::from(patch))
+            );
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn arm_thumb_aliases_have_independent_l2_entries() {
+    each_plan(|backend, variant| {
+        // ARM MOV r2,#42; BX r1. In Thumb, MOVS r0,#42; B +0x742.
+        let mut m = reuse(backend, variant, &[0xe3a0_202a, 0xe12f_ff11]);
+        warm(&mut m, ENTRY);
+        warm(&mut m, ENTRY | 1);
+        let ctx = context(&mut m.vm);
+        ctx.exec.left = 2;
+        ctx.cpu.r[1] = ENTRY | 1;
+        assert_eq!(m.vm.run().unwrap(), BUDGET);
+        let ctx = context(&mut m.vm);
+        assert_eq!(
+            (ctx.reuse.hits, ctx.exec.key, ctx.board.ticks),
+            (2, u64::from(ENTRY + 0x747), 2)
+        );
+        assert_eq!((ctx.cpu.r[0], ctx.cpu.r[2]), (42, 42));
+    });
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn thumb_lookahead_is_compared_but_the_next_halfword_is_ignored() {
+    each_plan(|backend, variant| {
+        for patch in [true, false] {
+            // Start at the upper halfword. BL consumes a 65th halfword.
+            let mut words = [0x2001_2001; BLOCK_WORDS / 2 + 2];
+            words[BLOCK_WORDS / 2] = 0xf800_f000;
+            let mut m = reuse(backend, variant, &words);
+            warm(&mut m, ENTRY + 3);
+            put(&mut m, ENTRY + 0x4000, &[0xeaff_fffe]);
+            warm(&mut m, ENTRY + 0x4000);
+            let tail = ENTRY as usize + BLOCK_WORDS * 2 + if patch { 2 } else { 4 };
+            m.vm.ram()[tail] ^= 1;
+            m.vm.prepare((ENTRY + 3).into(), 1).unwrap();
+            assert_eq!(run_until_event(&mut m), BUDGET);
+            let ctx = context(&mut m.vm);
+            assert_eq!(
+                (ctx.reuse.hits, ctx.reuse.changed),
+                (u64::from(!patch), u64::from(patch))
+            );
+            let link = ENTRY + BLOCK_WORDS as u32 * 2 + 5;
+            assert_eq!(ctx.cpu.r[14], link);
+            assert_eq!(ctx.exec.key, u64::from(link + 2 * u32::from(patch)));
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn split_thumb_calls_and_deferred_faults_stay_out_of_l2() {
+    each_plan(|backend, variant| {
+        let mut m = reuse(backend, variant, &[]);
+        let key = 0x4000_03ffu32;
+        put(&mut m, 0x5000, &[0x8033]); // domain 1, fine table
+        put(&mut m, 0x8000, &[0x10033, 0x12033]); // discontiguous 1 KiB mappings
+        put(&mut m, 0x103fc, &[0xf000_0000]);
+        put(&mut m, 0x12000, &[0xf801]);
+        for denied in [false, true, false] {
+            put(&mut m, 0x8004, &[if denied { 0x12013 } else { 0x12033 }]);
+            // Force the next access through the L1 miss path.
+            put(&mut m, 0x3fc, &[0xeaff_fffe]);
+            warm(&mut m, 0x3fc);
+            let ctx = context(&mut m.vm);
+            ctx.sys = System::initial();
+            ctx.sys.cp.c1 |= 1;
+            ctx.sys.cp.ttbr = 0x4000;
+            ctx.sys.cp.domains = 5;
+            ctx.sys.cp.far = 111;
+            ctx.sys.control = USR;
+            ctx.cpu.r[14] = 0x123;
+            m.vm.prepare(key.into(), 1).unwrap();
+            assert_eq!(m.vm.run().unwrap(), TRANSLATE);
+            m.translate(key, BLOCK_WORDS).unwrap();
+            assert_eq!(m.vm.run().unwrap(), BUDGET);
+            let ctx = context(&mut m.vm);
+            assert_eq!(
+                (ctx.reuse.hits, ctx.reuse.changed, ctx.reuse.denied),
+                (0, 0, 0)
+            );
+            if denied {
+                assert_eq!(
+                    (ctx.exec.key, ctx.sys.cp.ifsr, ctx.sys.cp.far),
+                    (12, 31, 111)
+                );
+                assert_eq!((ctx.sys.sp_lr[0][1], ctx.cpu.r[14]), (0x123, key + 3));
+            } else {
+                assert_eq!((ctx.exec.key, ctx.cpu.r[14]), (u64::from(key + 6), key + 4));
+            }
+        }
+    });
 }

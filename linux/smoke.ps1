@@ -28,6 +28,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Misa build failed' }
         $run = "$output/smoke/$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')"
         $failed = @()
+        $transcripts = @{}
         foreach ($case in 'timer/1','timer/2','ram/1','ram/2') {
             $timer = $case.StartsWith('timer')
             $mode = if ($timer) { '--timer' } else { '--smoke' }
@@ -40,7 +41,13 @@ try {
                 Copy-Item -LiteralPath "$source/status.txt","$source/serial.log" -Destination $dir
                 $status = Get-Content -LiteralPath "$dir/status.txt" -Raw
                 $serial = Get-Content -LiteralPath "$dir/serial.log" -Raw
+                $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath "$dir/serial.log").Hash
+                if ($transcripts.ContainsKey($mode) -and $transcripts[$mode] -ne $digest) {
+                    $failed += "$case/$backend transcript"
+                }
+                $transcripts[$mode] = $digest
                 if (!$status -or !$serial -or !$status.StartsWith("PASS`n") -or
+                    $status -notmatch 'cache=Reuse l2_probes=[1-9]\d* l2_hits=[1-9]' -or
                     !$serial.Contains('Linux version 6.12.123 ') -or $serial.Contains('Kernel panic') -or
                     !$serial.Contains('clocksource: arm,sp804:') -or
                     $status -notmatch 'banner=true fetch_va=0xc[0-9a-f]{7} fetch_pa=0x0[0-7]' -or

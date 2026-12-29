@@ -1,5 +1,11 @@
 # Misa roadmap
 
+The [next milestones](#planned-milestones) focus on running non-Linux
+guests on shared machine models and measuring how Windows Hypervisor
+Platform (WHP) can accelerate translation, memory access and guest restore.
+Start with a small supervisor on an existing machine, then work toward
+running several BSDs on one RV64 platform.
+
 Misa boots [RV32 Linux](README.md#boot-linux) and [ARM Linux](README.md#boot-arm-linux)
 from separate writable ext2 disks. Both support guest reboot and a
 disposable RAM-only BusyBox shell.
@@ -382,6 +388,100 @@ All 4,512 phases including warm-ups matched the interpreter. Two rebuilds
 reproduced all eight ARM ELFs byte for byte. All 197 release tests
 including WHP, both Linux smoke suites and both quick ARM register
 comparisons passed.
+
+## Planned milestones
+
+Use the existing RV32 and ARM Linux workloads as regression tests throughout
+v0.8. Pair each experiment with the current implementation on the same host.
+Compare guest state, serial output, virtual time and disk contents before
+interpreting timings. Publish the costs as well as the gains, including
+results that leave the defaults unchanged.
+
+### v0.8.0 — Share machine models across operating systems
+
+Let the machine define its physical memory map, devices, interrupt routing,
+virtual clock and reset behavior. Select SBI services, timer access and MMIO
+from the machine configuration. Today the [RV32 runtime](src/guest.rs)
+uses `linux_ram` to make several of those decisions.
+
+Separate image loading, initial registers and device tree generation from
+execution. Keep kernel banners, shell prompts and filesystem checks in
+guest-specific sessions and tests. Reuse the [console](src/linux/session.rs) and
+[virtio block device](src/linux/devices/block.rs) independently of those
+checks. Preserve the existing `misa linux` and `run-s` commands.
+
+Run a small non-Linux supervisor on the same machine as Linux. Have it
+enable the MMU, print to the console, handle a timer interrupt and request
+reset. Verify those events on shadow and TLB256 without Linux boot markers.
+
+### v0.8.1 — Measure WHP execution costs
+
+Record [host capabilities](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvgetcapability)
+and sample [virtual processor counters](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvgetvirtualprocessorcounters)
+at benchmark phase boundaries. Report virtual processor (VP) runtime,
+hypervisor time, intercepts and page faults alongside wall time, translations,
+refills and returns to the host. Distinguish x64 faults handled inside the
+partition from guest faults and WHP exits. Measure sampling overhead and
+mark unavailable counters explicitly.
+
+### v0.8.2 — Reuse translations across guest reboots
+
+In the [v0.7.1 ARM disk comparison](benchmarks/v0.7.1/report.md), 67,292
+of 67,939 WHP returns in an optimized session were translation requests.
+In every [optimized trial](benchmarks/v0.7.1/samples.csv), both boots
+translated 30,848 blocks before the prompt. Measure how much work the
+second boot can reuse.
+
+Retain an immutable [L2 cache](src/whp/cache.rs) across partition recreation
+in the same process. Map the index and source snapshots read-only and x64
+code read-execute. Start with fresh RAM, CPU, devices, L1 and data mappings.
+Reject incompatible backend or runtime layouts. Recheck fetch permissions
+and instruction bytes on every L2 hit, including after remaps and patches.
+Compare cold and warm boot time, WHP returns, translations and memory use.
+
+### v0.8.3 — Checkpoint and restore a running guest
+
+Capture CPU state, devices, virtual time, RAM and a private disk overlay
+at a dispatch boundary with the VP stopped. Start with a full copy as the
+reference. Restore with empty translation caches and data mappings.
+
+Compare full copies with [WHP dirty-page tracking](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvquerygparangedirtybitmap).
+A local WHP probe detected a VP store but missed a direct host write to
+the backing memory. Track host writes separately, including virtio DMA and
+SBI console input, and merge both sets of dirty pages. Replay the same
+workload from both checkpoints and compare final RAM and disk contents.
+Report capture time, restore time and bytes copied.
+
+### v0.8.4 — Retain multiple shadow address spaces
+
+The [ARM trap path](src/runtime/arm.rs) currently invalidates code and data
+mappings on every exception. Test separate x64 page-table roots for guest
+address spaces and privilege levels. Measure syscall, interrupt and context
+switch costs against the current invalidation path and the software TLB.
+Exercise permission revocation, executable aliases, remapping and guest TLB
+maintenance before trying PCID where available or promoting compatible
+mappings to 2 MiB pages.
+
+### v0.9.x — RV64GC and sparse Sv39 shadow paging
+
+Extend the RISC-V frontend to RV64GC. Replace the fixed 4 GiB guest window
+in the [x64 page tables](src/whp.rs) with sparse mappings for Sv39. Keep
+the partition runtime and code cache outside guest reach. Compare shadow
+paging with a software TLB on sparse user and kernel addresses, large pages
+and address-space switches. Retain RV32 and ARM as regression targets.
+
+### v0.10.x — Run BSD guests on a shared RISC-V platform
+
+Target NetBSD first, then FreeBSD and OpenBSD. Reuse one RV64 machine
+with SBI, a device tree, interrupt controller, timer, serial console and
+virtio devices. Validate each guest's boot protocol against a reference
+machine. Add firmware support such as UEFI as guests require it.
+
+For each guest, progress from console and timer checks to a shell, process
+creation, memory workloads and persistent disk I/O across reboot. Repeat
+the WHP experiments across operating systems to see which gains generalize.
+Future experiments include notification ports for asynchronous device I/O
+and multiple virtual processors for parallel guest execution.
 
 ## ARMv5TE guest support
 

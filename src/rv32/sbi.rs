@@ -19,7 +19,7 @@ pub fn call(cpu: &mut Cpu, ram: &mut [u8], console: &mut Console) -> Option<Even
         _ if !supported(eid) => (NOT_SUPPORTED, 0),
         (BASE, 0) => (0, 2 << 24),
         (BASE, 1) => (0, 0x4d49_5341), // private implementation ID
-        (BASE, 2) => (0, 0x0000_0801),
+        (BASE, 2) => (0, 0x0000_0802),
         (BASE, 3) => (0, u32::from(supported(a0))),
         (BASE, 4..=6) => (0, 0),
         (TIME, 0) => {

@@ -5,6 +5,18 @@ use crate::{
 };
 use board::{TIMER, TIMER_LINE, UART, UART_LINE, VIC};
 
+mod reboot;
+
+fn machine(
+    backend: Backend,
+    plan: Plan,
+    kernel: &[u8],
+    dtb: &[u8],
+    cache: CacheMode,
+) -> Result<Machine<'static>, String> {
+    super::machine(backend, plan, kernel, dtb, cache, None)
+}
+
 #[test]
 fn serial_markers_survive_buffer_boundaries() {
     let mut output = Output::default();

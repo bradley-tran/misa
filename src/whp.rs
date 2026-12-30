@@ -3,7 +3,7 @@
 mod cache;
 pub(crate) mod counters;
 use crate::abi::*;
-pub(crate) use cache::CodeCache;
+pub(crate) use cache::{CodeCache, Occupancy};
 use std::{mem::size_of_val, ptr, slice};
 use windows_sys::Win32::System::{Hypervisor::*, Memory::*};
 
@@ -26,7 +26,7 @@ pub(crate) fn vectors() -> Vectors {
     }
 }
 
-pub(crate) fn install_x64(mem: &mut [u8], handler: u64) {
+fn install_x64(mem: &mut [u8], handler: u64, mapped: usize) {
     mem[RUNTIME..RUNTIME + IMAGE.len()].copy_from_slice(IMAGE);
 
     // One PML4 entry. The first four PDPT entries cover 4 GiB of 4 KiB
@@ -40,7 +40,7 @@ pub(crate) fn install_x64(mem: &mut [u8], handler: u64) {
     }
     // 2 MiB pages directly map partition RAM above the guest window.
     put64(mem, 0x2000 + 4 * 8, 0x7003);
-    for i in 0..mem.len() / (2 << 20) {
+    for i in 0..mapped / (2 << 20) {
         put64(mem, 0x7000 + 8 * i, ((i as u64) << 21) | 0x83);
     }
     put64(mem, GDT + 8, 0x00af_9b00_0000_ffff);
@@ -69,17 +69,75 @@ fn check(name: &str, hr: i32) -> Result<(), String> {
     Ok(())
 }
 
-pub struct Vm {
-    handle: WHV_PARTITION_HANDLE,
+struct Backing {
     mem: *mut u8,
     size: usize,
+}
+
+impl Backing {
+    fn new(size: usize) -> Result<Self, String> {
+        // SAFETY: reserve and commit private, zero-filled pages in this process.
+        let mem =
+            unsafe { VirtualAlloc(ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if mem.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(Self {
+            mem: mem.cast(),
+            size,
+        })
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the exclusive VM borrow excludes running the only VP.
+        unsafe { slice::from_raw_parts_mut(self.mem, self.size) }
+    }
+}
+
+impl Drop for Backing {
+    fn drop(&mut self) {
+        // SAFETY: the owning VM destroys the partition before dropping fields.
+        unsafe { VirtualFree(self.mem.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+/// Moved between two partitions. Never exposed to the code publisher.
+pub(crate) struct Frozen(Backing);
+
+#[cfg(test)]
+impl Frozen {
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: the frozen allocation is immutable for its entire lifetime.
+        unsafe { slice::from_raw_parts(self.0.mem, self.0.size) }
+    }
+}
+
+pub struct Vm {
+    handle: WHV_PARTITION_HANDLE,
+    main: Backing,
+    local: Option<Backing>,
+    frozen: Option<Frozen>,
     has_vp: bool,
 }
 
 impl Vm {
     pub fn new(ram_bytes: usize, cache: CacheMode) -> Result<Self, String> {
+        Self::with_frozen(ram_bytes, cache, None)
+    }
+
+    pub(crate) fn with_frozen(
+        ram_bytes: usize,
+        cache: CacheMode,
+        frozen: Option<Frozen>,
+    ) -> Result<Self, String> {
         let end = RAM + ram_bytes;
-        let size = end + cache.layout().map_or(0, CacheLayout::size);
+        let extra = cache.layout().map_or(0, CacheLayout::size);
+        if let Some(f) = &frozen
+            && (cache != CacheMode::ArmDisk || f.0.size != extra)
+        {
+            return Err("incompatible retained L2 layout".into());
+        }
+        let size = end + extra + frozen.as_ref().map_or(0, |f| f.0.size);
         // One x64 page directory backs the runtime's direct mapping.
         assert!(size.is_multiple_of(2 << 20) && size <= 1 << 30);
         let mut present = 0u32;
@@ -101,8 +159,9 @@ impl Vm {
         }
         let mut vm = Self {
             handle: 0,
-            mem: ptr::null_mut(),
-            size,
+            main: Backing::new(end)?,
+            local: cache.layout().map(|l| Backing::new(l.size())).transpose()?,
+            frozen,
             has_vp: false,
         };
         // SAFETY: WHP copies the property synchronously. Drop handles partial
@@ -121,36 +180,33 @@ impl Vm {
             )?;
             // Leave exception exits disabled so the VP's IDT receives #PF.
             check("WHvSetupPartition", WHvSetupPartition(vm.handle))?;
-            vm.mem =
-                VirtualAlloc(ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast();
-            if vm.mem.is_null() {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
             let rx = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagExecute;
             let rw = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite;
-            let mut ranges = vec![
+            let map = |mem: *mut u8, gpa: usize, bytes: usize, flags| {
+                check(
+                    "WHvMapGpaRange",
+                    WHvMapGpaRange(vm.handle, mem.cast(), gpa as u64, bytes as u64, flags),
+                )
+            };
+            for (start, end, flags) in [
                 (0, RUNTIME, rw),
                 (RUNTIME, DISPATCH_TABLE, rx),
                 (DISPATCH_TABLE, CODE_CACHE, rw),
                 (CODE_CACHE, SHADOW, rx),
                 (SHADOW, end, rw),
-            ];
-            if let Some(layout) = cache.layout() {
-                // Only the stopped VP's host can publish snapshots and code.
-                let code = end + layout.code_offset();
-                ranges.extend([(end, code, WHvMapGpaRangeFlagRead), (code, size, rx)]);
+            ] {
+                map(vm.main.mem.add(start), start, end - start, flags)?;
             }
-            for (start, end, flags) in ranges {
-                check(
-                    "WHvMapGpaRange",
-                    WHvMapGpaRange(
-                        vm.handle,
-                        vm.mem.add(start).cast(),
-                        start as u64,
-                        (end - start) as u64,
-                        flags,
-                    ),
-                )?;
+            if let Some(layout) = cache.layout() {
+                // Retained code keeps its exact GPA. New publications go above it.
+                let code = layout.code_offset();
+                let mut gpa = end;
+                for region in vm.frozen.iter().map(|f| &f.0).chain(&vm.local) {
+                    map(region.mem, gpa, code, WHvMapGpaRangeFlagRead)?;
+                    map(region.mem.add(code), gpa + code, layout.code, rx)?;
+                    gpa += region.size;
+                }
+                assert_eq!(gpa, size);
             }
             check(
                 "WHvCreateVirtualProcessor",
@@ -162,9 +218,41 @@ impl Vm {
     }
 
     pub fn memory(&mut self) -> &mut [u8] {
-        // SAFETY: VirtualAlloc commits self.size zeroed bytes. There is one
-        // VP and it runs only during the mutually exclusive run() call.
-        unsafe { slice::from_raw_parts_mut(self.mem, self.size) }
+        self.main.bytes()
+    }
+
+    pub fn storage(&mut self) -> (&mut [u8], &mut [u8]) {
+        (
+            self.main.bytes(),
+            self.local.as_mut().map_or(&mut [], Backing::bytes),
+        )
+    }
+
+    fn local_base(&self) -> usize {
+        self.main.size + self.frozen.as_ref().map_or(0, |f| f.0.size)
+    }
+
+    pub fn install_x64(&mut self, handler: u64) {
+        let mapped = self.local_base() + self.local.as_ref().map_or(0, |l| l.size);
+        install_x64(self.memory(), handler, mapped);
+    }
+
+    pub fn code_cache(&self, cache: CacheMode, first_free: usize) -> CodeCache {
+        CodeCache::new(cache, self.local_base(), first_free)
+    }
+
+    pub(crate) fn freeze(mut self) -> Result<Frozen, String> {
+        if self.frozen.is_some() {
+            return Err("cannot retain a second generation".into());
+        }
+        self.close()?;
+        let local = self.local.take().ok_or("missing L2 backing")?;
+        Ok(Frozen(local))
+    }
+
+    #[cfg(test)]
+    pub fn frozen(&self) -> Option<&Frozen> {
+        self.frozen.as_ref()
     }
 
     fn registers<const N: usize>(
@@ -285,20 +373,29 @@ fn reg(value: u64) -> WHV_REGISTER_VALUE {
     register
 }
 
-impl Drop for Vm {
-    fn drop(&mut self) {
+impl Vm {
+    fn close(&mut self) -> Result<(), String> {
         // SAFETY: this instance exclusively owns the resources and the VP
         // cannot be running while drop holds the mutable borrow.
         unsafe {
             if self.has_vp {
-                WHvDeleteVirtualProcessor(self.handle, 0);
+                check(
+                    "WHvDeleteVirtualProcessor",
+                    WHvDeleteVirtualProcessor(self.handle, 0),
+                )?;
+                self.has_vp = false;
             }
             if self.handle != 0 {
-                WHvDeletePartition(self.handle);
-            }
-            if !self.mem.is_null() {
-                VirtualFree(self.mem.cast(), 0, MEM_RELEASE);
+                check("WHvDeletePartition", WHvDeletePartition(self.handle))?;
+                self.handle = 0;
             }
         }
+        Ok(())
+    }
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        let _ = self.close();
     }
 }

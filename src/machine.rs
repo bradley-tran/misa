@@ -19,19 +19,14 @@ pub const DATA_VA: usize = 0x4000_0000;
 const HANDLER: [u32; 4] = [0x1410_22f3, 0x1420_2373, 0x1430_23f3, 0x0010_0073];
 const VECTOR_OFFSET: usize = PAGE - size_of_val(&HANDLER);
 
-fn setup_x64(
-    mem: &mut [u8],
-    backend: Backend,
-    sbi: bool,
-    cache: CacheMode,
-) -> (u64, u64, u64, u64) {
+fn setup_x64(vm: &mut Vm, backend: Backend, sbi: bool, cache: CacheMode) -> (u64, u64, u64, u64) {
     let v = whp::vectors();
     let handler = if backend == Backend::ShadowFull {
         v.full_handler
     } else {
         v.handler
     };
-    whp::install_x64(mem, handler);
+    vm.install_x64(handler);
     let helper = if backend == Backend::Shadow {
         v.clear_shadow
     } else {
@@ -155,18 +150,19 @@ impl Machine {
     ) -> Result<Self, String> {
         let mut vm = Vm::new(ram_bytes, cache)?;
         let (dispatch, trap, helper, instruction) =
-            setup_x64(vm.memory(), backend, profile == jit::Profile::Sbi, cache);
+            setup_x64(&mut vm, backend, profile == jit::Profile::Sbi, cache);
         setup(vm.memory());
         cpu(vm.memory()).tlb_mask = backend.entries().saturating_sub(1) as u32;
         cpu(vm.memory()).full_shadow = u32::from(backend == Backend::ShadowFull);
         vm.start(dispatch, trap, helper, instruction)?;
+        let cache = vm.code_cache(cache, CODE_CACHE);
         Ok(Self {
             vm,
             dispatch,
             trap,
             backend,
             profile,
-            cache: CodeCache::new(cache, ram_bytes, CODE_CACHE),
+            cache,
             emitted: 0,
             whp_returns: 0,
             translations: 0,
@@ -247,7 +243,7 @@ impl Machine {
         debug_assert!(!step || !self.cache.reuse());
         self.cache
             .install(
-                self.vm.memory(),
+                self.vm.storage(),
                 pc.into(),
                 &code,
                 fetch.pa..fetch.pa + 4 * consumed,

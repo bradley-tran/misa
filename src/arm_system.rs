@@ -67,6 +67,8 @@ pub struct Context {
     pub suffix_fsr: u32,
     pub board: board::Board,
     pub reuse: ReuseCounts,
+    pub retained: ReuseCounts,
+    pub has_retained: u32,
 }
 
 const _: () = {

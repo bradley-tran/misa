@@ -27,6 +27,13 @@ pub enum Mode {
     Bench,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Comparison {
+    Cache,
+    Whp,
+    Reboot,
+}
+
 pub struct Options<'a> {
     path: &'a str,
     arm: bool,
@@ -34,8 +41,7 @@ pub struct Options<'a> {
     mib: u32,
     disk: bool,
     quick: bool,
-    compare_cache: bool,
-    compare_whp: bool,
+    comparison: Option<Comparison>,
     backends: &'static [Backend],
 }
 
@@ -46,8 +52,7 @@ impl<'a> Options<'a> {
         let mut mode = None;
         let mut ram_only = false;
         let mut quick = false;
-        let mut compare_cache = false;
-        let mut compare_whp = false;
+        let mut comparison = None;
         let mut mib = None;
         let mut selection = None;
         while !args.is_empty() {
@@ -72,12 +77,16 @@ impl<'a> Options<'a> {
                     quick = true;
                     args = rest;
                 }
-                ["--compare-cache", rest @ ..] if !compare_cache => {
-                    compare_cache = true;
+                ["--compare-cache", rest @ ..] if comparison.is_none() => {
+                    comparison = Some(Comparison::Cache);
                     args = rest;
                 }
-                ["--compare-whp-counters", rest @ ..] if !compare_whp => {
-                    compare_whp = true;
+                ["--compare-whp-counters", rest @ ..] if comparison.is_none() => {
+                    comparison = Some(Comparison::Whp);
+                    args = rest;
+                }
+                ["--compare-reboot-cache", rest @ ..] if comparison.is_none() => {
+                    comparison = Some(Comparison::Reboot);
                     args = rest;
                 }
                 [
@@ -111,16 +120,16 @@ impl<'a> Options<'a> {
         {
             return Err("ARM Linux supports --backend shadow, tlb256 or all".into());
         }
-        if compare_cache && mode != Mode::Bench {
-            return Err("--compare-cache requires --bench".into());
+        if comparison.is_some() && mode != Mode::Bench {
+            return Err("Linux comparisons require --bench".into());
         }
-        if compare_whp && (mode != Mode::Bench || compare_cache) {
-            return Err("--compare-whp-counters requires --bench without --compare-cache".into());
+        if comparison == Some(Comparison::Reboot) && (!arm || ram_only) {
+            return Err("--compare-reboot-cache requires an ARM disk benchmark".into());
         }
         if quick && mode != Mode::Bench {
             return Err("--quick requires --bench".into());
         }
-        if mode == Mode::Bench && ram_only && !(arm && compare_whp) {
+        if mode == Mode::Bench && ram_only && !(arm && comparison == Some(Comparison::Whp)) {
             return Err("--bench --ram-only requires --arch arm --compare-whp-counters".into());
         }
         if mode == Mode::Bench
@@ -141,10 +150,11 @@ impl<'a> Options<'a> {
             arm,
             mode,
             mib: mib.unwrap_or(rv32::DEFAULT_MIB),
-            disk: !ram_only && mode != Mode::Timer && !(arm && compare_cache),
+            disk: !ram_only
+                && mode != Mode::Timer
+                && !(arm && comparison == Some(Comparison::Cache)),
             quick,
-            compare_cache,
-            compare_whp,
+            comparison,
             backends,
         })
     }
@@ -194,12 +204,12 @@ mod tests {
     fn whp_comparison_selects_only_supported_workloads() {
         let flag = "--compare-whp-counters";
         let rv = Options::parse(&[flag, "Image", "--bench"]).unwrap();
-        assert!(rv.compare_whp && rv.disk && !rv.arm);
+        assert!(rv.comparison == Some(Comparison::Whp) && rv.disk && !rv.arm);
         let mut arm = vec!["Image", "--arch", "arm", "--bench", flag, "--quick"];
         assert!(Options::parse(&arm).unwrap().disk);
         arm.push("--ram-only");
         let ram = Options::parse(&arm).unwrap();
-        assert!(ram.compare_whp && ram.quick && !ram.disk);
+        assert!(ram.comparison == Some(Comparison::Whp) && ram.quick && !ram.disk);
         for args in [
             &["Image", flag][..],
             &["Image", "--smoke", flag],
@@ -209,6 +219,32 @@ mod tests {
             &["Image", "--bench", flag, "--backend", "shadow"],
         ] {
             assert!(Options::parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn reboot_cache_requires_arm_disk_and_all_backends() {
+        let flag = "--compare-reboot-cache";
+        let args = [flag, "--arch", "arm", "Image", "--bench"];
+        let opts = Options::parse(&args).unwrap();
+        assert_eq!(opts.comparison, Some(Comparison::Reboot));
+        assert!(opts.disk && opts.arm && !opts.quick && opts.backends == Backend::ALL);
+        assert!(
+            Options::parse(&[args.as_slice(), &["--quick", "--backend", "all"]].concat())
+                .unwrap()
+                .quick
+        );
+        assert!(Options::parse(&args[..4]).is_err());
+        assert!(Options::parse(&["Image", "--bench", flag]).is_err());
+        for extra in [
+            &[flag][..],
+            &["--ram-only"],
+            &["--compare-cache"],
+            &["--compare-whp-counters"],
+            &["--ram", "64"],
+            &["--backend", "shadow"],
+        ] {
+            assert!(Options::parse(&[args.as_slice(), extra].concat()).is_err());
         }
     }
 
@@ -271,10 +307,15 @@ mod tests {
         assert!(Options::parse(&["Image", "--arch", "arm64"]).is_err());
         let bench = ["Image", "--arch", "arm", "--bench", "--compare-cache"];
         let disk = Options::parse(&bench[..4]).unwrap();
-        assert!(disk.arm && disk.disk && !disk.compare_cache && !disk.quick);
+        assert!(disk.arm && disk.disk && disk.comparison.is_none() && !disk.quick);
         assert_eq!(disk.backends, Backend::ALL);
         let options = Options::parse(&bench).unwrap();
-        assert!(options.arm && !options.disk && options.compare_cache && !options.quick);
+        assert!(
+            options.arm
+                && !options.disk
+                && options.comparison == Some(Comparison::Cache)
+                && !options.quick
+        );
         assert_eq!(options.backends, Backend::ALL);
         let mut args = bench.to_vec();
         args.extend(["--quick", "--backend", "all"]);
@@ -303,9 +344,9 @@ mod tests {
         assert!(!timer.disk);
         let bench = Options::parse(&["--quick", "Image", "--bench"]).unwrap();
         assert!(bench.quick && bench.disk);
-        assert!(!bench.compare_cache);
+        assert!(bench.comparison.is_none());
         let paired = Options::parse(&["--compare-cache", "--quick", "Image", "--bench"]).unwrap();
-        assert!(paired.quick && paired.compare_cache && paired.disk);
+        assert!(paired.quick && paired.comparison == Some(Comparison::Cache) && paired.disk);
         assert_eq!(paired.backends, Backend::ALL);
         assert_eq!(bench.backends, Backend::ALL);
         for args in [

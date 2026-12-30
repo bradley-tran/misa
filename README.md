@@ -19,6 +19,10 @@ Misa translates guest instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
 whether the x64 MMU can accelerate RISC-V Sv32 and ARMv5TE data accesses.
 
+In the [v0.8.2 experiment](benchmarks/v0.8.2/report.md), ARM Linux
+[reused translations after reboot](#measure-arm-linux-reboot-reuse) in a
+fresh WHP partition. Median second-boot time fell 36.24% on shadow and
+37.04% on TLB256. The experiment doubles peak L2 storage to 64 MiB.
 The [v0.8.1 measurements](benchmarks/v0.8.1/report.md) compare WHP
 runtime, intercepts and page faults across three Linux workloads.
 [Run the comparison](#measure-whp-execution-costs) to measure the overhead
@@ -303,6 +307,7 @@ both open the managed disk. `--smoke` uses a private copy of the seed
 for each backend. Add `--ram-only` to either mode for a disposable shell.
 The timer check and `--bench --compare-cache` run without a disk.
 Use `--bench` alone for the paired disk benchmark.
+Use `--bench --compare-reboot-cache` to [compare cold and warm disk reboots](#measure-arm-linux-reboot-reuse).
 Use `--bench --compare-whp-counters` to [sample WHP counters](#measure-whp-execution-costs)
 on disk or add `--ram-only` to measure the RAM shell.
 Use `--backend all` with `--timer` or `--smoke`. Both backends use
@@ -354,7 +359,7 @@ to regenerate the artifacts with cached toolchains and compare digests.
 
 ### ARM Linux translation cache
 
-Each ARM Linux boot starts with empty translation caches. The
+ARM Linux starts with empty translation caches by default. The
 [second-level cache](src/whp/cache.rs) occupies partition storage outside
 the 128 MiB of guest RAM. Both layouts use 4,096 L1 slots and hash the
 virtual PC and instruction set into 65,536 L2 sets.
@@ -378,7 +383,7 @@ Instruction snapshots fit within a single 1 KiB subpage. A Thumb call
 that crosses this boundary stays in L1 because the second halfword can
 have different permissions or map to a noncontiguous physical address.
 Exception entry, mode changes and CP15 maintenance still clear L1 as
-before. Recycling code or snapshot storage clears both levels.
+before. Recycling code or snapshot storage clears L1 and the local L2.
 
 ### Measure ARM Linux disk sessions
 
@@ -409,6 +414,40 @@ rounds with the same correctness checks and no timing requirement.
 Find raw samples, quartiles, host metadata and per-boot logs under
 `target/misa-bench/linux/arm/disk/` or its `quick/` subdirectory.
 See the [reference results](benchmarks/v0.7.1/report.md).
+
+### Measure ARM Linux reboot reuse
+
+```powershell
+cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --bench --compare-reboot-cache --quick
+cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --bench --compare-reboot-cache
+```
+
+This comparison uses the [same disk workload](#measure-arm-linux-disk-sessions)
+and private seed copies on shadow and TLB256. Both trials start with an
+empty 32 MiB four-way cache. A cold reboot discards it. A warm reboot
+keeps the first boot's L2 in memory and adds an empty 32 MiB cache for
+new translations. Both recreate the partition, CPU, RAM, devices, L1
+and data mappings. Shell sessions and other benchmarks stay cold.
+
+On an L1 miss the [runtime](src/runtime/arm.rs) tries the new cache first.
+If it finds no usable block, it checks the retained one. Both checks use
+the current fetch permissions and compare the exact instruction bytes.
+Only the new cache can receive translations or recycle storage. The
+retained cache disappears at the end of the trial.
+
+The full comparison requires a 20% reduction in median second-boot time
+on each backend over 11 measured rounds after one warm-up. The `boot2`
+interval starts at guest entry and ends at the validated prompt.
+`reboot_to_prompt` also includes shutdown checks, partition teardown,
+cache handoff and setup. The session timer covers the entire two-boot
+workload. All three intervals overlap.
+
+Use `--quick` for three measured rounds without a timing target. Both runs
+require retained hits, fewer second-boot translations and matching guest
+checkpoints, serial output and final private disks. Find samples, quartiles,
+host metadata and per-boot logs under
+`target/misa-bench/linux/arm/compare-reboot-cache/` or its `quick/`
+subdirectory. See the [reference results](benchmarks/v0.8.2/report.md).
 
 ### Measure ARM Linux block reuse
 
@@ -492,8 +531,10 @@ to a Misa-specific register at `0x100001fc`. Linux reads zero and writes
 the word `1` after shutting down devices. On reboot, the
 [Versatile restart driver](https://github.com/gregkh/linux/blob/v6.12.123/drivers/power/reset/arm-versatile-reboot.c#L81-L90)
 unlocks `0x10000020` and requests reset at `0x10000040`. Misa creates a
-fresh WHP partition, CPU, RAM, caches and devices. For either operation,
-BusyBox syncs and remounts the disk read-only, then prints `MISA root clean`.
+fresh WHP partition, CPU, RAM and devices. Only the
+[reboot comparison](#measure-arm-linux-reboot-reuse) can retain L2.
+For either operation, BusyBox syncs and remounts the disk read-only,
+then prints `MISA root clean`.
 The host flushes the file and verifies the ext2 superblock before continuing.
 
 ## Measure WHP execution costs
@@ -1204,3 +1245,7 @@ both instruction sets at one PC, discontiguous Thumb calls, remaps,
 permission changes, instruction patches and eviction on both layouts.
 They also exercise four colliding keys, FIFO replacement, full code
 and snapshot arenas and the first fetch in a fresh partition.
+The [reboot tests](src/arm/program/linux/tests/reboot.rs) check retained
+entries against fresh mappings, reject incompatible translation settings
+and verify that refilling and recycling the local cache leave the retained
+bytes unchanged.

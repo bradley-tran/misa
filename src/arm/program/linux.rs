@@ -2,8 +2,9 @@
 use super::*;
 use crate::arm_system::board::{self, RAM_BYTES};
 use crate::devices::{self, Console};
+use crate::execution::Retained;
 use crate::linux::{
-    Mode, disk,
+    Comparison, Mode, disk,
     session::{Sample, Session, Stage},
     terminal::Terminal,
     whp_bench,
@@ -158,12 +159,15 @@ fn machine(
     kernel: &[u8],
     dtb: &[u8],
     cache: CacheMode,
+    retained: Option<Retained>,
 ) -> Result<Machine<'static>, String> {
     let plan = Machine::services(plan, Some(cache));
-    let mut vm = FlatVm::managed(backend, &plan, RAM_BYTES as usize, cache)?;
+    let warm = retained.is_some();
+    let mut vm = FlatVm::managed(backend, &plan, RAM_BYTES as usize, cache, retained)?;
     vm.ram()[ENTRY as usize..][..kernel.len()].copy_from_slice(kernel);
     vm.ram()[DTB as usize..][..dtb.len()].copy_from_slice(dtb);
     let ctx = context(&mut vm);
+    ctx.has_retained = u32::from(warm);
     ctx.sys = System::initial();
     ctx.cpu.r[1] = u32::MAX;
     ctx.cpu.r[2] = DTB;
@@ -187,6 +191,7 @@ struct Output<'a> {
     session: Session,
     console: Console,
     meter: measure::Meter,
+    retained: Option<Retained>,
     disk: Option<&'a mut fs::File>,
     block: devices::Block,
     counts: devices::Counts,
@@ -327,6 +332,9 @@ fn boot(
             output.complete_block(&mut m.vm)?;
         };
         let ctx = context(&mut m.vm);
+        if ctx.board.reboot != 0 && output.meter.compare_reboot {
+            output.meter.reboot_requested();
+        }
         let key = ctx.exec.key as u32;
         match port {
             TRANSLATE => {
@@ -380,12 +388,25 @@ fn boot(
     ))
 }
 
+#[derive(Clone, Copy)]
+enum Trial {
+    Standard(whp_bench::Trial),
+    Cold,
+    Warm,
+}
+
+impl From<CacheMode> for Trial {
+    fn from(cache: CacheMode) -> Self {
+        Self::Standard(cache.into())
+    }
+}
+
 fn run_one(
     backend: Backend,
     kernel: &[u8],
     dtb: &[u8],
     mode: Mode,
-    cache: CacheMode,
+    config: Trial,
     dir: &Path,
     output: &mut Output,
 ) -> Result<bool, String> {
@@ -395,7 +416,22 @@ fn run_one(
     if mode == Mode::Bench && output.session.disk && !output.session.second {
         output.meter.start_session();
     }
-    let mut m = match machine(backend, Plan::new(false, &[]), kernel, dtb, cache) {
+    let cache = match config {
+        Trial::Standard(c) => c.cache,
+        Trial::Cold | Trial::Warm => CacheMode::ArmDisk,
+    };
+    let retain = matches!(config, Trial::Warm);
+    if output.retained.is_some() != (retain && output.session.second) {
+        return Err("unexpected ARM reboot cache state".into());
+    }
+    let mut m = match machine(
+        backend,
+        Plan::new(false, &[]),
+        kernel,
+        dtb,
+        cache,
+        output.retained.take(),
+    ) {
         Ok(m) => m,
         Err(e) => {
             writeln!(info, "{e}").map_err(|err| err.to_string())?;
@@ -411,7 +447,7 @@ fn run_one(
         .and(drained)
         .and_then(|()| output.finish_disk(&context(&mut m.vm).board));
     if result.is_ok() && mode == Mode::Bench && output.session.second {
-        output.meter.end_session();
+        output.meter.end_session(&mut m);
     }
     let (code_bytes, flushes) = (m.vm.code_bytes, m.vm.cache.flushes);
     let source_full = m.vm.cache.source_flushes;
@@ -495,6 +531,11 @@ fn run_one(
     );
     info.write_all(status.as_bytes())
         .map_err(|e| e.to_string())?;
+    if !matches!(config, Trial::Standard(_)) {
+        let r = ctx.retained;
+        writeln!(info, "retained={} retained_probes={} retained_hits={} retained_source_mismatches={} retained_fetch_rejections={}",
+            ctx.has_retained, r.probes, r.hits, r.changed, r.denied).map_err(|e| e.to_string())?;
+    }
     if result.is_ok() && mode != Mode::Bench {
         println!(
             "{}: ARM Linux {} ({})",
@@ -509,7 +550,13 @@ fn run_one(
             dir.display()
         );
     }
-    result.map(|()| b.reboot != 0)
+    result?;
+    let reboot = b.reboot != 0;
+    if reboot && retain {
+        output.meter.frozen = Some(m.vm.cache.occupancy());
+        output.retained = Some(m.vm.freeze()?);
+    }
+    Ok(reboot)
 }
 
 fn trial(
@@ -519,7 +566,7 @@ fn trial(
     mode: Mode,
     dir: &Path,
     seed: Option<&Path>,
-    config: whp_bench::Trial,
+    config: Trial,
 ) -> Result<measure::Meter, String> {
     // Hold the exclusive handle across resets, including the gap between VPs.
     let mut file = seed
@@ -531,36 +578,39 @@ fn trial(
         Session::first(file.is_some())
     };
     let mut meter = measure::Meter::default();
-    meter.profile.sampling = config.sampling;
+    if let Trial::Standard(c) = config {
+        meter.profile.sampling = c.sampling;
+    } else {
+        meter.compare_reboot = true;
+    }
+    let mut retained = None;
     for i in 1.. {
         let boot_dir = if i == 1 {
             dir.to_owned()
         } else {
             dir.join(format!("boot-{i}"))
         };
-        // Each call owns a fresh partition, including RAM, caches and devices.
+        // Only the warm comparison can carry L2 across partition destruction.
         let mut output = Output {
             session,
             meter,
+            retained,
             disk: file.as_mut(),
             ..Output::default()
         };
-        if !run_one(
-            backend,
-            kernel,
-            dtb,
-            mode,
-            config.cache,
-            &boot_dir,
-            &mut output,
-        )? {
+        if !run_one(backend, kernel, dtb, mode, config, &boot_dir, &mut output)? {
             if let Some(file) = output.disk {
-                output.meter.profile.capture_disk(file)?;
+                if matches!(config, Trial::Standard(_)) {
+                    output.meter.profile.capture_disk(file)?;
+                } else {
+                    output.meter.disk = disk::snapshot(file)?;
+                }
             }
             return Ok(output.meter);
         }
         session = output.session.next(mode);
         meter = output.meter;
+        retained = output.retained;
     }
     unreachable!()
 }
@@ -571,7 +621,7 @@ pub fn run(
     mode: Mode,
     quick: bool,
     seed: Option<&Path>,
-    compare_whp: bool,
+    comparison: Option<Comparison>,
 ) -> Result<(), String> {
     validate(kernel)?;
     let dtb = device_tree(seed.is_some()).map_err(|e| format!("ARM device tree: {e}"))?;
@@ -579,7 +629,7 @@ pub fn run(
         return Err("ARM device tree too large".into());
     }
     if mode == Mode::Bench {
-        return measure::run(kernel, &dtb, quick, seed, compare_whp);
+        return measure::run(kernel, &dtb, quick, seed, comparison);
     }
     let cache = if seed.is_some() {
         CacheMode::ArmDisk

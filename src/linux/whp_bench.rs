@@ -8,13 +8,7 @@ use crate::{
         counters::{self, Counters, NAMES},
     },
 };
-use std::{
-    fmt::Write,
-    fs,
-    io::{Read, Seek},
-    path::Path,
-    time::Instant,
-};
+use std::{fmt::Write, fs, path::Path, time::Instant};
 
 #[derive(Clone, Copy)]
 pub struct Trial {
@@ -130,9 +124,7 @@ impl Profile {
     // contents only after the last sync, ext2 validation and session timer.
     pub fn capture_disk(&mut self, file: &mut fs::File) -> Result<(), String> {
         if self.sampling.is_some() {
-            file.rewind()
-                .and_then(|()| file.read_to_end(&mut self.disk))
-                .map_err(|e| format!("reading private disk: {e}"))?;
+            self.disk = super::disk::snapshot(file)?;
         }
         Ok(())
     }

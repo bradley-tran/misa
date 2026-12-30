@@ -9,7 +9,7 @@ Each boot reached the prompt in about 400 ms and returned to Windows
 spent a median 47.31 ms on shadow and 47.90 ms on TLB256 in WHP I/O
 intercepts. The translator uses x64 port I/O to request work from Windows.
 
-This makes the second boot a useful target for [v0.8.2](../../ROADMAP.md#v082--reuse-translations-across-guest-reboots).
+This makes the second boot a useful target for [v0.8.2](../../ROADMAP.md#v082--reuse-translations-across-guest-reboots-complete).
 Equal counts cannot establish how many blocks are still valid. Measure
 validated hits, rejected blocks, translation requests and prompt time
 after recreating the partition. The intercept times include other host

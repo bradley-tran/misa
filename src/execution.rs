@@ -31,6 +31,7 @@ pub enum Scratch {
 // The last three are volatile in Win64 and must be saved around refill calls.
 const HOSTS: [u8; 8] = [5, 7, 6, 12, 13, 9, 10, 11];
 
+#[derive(Clone, PartialEq, Eq)]
 struct Binding {
     field: Field,
     host: u8,
@@ -42,6 +43,7 @@ impl Binding {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct Plan {
     legacy: bool,
     bindings: Vec<Binding>,
@@ -50,6 +52,7 @@ pub struct Plan {
 
 /// Optional partition entry points supplied by a guest with its own MMU
 /// and resumable exceptions. All addresses refer to the embedded image.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Services {
     pub dispatch: u64,
     pub handler: u64,
@@ -330,8 +333,24 @@ impl Code {
     }
 }
 
+// In-process only. The embedded image, context offsets and ArmDisk geometry
+// are fixed by this binary. Plan equality also checks every runtime vector
+// and the ordered guest field -> x64 register bindings.
+#[derive(PartialEq, Eq)]
+struct Contract {
+    backend: Backend,
+    ram_bytes: usize,
+    plan: Plan,
+}
+
+pub(crate) struct Retained {
+    contract: Contract,
+    backing: whp::Frozen,
+}
+
 pub struct FlatVm {
     vm: Vm,
+    contract: Option<Contract>,
     ram_bytes: usize,
     entry: u64,
     pub cache: whp::CodeCache,
@@ -344,7 +363,15 @@ impl FlatVm {
     }
 
     pub fn new(backend: Backend, plan: &Plan, blocks: &[(u64, Code)]) -> Result<Self, String> {
-        Self::start(backend, plan, blocks, None, RAM_SIZE, CacheMode::Classic)
+        Self::start(
+            backend,
+            plan,
+            blocks,
+            None,
+            RAM_SIZE,
+            CacheMode::Classic,
+            None,
+        )
     }
 
     pub fn managed(
@@ -352,9 +379,19 @@ impl FlatVm {
         plan: &Plan,
         ram_bytes: usize,
         cache: CacheMode,
+        retained: Option<Retained>,
     ) -> Result<Self, String> {
         assert!(plan.managed());
-        Self::start(backend, plan, &[], None, ram_bytes, cache)
+        Self::start(backend, plan, &[], None, ram_bytes, cache, retained)
+    }
+
+    pub(crate) fn freeze(self) -> Result<Retained, String> {
+        Ok(Retained {
+            contract: self
+                .contract
+                .ok_or("only the ARM disk cache can be retained")?,
+            backing: self.vm.freeze()?,
+        })
     }
 
     pub fn mapped(
@@ -370,6 +407,7 @@ impl FlatVm {
             Some(permissions),
             RAM_SIZE,
             CacheMode::Classic,
+            None,
         )
     }
 
@@ -380,8 +418,19 @@ impl FlatVm {
         permissions: Option<&[u8; FLAT_PAGES]>,
         ram_bytes: usize,
         cache: CacheMode,
+        retained: Option<Retained>,
     ) -> Result<Self, String> {
-        let mut vm = Vm::new(ram_bytes, cache)?;
+        let contract = (cache == CacheMode::ArmDisk).then(|| Contract {
+            backend,
+            ram_bytes,
+            plan: plan.clone(),
+        });
+        let frozen = match retained {
+            Some(r) if contract.as_ref() == Some(&r.contract) => Some(r.backing),
+            Some(_) => return Err("incompatible retained translation cache".into()),
+            None => None,
+        };
+        let mut vm = Vm::with_frozen(ram_bytes, cache, frozen)?;
         let v = whp::vectors();
         let (dispatch, handler, refill) = if let Some(runtime) = &plan.runtime {
             assert!(permissions.is_none());
@@ -394,8 +443,8 @@ impl FlatVm {
         } else {
             (v.native_dispatch, v.native_fault, v.flat_refill)
         };
+        vm.install_x64(handler);
         let mem = vm.memory();
-        whp::install_x64(mem, handler);
         let (enter, leave) = plan.stubs();
         let mut next = CODE_CACHE;
         let mut append = |code: &Code| -> Result<u64, String> {
@@ -433,11 +482,13 @@ impl FlatVm {
             whp::publish(mem, key, target);
         }
         vm.start(dispatch, trap, refill, 0)?;
+        let cache = vm.code_cache(cache, next);
         let mut machine = Self {
             vm,
+            contract,
             ram_bytes,
             entry,
-            cache: whp::CodeCache::new(cache, ram_bytes, next),
+            cache,
             code_bytes: next - CODE_CACHE,
         };
         *machine.context() = Execution {
@@ -457,7 +508,7 @@ impl FlatVm {
         snapshot: std::ops::Range<usize>,
     ) -> Result<(), String> {
         self.cache
-            .install(self.vm.memory(), key, &code.0, snapshot)?;
+            .install(self.vm.storage(), key, &code.0, snapshot)?;
         self.code_bytes += code.0.len();
         self.resume()
     }

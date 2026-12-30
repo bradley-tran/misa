@@ -34,31 +34,60 @@ extern "C" fn arm_disk_fetch() -> u32 {
     fetch(Some(CacheLayout::ARM_DISK))
 }
 
-// One permissions walk serves both reuse and translation. A denied fetch
-// takes the ordinary abort path exactly once, even with a matching L2 tag.
+#[inline(always)]
+fn probe(
+    index: usize,
+    layout: CacheLayout,
+    key: u32,
+    ram: &[u32],
+    pa: Option<usize>,
+    counts: &mut ReuseCounts,
+) -> Option<usize> {
+    counts.probes += 1;
+    let first = CachedBlock::slot(key) * layout.ways;
+    for way in 0..layout.ways {
+        // SAFETY: the host maps a complete read-only index for each enabled
+        // arena. The 16-bit hash selects a full set within that index.
+        let block = unsafe { *(index as *const CachedBlock).add(first + way) };
+        if !block.matches_arm(key, layout) {
+            continue;
+        }
+        let Some(pa) = pa else {
+            counts.denied += 1;
+            return None;
+        };
+        if !same_instructions(ram, pa, index + layout.index(), block) {
+            counts.changed += 1;
+            return None;
+        }
+        counts.hits += 1;
+        return Some(index + layout.code_offset() + block.code as usize);
+    }
+    None
+}
+
+// One permissions walk serves both arenas and translation. A denied fetch
+// takes the ordinary abort path exactly once, even with two matching tags.
 #[inline(always)]
 fn fetch(cache: Option<CacheLayout>) -> u32 {
     let (ctx, ram) = unsafe { memory() };
     let key = ctx.exec.key as u32;
     let pc = key & !1;
     let index = HIGH + RAM + core::mem::size_of_val(ram);
-    let candidate = cache.and_then(|layout| {
-        ctx.reuse.probes += 1;
+    let walk = mmu::walk(ram, &ctx.sys, pc, false);
+    let target = cache.and_then(|layout| {
         if ctx.exec.key != u64::from(key) {
             return None;
         }
-        let first = CachedBlock::slot(key) * layout.ways;
-        for way in 0..layout.ways {
-            // SAFETY: each dispatcher selects the layout mapped by the host.
-            // The 16-bit hash selects one complete read-only set.
-            let block = unsafe { *(index as *const CachedBlock).add(first + way) };
-            if block.matches_arm(key, layout) {
-                return Some((layout, block));
-            }
+        let pa = walk.ok().map(|m| m.pa);
+        if ctx.has_retained != 0 {
+            probe(index + layout.size(), layout, key, ram, pa, &mut ctx.reuse)
+                .or_else(|| probe(index, layout, key, ram, pa, &mut ctx.retained))
+        } else {
+            probe(index, layout, key, ram, pa, &mut ctx.reuse)
         }
-        None
     });
-    match mmu::walk(ram, &ctx.sys, pc, false) {
+    match walk {
         Ok(hit) => {
             ctx.fetch_pa = hit.pa as u32;
             if ctx.board.ram_bytes != 0
@@ -69,16 +98,11 @@ fn fetch(cache: Option<CacheLayout>) -> u32 {
                 ctx.board.fetch_va = pc;
                 ctx.board.fetch_pa = ctx.fetch_pa;
             }
-            if let Some((layout, block)) = candidate {
-                if same_instructions(ram, hit.pa, index + layout.index(), block) {
-                    let target = index + layout.code_offset() + block.code as usize;
-                    let slot = HIGH + dispatch_slot(ctx.exec.key);
-                    // SAFETY: the single VP owns the aligned two-qword L1 slot.
-                    unsafe { (slot as *mut [u64; 2]).write([ctx.exec.key, target as u64]) };
-                    ctx.reuse.hits += 1;
-                    return 2;
-                }
-                ctx.reuse.changed += 1;
+            if let Some(target) = target {
+                let slot = HIGH + dispatch_slot(ctx.exec.key);
+                // SAFETY: the single VP owns the aligned two-qword L1 slot.
+                unsafe { (slot as *mut [u64; 2]).write([ctx.exec.key, target as u64]) };
+                return 2;
             }
             // A Thumb call may need the first halfword of a discontiguous
             // subpage. Pass any lookahead fault to the translator, which
@@ -98,9 +122,6 @@ fn fetch(cache: Option<CacheLayout>) -> u32 {
             1
         }
         Err(fsr) => {
-            if candidate.is_some() {
-                ctx.reuse.denied += 1;
-            }
             ctx.exec.left -= 1;
             ctx.exec.fault_kind = FETCH_FAULT;
             ctx.exec.fault_va = pc;

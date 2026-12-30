@@ -12,6 +12,8 @@ from separate writable ext2 disks. Both support guest reboot and a
 disposable RAM-only BusyBox shell.
 It runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
 and [ARM supervisors](README.md#arm-supervisor-guest-contract).
+The [v0.8.2 experiment](benchmarks/v0.8.2/report.md) measures how much
+ARM Linux can reuse from a previous boot in a fresh WHP partition.
 The [v0.8.1 comparison](benchmarks/v0.8.1/report.md) measures WHP
 execution costs and the overhead of collecting counters on both guests.
 The [v0.7.0 checks](#v070--boot-a-persistent-arm-linux-system-complete)
@@ -440,6 +442,31 @@ All 212 release tests including WHP and both Linux smoke suites passed.
 Paired logs and guest checkpoints matched across 336 boots including
 warm-ups. All 72 disk pairs had byte-identical final disks.
 
+## v0.8.2 — Reuse translations across guest reboots (complete)
+
+Run the [ARM disk comparison](README.md#measure-arm-linux-reboot-reuse)
+with `--arch arm --bench --compare-reboot-cache`. Both trials recreate the
+partition, CPU, RAM, devices, L1 and data mappings. The warm trial keeps
+the first boot's immutable 32 MiB L2 and adds a fresh 32 MiB cache.
+The [runtime](src/runtime/arm.rs) checks current fetch permissions and
+instruction bytes before restoring any L1 entry.
+
+The [paired measurements](benchmarks/v0.8.2/report.md) exceeded the 20%
+second-boot target on both backends over 11 rounds. Each warm boot reached
+the prompt with six translations and 224 WHP returns, down from 30,848
+translations and 31,066 returns.
+
+| Backend | Cold second boot, ms | Warm second boot, ms | Reduction | Session reduction |
+| --- | ---: | ---: | ---: | ---: |
+| Shadow | 406.81 | 259.40 | 36.24% | 13.82% |
+| TLB256 | 406.17 | 255.74 | 37.04% | 14.01% |
+
+The read phase took longer in 21 of 22 pairs. Reuse across reboot
+remains benchmark-only. All 96 boots including warm-ups passed, with
+matching guest checkpoints, serial output and private disks within each
+pair. All 221 release tests including WHP, both Linux smoke suites and
+the quick benchmarks passed.
+
 ## Planned milestones
 
 Use the existing RV32 and ARM Linux workloads as regression tests throughout
@@ -447,22 +474,6 @@ v0.8. Pair each experiment with the current implementation on the same host.
 Compare guest state, serial output, virtual time and disk contents before
 interpreting timings. Publish the costs as well as the gains, including
 results that leave the defaults unchanged.
-
-### v0.8.2 — Reuse translations across guest reboots
-
-The [v0.8.1 ARM disk measurements](benchmarks/v0.8.1/report.md) reproduced
-the [v0.7.1 result](benchmarks/v0.7.1/report.md). Translation requests
-accounted for 67,292 of 67,939 WHP returns per session. Both boots
-translated 30,848 blocks before the prompt. The second boot spent
-47.31–47.90 ms in WHP I/O intercepts across the two backends. Measure
-how much work the second boot can reuse.
-
-Retain an immutable [L2 cache](src/whp/cache.rs) across partition recreation
-in the same process. Map the index and source snapshots read-only and x64
-code read-execute. Start with fresh RAM, CPU, devices, L1 and data mappings.
-Reject incompatible backend or runtime layouts. Recheck fetch permissions
-and instruction bytes on every L2 hit, including after remaps and patches.
-Compare cold and warm boot time, WHP returns, translations and memory use.
 
 ### v0.8.3 — Checkpoint and restore a running guest
 

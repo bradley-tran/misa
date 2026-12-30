@@ -188,7 +188,7 @@ impl CachedBlock {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReuseCounts {
     pub probes: u64,
     pub hits: u64,

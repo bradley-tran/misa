@@ -39,6 +39,19 @@ pub fn finish(file: &mut File) -> Result<(), String> {
         .map_err(|e| format!("disk shutdown: {e}"))
 }
 
+// Read the private image after clean shutdown, outside the session timer
+// and before closing the exclusive delete-on-close handle.
+pub fn snapshot(file: &mut File) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::with_capacity(DISK_BYTES as usize);
+    file.rewind()
+        .and_then(|()| file.read_to_end(&mut bytes))
+        .map_err(|e| format!("reading private disk: {e}"))?;
+    if bytes.len() != DISK_BYTES as usize {
+        return Err("incomplete private disk image".into());
+    }
+    Ok(bytes)
+}
+
 fn open(seed: &Path, path: &Path, temporary: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).share_mode(0);

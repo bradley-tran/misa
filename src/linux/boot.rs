@@ -304,7 +304,7 @@ pub fn run(options: Options<'_>) -> Result<(), String> {
             options.mode,
             options.quick,
             options.disk.then_some(&seed),
-            options.compare_whp,
+            options.comparison,
         );
     }
     let image = load(&bytes, options.mib, options.disk)?;
@@ -313,8 +313,8 @@ pub fn run(options: Options<'_>) -> Result<(), String> {
             &image,
             &seed,
             options.quick,
-            options.compare_cache,
-            options.compare_whp,
+            options.comparison == Some(super::Comparison::Cache),
+            options.comparison == Some(super::Comparison::Whp),
         );
     }
     let mut errors = Vec::new();

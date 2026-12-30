@@ -404,6 +404,7 @@ fn run_mmio(r: &Reference, backend: Backend) -> (Cpu, u64) {
                     .complete(
                         &mut cpu,
                         object::pod::bytes_of_slice_mut(vm.ram()),
+                        &mut Default::default(),
                         &mut disk,
                     )
                     .unwrap();

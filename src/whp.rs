@@ -2,6 +2,7 @@
 //! memory. A mutable borrow of the backing cannot outlive a call to run().
 mod cache;
 pub(crate) mod counters;
+pub(crate) mod dirty;
 use crate::abi::*;
 pub(crate) use cache::{CodeCache, Occupancy};
 use std::{mem::size_of_val, ptr, slice};
@@ -118,6 +119,7 @@ pub struct Vm {
     local: Option<Backing>,
     frozen: Option<Frozen>,
     has_vp: bool,
+    writes: dirty::Writes,
 }
 
 impl Vm {
@@ -163,6 +165,7 @@ impl Vm {
             local: cache.layout().map(|l| Backing::new(l.size())).transpose()?,
             frozen,
             has_vp: false,
+            writes: dirty::Writes::default(),
         };
         // SAFETY: WHP copies the property synchronously. Drop handles partial
         // initialization and releases the partition before freeing its RAM.

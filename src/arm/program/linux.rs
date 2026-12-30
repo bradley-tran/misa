@@ -4,7 +4,9 @@ use crate::arm_system::board::{self, RAM_BYTES};
 use crate::devices::{self, Console};
 use crate::execution::Retained;
 use crate::linux::{
-    Comparison, Mode, disk,
+    Comparison, Mode,
+    checkpoint::{Guest, MachineState, State as Saved, Stop as GuestStop, Target},
+    disk,
     session::{Sample, Session, Stage},
     terminal::Terminal,
     whp_bench,
@@ -26,7 +28,7 @@ const DTB: u32 = RAM_BYTES - (2 << 20);
 const TIMEOUT: Duration = Duration::from_secs(120);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
 
-fn device_tree(disk: bool) -> FdtWriterResult<Vec<u8>> {
+pub(crate) fn device_tree(disk: bool) -> FdtWriterResult<Vec<u8>> {
     let mut f = FdtWriter::new()?;
     let root = f.begin_node("")?;
     f.property_string("model", "Misa ARM Versatile PB")?;
@@ -141,7 +143,7 @@ fn device_tree(disk: bool) -> FdtWriterResult<Vec<u8>> {
     f.finish()
 }
 
-fn validate(kernel: &[u8]) -> Result<(), String> {
+pub(crate) fn validate(kernel: &[u8]) -> Result<(), String> {
     // Raw ARM Images have no universal header. Check the pinned kernel's
     // SVC entry and MIDR read to reject zImage, ELF and RV32 inputs.
     if !(PAGE..=(DTB - ENTRY) as usize).contains(&kernel.len())
@@ -185,6 +187,7 @@ fn machine(
 
 #[derive(Default)]
 struct Output<'a> {
+    target: Target,
     serial: Vec<u8>,
     banner: bool,
     clocksource: bool,
@@ -203,14 +206,16 @@ impl Output<'_> {
         let reg = b.last_pa - VIRTIO;
         let write = (b.block_store != 0).then_some(b.data);
         self.counts.mmio += 1;
+        let (ram, writes) = vm.partition_mut().ram_io();
         let value = self.block.access(
             reg,
             write,
-            vm.ram(),
+            ram,
             self.disk
                 .as_deref_mut()
                 .ok_or("virtio MMIO without ARM disk")?,
             &mut self.counts,
+            writes,
         )?;
         let b = &mut context(vm).board;
         b.data = value;
@@ -297,6 +302,7 @@ fn boot(
     log: &mut fs::File,
     mode: Mode,
 ) -> Result<(), String> {
+    let mut save = false;
     let mut terminal = (mode == Mode::Shell).then(Terminal::open).transpose()?;
     let timeout = if mode == Mode::Timer {
         TIMEOUT
@@ -307,14 +313,15 @@ fn boot(
     context(&mut m.vm).board.disk = u32::from(output.disk.is_some());
     let start = Instant::now();
     let mut poll = start;
-    if mode == Mode::Bench {
+    if output.target == Target::Normal && mode == Mode::Bench {
         output.meter.start(m, output.counts, output.session.disk);
     }
     while output.session.stage == Stage::Interactive || start.elapsed() < timeout {
-        if let Some(input) = &mut terminal
+        if !save
+            && let Some(input) = &mut terminal
             && poll.elapsed() >= Duration::from_millis(5)
         {
-            input.poll(&mut output.console)?;
+            save = input.poll(&mut output.console, output.target == Target::Shell(true))?;
             poll = Instant::now();
         }
         let board = &mut context(&mut m.vm).board;
@@ -346,7 +353,7 @@ fn boot(
             _ => return Err(format!("unexpected ARM Linux exit {port:#x}")),
         }
         output.drain(&mut m.vm, log, mode)?;
-        if mode == Mode::Bench {
+        if output.target == Target::Normal && mode == Mode::Bench {
             output
                 .meter
                 .observe(&output.session, m, output.counts, &output.block)?;
@@ -373,7 +380,7 @@ fn boot(
             } else {
                 output.session.shutdown()?;
             }
-            if mode == Mode::Bench {
+            if output.target == Target::Normal && mode == Mode::Bench {
                 output
                     .meter
                     .finish(&output.session, m, output.counts, &output.block)?;
@@ -381,11 +388,123 @@ fn boot(
             return Ok(());
         }
         m.vm.resume()?;
+        if save || output.target.stop(&output.session) {
+            return Ok(());
+        }
     }
     Err(format!(
         "ARM Linux timed out after {timeout:?} at {:?}",
         output.session.stage
     ))
+}
+
+pub(crate) fn checkpoint_guest<'d>(
+    backend: Backend,
+    kernel: &[u8],
+    disk: &'d mut fs::File,
+    session: Session,
+) -> Result<Box<dyn Guest + 'd>, String> {
+    let dtb = device_tree(true).map_err(|e| e.to_string())?;
+    let m = machine(
+        backend,
+        Plan::new(false, &[]),
+        kernel,
+        &dtb,
+        CacheMode::ArmDisk,
+        None,
+    )?;
+    Ok(Box::new((
+        m,
+        Output {
+            session,
+            disk: Some(disk),
+            ..Default::default()
+        },
+    )))
+}
+
+impl Guest for (Machine<'_>, Output<'_>) {
+    fn parts(&mut self) -> (&mut crate::whp::Vm, &mut fs::File) {
+        (
+            self.0.vm.partition_mut(),
+            self.1.disk.as_deref_mut().unwrap(),
+        )
+    }
+    fn state(&mut self) -> Saved {
+        let (m, o) = self;
+        let c = context(&mut m.vm);
+        let mut board = Box::new(c.board);
+        debug_assert_eq!(board.used, 0);
+        board.serial.fill(0);
+        Saved::new(
+            MachineState::Arm {
+                key: c.exec.key,
+                left: c.exec.left,
+                cpu: c.cpu,
+                sys: c.sys,
+                board,
+                block: o.block.clone(),
+                counts: o.counts,
+                serial: o.serial.clone(),
+                banner: o.banner,
+                clocksource: o.clocksource,
+            },
+            &o.session,
+            &o.console,
+        )
+    }
+    fn restore(&mut self, state: &Saved) {
+        let MachineState::Arm {
+            key,
+            left,
+            cpu,
+            sys,
+            board,
+            block,
+            counts,
+            serial,
+            banner,
+            clocksource,
+        } = &state.machine
+        else {
+            unreachable!()
+        };
+        let (m, o) = self;
+        let c = context(&mut m.vm);
+        c.exec.key = *key;
+        c.exec.left = *left;
+        c.cpu = *cpu;
+        c.sys = *sys;
+        c.board = **board;
+        o.block = block.clone();
+        o.counts = *counts;
+        o.console = state.console.clone();
+        o.session = state.session.clone();
+        o.serial = serial.clone();
+        o.banner = *banner;
+        o.clocksource = *clocksource;
+    }
+    fn drive(&mut self, target: Target, log: &mut fs::File) -> Result<GuestStop, String> {
+        let (m, o) = self;
+        o.target = target;
+        let mode = if matches!(target, Target::Shell(_)) {
+            Mode::Shell
+        } else {
+            Mode::Bench
+        };
+        boot(m, o, log, mode)?;
+        let b = &context(&mut m.vm).board;
+        if b.reboot != 0 || b.poweroff != 0 {
+            o.finish_disk(b)?;
+        }
+        Ok(if b.reboot != 0 {
+            GuestStop::Reboot
+        } else if b.poweroff != 0 {
+            GuestStop::Shutdown
+        } else {
+            GuestStop::Paused
+        })
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -4,6 +4,8 @@ use crate::rv32::{self, Boot as Image};
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod boot;
+#[cfg(misa_host)]
+pub(crate) mod checkpoint;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 pub(crate) mod disk;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
@@ -32,10 +34,13 @@ pub enum Comparison {
     Cache,
     Whp,
     Reboot,
+    Checkpoint,
 }
 
 pub struct Options<'a> {
     path: &'a str,
+    resume: bool,
+    save: Option<&'a str>,
     arm: bool,
     mode: Mode,
     mib: u32,
@@ -48,6 +53,8 @@ pub struct Options<'a> {
 impl<'a> Options<'a> {
     pub fn parse(mut args: &[&'a str]) -> Result<Self, String> {
         let mut path = None;
+        let mut resume = None;
+        let mut save = None;
         let mut arch = None;
         let mut mode = None;
         let mut ram_only = false;
@@ -57,6 +64,22 @@ impl<'a> Options<'a> {
         let mut selection = None;
         while !args.is_empty() {
             match args {
+                ["--save", file, rest @ ..]
+                    if save.is_none() && !file.starts_with("--") && !file.is_empty() =>
+                {
+                    save = Some(*file);
+                    args = rest;
+                }
+                ["--resume", file, rest @ ..]
+                    if resume.is_none() && !file.starts_with("--") && !file.is_empty() =>
+                {
+                    resume = Some(*file);
+                    args = rest;
+                }
+                ["--compare-checkpoint", rest @ ..] if comparison.is_none() => {
+                    comparison = Some(Comparison::Checkpoint);
+                    args = rest;
+                }
                 ["--arch", name @ ("rv32" | "arm"), rest @ ..] if arch.is_none() => {
                     arch = Some(*name);
                     args = rest;
@@ -109,6 +132,14 @@ impl<'a> Options<'a> {
             }
         }
         let mode = mode.unwrap_or(Mode::Shell);
+        if resume.is_some()
+            && (path.is_some() || arch.is_some() || mib.is_some() || selection.is_some())
+        {
+            return Err("--resume supplies its own kernel, architecture, RAM and backend".into());
+        }
+        if (resume.is_some() || save.is_some()) && (mode != Mode::Shell || ram_only) {
+            return Err("--save and --resume require a disk shell".into());
+        }
         let arm = arch == Some("arm");
         if arm && (mib.unwrap_or(128) != 128 || (mode == Mode::Timer && ram_only)) {
             return Err("ARM Linux requires 128 MiB (--ram-only is for sessions)".into());
@@ -146,7 +177,9 @@ impl<'a> Options<'a> {
             return Err("--shell requires a single backend".into());
         }
         Ok(Self {
-            path: path.ok_or("linux requires a kernel Image")?,
+            resume: resume.is_some(),
+            save,
+            path: path.or(resume).ok_or("linux requires a kernel Image")?,
             arm,
             mode,
             mib: mib.unwrap_or(rv32::DEFAULT_MIB),
@@ -329,6 +362,69 @@ mod tests {
             let mut args = bench.to_vec();
             args.extend_from_slice(flags);
             assert!(Options::parse(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn checkpoint_modes_own_their_configuration() {
+        let new = Options::parse(&[
+            "--save",
+            "one.misa",
+            "Image",
+            "--arch",
+            "arm",
+            "--backend",
+            "tlb256",
+        ])
+        .unwrap();
+        assert!(new.arm && new.disk && !new.resume && new.save == Some("one.misa"));
+        let resume = Options::parse(&["--resume", "one.misa", "--save", "two.misa"]).unwrap();
+        assert!(resume.resume && resume.path == "one.misa" && resume.save == Some("two.misa"));
+        for arch in ["arm", "rv32"] {
+            let bench = Options::parse(&[
+                "Image",
+                "--bench",
+                "--arch",
+                arch,
+                "--quick",
+                "--compare-checkpoint",
+            ])
+            .unwrap();
+            assert!(
+                bench.disk
+                    && bench.quick
+                    && bench.comparison == Some(Comparison::Checkpoint)
+                    && bench.backends == Backend::ALL
+            );
+        }
+        for args in [
+            &["--resume", "x", "Image"][..],
+            &["--resume", "x", "--arch", "rv32"],
+            &["--resume", "x", "--backend", "shadow"],
+            &["--resume", "x", "--ram", "128"],
+            &["--resume", "x", "--smoke"],
+            &["--resume", "x", "--ram-only"],
+            &["Image", "--save", "x", "--ram-only"],
+            &["Image", "--save", "x", "--bench"],
+            &["Image", "--save", "x", "--save", "y"],
+            &["--resume", "--shell"],
+            &["Image", "--compare-checkpoint"],
+            &[
+                "Image",
+                "--bench",
+                "--compare-checkpoint",
+                "--compare-cache",
+            ],
+            &["Image", "--bench", "--compare-checkpoint", "--ram-only"],
+            &[
+                "Image",
+                "--bench",
+                "--compare-checkpoint",
+                "--backend",
+                "shadow",
+            ],
+        ] {
+            assert!(Options::parse(args).is_err(), "{args:?}");
         }
     }
 

@@ -23,10 +23,12 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={file}");
     }
+    // ABI and board types are also compiled by plain rustc for the no_std runtime.
     let target = env::var("TARGET").unwrap();
     if target != "x86_64-pc-windows-msvc" {
         return;
     }
+    println!("cargo:rustc-cfg=misa_host");
     let rustc = env::var_os("RUSTC").unwrap();
     let version = Command::new(&rustc).arg("-V").output().unwrap();
     println!(

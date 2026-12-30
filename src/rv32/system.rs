@@ -11,7 +11,7 @@ pub struct System<'a> {
     pub vm: Machine,
     pub console: Console,
     pub disk: Option<&'a mut File>,
-    devices: Devices,
+    pub(crate) devices: Devices,
 }
 
 impl<'a> System<'a> {
@@ -51,9 +51,11 @@ impl<'a> System<'a> {
                 }
                 MMIO => {
                     let mut cpu = *vm.cpu();
+                    let (ram, writes) = vm.partition_mut().ram_io();
                     self.devices.complete(
                         &mut cpu,
-                        object::pod::bytes_of_slice_mut(vm.ram()),
+                        ram,
+                        writes,
                         self.disk.as_deref_mut().ok_or("MMIO without disk")?,
                     )?;
                     *vm.cpu() = cpu;
@@ -61,11 +63,10 @@ impl<'a> System<'a> {
                 }
                 SBI => {
                     let mut cpu = *vm.cpu();
-                    let action = sbi::call(
-                        &mut cpu,
-                        object::pod::bytes_of_slice_mut(vm.ram()),
-                        &mut self.console,
-                    );
+                    let (ram, writes) = vm.partition_mut().ram_io();
+                    let action = sbi::call_tracking(&mut cpu, ram, &mut self.console, |range| {
+                        writes.ram.mark(range)
+                    });
                     *vm.cpu() = cpu;
                     if let Some(reset @ (Event::Shutdown | Event::Reboot | Event::SystemFailure)) =
                         action

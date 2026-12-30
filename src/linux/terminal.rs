@@ -61,7 +61,7 @@ impl Terminal {
         })
     }
 
-    pub fn poll(&mut self, console: &mut Console) -> Result<(), String> {
+    pub fn poll(&mut self, console: &mut Console, save: bool) -> Result<bool, String> {
         let mut records = [INPUT_RECORD::default(); 64];
         let mut count = 0;
         let handle = self.input.handle;
@@ -90,6 +90,10 @@ impl Terminal {
             if key.bKeyDown == 0 {
                 continue;
             }
+            if save && key.wVirtualKeyCode == 0x7b {
+                // F12
+                return Ok(true);
+            }
             let code = unsafe { key.uChar.UnicodeChar };
             let ctrl = key.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0;
             let mut buf = [0; 4];
@@ -104,7 +108,7 @@ impl Terminal {
                 console.enqueue(bytes)?;
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 

@@ -1,0 +1,58 @@
+[
+  {
+    "misa": "0.8.3",
+    "started_utc": "2026-12-30T07:09:08.2506410Z",
+    "cpu": "AMD Ryzen 7 4800H with Radeon Graphics",
+    "windows_build": "26300.10251",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "profile": "release",
+    "arch": "rv32",
+    "ram_mib": 128,
+    "disk_mib": 32,
+    "page_bytes": 4096,
+    "kernel_bytes": 3342664,
+    "installed_bytes": 3343997,
+    "whp": {
+      "vp_counter_api": true,
+      "present": 1,
+      "features": "0x00000000000002ff",
+      "extended_exits": "0x0000000000007fff",
+      "exception_exit_bitmap": "0x00000000000f7dfb",
+      "processor_vendor": 0,
+      "processor_features": "0x060177cb66f39fbf",
+      "processor_clock_hz": 2894587290,
+      "interrupt_clock_hz": 200000000
+    },
+    "warmup_rounds": 1,
+    "measured_rounds": 11,
+    "quick": false
+  },
+  {
+    "misa": "0.8.3",
+    "started_utc": "2026-12-30T07:17:17.6728381Z",
+    "cpu": "AMD Ryzen 7 4800H with Radeon Graphics",
+    "windows_build": "26300.10251",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "profile": "release",
+    "arch": "arm",
+    "ram_mib": 128,
+    "disk_mib": 32,
+    "page_bytes": 4096,
+    "kernel_bytes": 3178560,
+    "installed_bytes": 3180559,
+    "whp": {
+      "vp_counter_api": true,
+      "present": 1,
+      "features": "0x00000000000002ff",
+      "extended_exits": "0x0000000000007fff",
+      "exception_exit_bitmap": "0x00000000000f7dfb",
+      "processor_vendor": 0,
+      "processor_features": "0x060177cb66f39fbf",
+      "processor_clock_hz": 2894587290,
+      "interrupt_clock_hz": 200000000
+    },
+    "warmup_rounds": 1,
+    "measured_rounds": 11,
+    "quick": false
+  }
+]

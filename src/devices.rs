@@ -1,7 +1,8 @@
 //! Byte queues and synchronous block I/O shared by the RV32 and ARM boards.
 use std::collections::VecDeque;
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 pub struct Console {
     pub(super) input: VecDeque<u8>,
     pub output: Vec<u8>,
@@ -35,6 +36,7 @@ pub use block::{Block, DISK_BYTES};
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 pub struct Counts {
     pub mmio: u64,
     pub reads: u64,

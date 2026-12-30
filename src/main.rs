@@ -40,6 +40,10 @@ fn run() -> Result<(), String> {
        misa linux <Image> --arch arm --bench [--quick] [--compare-cache]
        misa linux <Image> --arch arm --bench --compare-reboot-cache [--quick]
        misa linux <Image> --bench --compare-whp-counters [--arch arm [--ram-only]] [--quick]
+       misa linux <Image> [--arch rv32|arm] [--ram MiB] [--backend name] --save <new-file>
+       misa linux --resume <file> [--save <new-file>]
+           F12 saves and exits with --save. Unsaved private disk changes are discarded.
+       misa linux <Image> [--arch rv32|arm] --bench --compare-checkpoint [--quick]
        misa bench [--quick]
        misa bench arm [--quick]
        misa bench arm --profile-guided [--quick]";

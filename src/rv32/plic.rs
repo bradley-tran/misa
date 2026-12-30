@@ -8,7 +8,8 @@ use std::fs::File;
 const SOURCE: u32 = Rv32Config::BLOCK_IRQ;
 const PRIORITY: u32 = SOURCE * 4;
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 struct Plic {
     priority: u32,
     enable: bool,
@@ -51,7 +52,8 @@ impl Plic {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 pub struct Devices {
     plic: Plic,
     block: Block,
@@ -59,10 +61,15 @@ pub struct Devices {
 }
 
 impl Devices {
+    pub fn valid(&self, bytes: usize) -> bool {
+        self.plic.priority <= 7 && self.plic.threshold <= 7 && self.block.valid(bytes)
+    }
+
     pub fn complete(
         &mut self,
         cpu: &mut Cpu,
         ram: &mut [u8],
+        writes: &mut crate::whp::dirty::Writes,
         disk: &mut File,
     ) -> Result<(), String> {
         let pa = cpu.mmio_pa;
@@ -76,7 +83,8 @@ impl Devices {
         let value = match cpu.config.mmio(pa as usize) {
             Some(Rv32Mmio::Plic(reg)) => self.plic.access(reg, write),
             Some(Rv32Mmio::Block(reg)) => {
-                self.block.access(reg, write, ram, disk, &mut self.counts)?
+                self.block
+                    .access(reg, write, ram, disk, &mut self.counts, writes)?
             }
             None => return Err(format!("invalid MMIO address {pa:#x}")),
         };

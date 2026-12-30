@@ -1,5 +1,6 @@
 //! Modern virtio-mmio, one split queue, direct descriptors only.
 use super::Counts;
+use crate::whp::dirty::Writes;
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -18,6 +19,7 @@ const IOERR: u8 = 1;
 const UNSUPP: u8 = 2;
 
 #[derive(Default, Clone, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 pub struct Block {
     device_sel: u32,
     driver_sel: u32,
@@ -32,6 +34,21 @@ pub struct Block {
 }
 
 impl Block {
+    pub fn valid(&self, bytes: usize) -> bool {
+        if self.status > 255
+            || (self.status & FEATURES_OK != 0
+                && (self.driver_features & !FEATURES != 0 || self.driver_features & VERSION_1 == 0))
+        {
+            return false;
+        }
+        let Some(q) = &self.queue else { return true };
+        let Ok(mut expected) = Queue::new(self.size, self.addresses, bytes) else {
+            return false;
+        };
+        expected.index = q.index;
+        *q == expected
+    }
+
     pub fn access(
         &mut self,
         reg: u32,
@@ -39,6 +56,7 @@ impl Block {
         ram: &mut [u8],
         disk: &mut File,
         counts: &mut Counts,
+        writes: &mut Writes,
     ) -> Result<u32, String> {
         let Some(v) = write else {
             return Ok(match reg {
@@ -80,7 +98,7 @@ impl Block {
                     .queue
                     .as_mut()
                     .ok_or("virtio notify without a ready queue")?;
-                self.irq |= q.drain(ram, disk, self.driver_features, counts)?;
+                self.irq |= q.drain(ram, disk, self.driver_features, counts, writes)?;
             }
             0x64 if v & 1 != 0 => self.irq = false,
             0x70 if v == 0 => *self = Self::default(),
@@ -102,6 +120,7 @@ impl Block {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 struct Queue {
     size: usize,
     desc: Range<usize>,
@@ -193,6 +212,7 @@ impl Queue {
         disk: &mut File,
         features: u64,
         counts: &mut Counts,
+        writes: &mut Writes,
     ) -> Result<bool, String> {
         let available = half(&ram[self.avail.start + 2..]).wrapping_sub(self.index) as usize;
         if available > self.size {
@@ -215,15 +235,19 @@ impl Queue {
             let h = &ram[header.range.clone()];
             let op = word(h);
             let sector = long(&h[8..]);
-            let (code, len) = match transfer(op, sector, data, ram, disk, features, counts) {
-                Ok(len) => (0, len),
-                Err(code) => {
-                    counts.errors += 1;
-                    (code, 0)
-                }
-            };
+            let (code, len) =
+                match transfer((op, sector), data, ram, disk, features, counts, writes) {
+                    Ok(len) => (0, len),
+                    Err(code) => {
+                        counts.errors += 1;
+                        (code, 0)
+                    }
+                };
+            writes.ram.mark(status.range.clone());
             ram[status.range.start] = code;
             let used = self.used.start + 4 + 8 * slot;
+            writes.ram.mark(used..used + 8);
+            writes.ram.mark(self.used.start + 2..self.used.start + 4);
             ram[used..used + 4].copy_from_slice(&(id as u32).to_le_bytes());
             ram[used + 4..used + 8].copy_from_slice(&(len + 1).to_le_bytes());
             self.index = self.index.wrapping_add(1);
@@ -235,13 +259,13 @@ impl Queue {
 }
 
 fn transfer(
-    op: u32,
-    sector: u64,
+    (op, sector): (u32, u64),
     data: &[Buffer],
     ram: &mut [u8],
     disk: &mut File,
     features: u64,
     counts: &mut Counts,
+    writes: &mut Writes,
 ) -> Result<u32, u8> {
     let ioerr = |_: io::Error| IOERR;
     if op == 4 && features & FLUSH != 0 {
@@ -267,8 +291,14 @@ fn transfer(
         return Err(IOERR);
     }
     disk.seek(SeekFrom::Start(sector * 512)).map_err(ioerr)?;
+    // Mark before I/O so a partial transfer on error is covered as well.
+    if !read {
+        let start = sector as usize * 512;
+        writes.disk.mark(start..start + len as usize);
+    }
     for d in data {
         if read {
+            writes.ram.mark(d.range.clone());
             disk.read_exact(&mut ram[d.range.clone()]).map_err(ioerr)?;
         } else {
             disk.write_all(&ram[d.range.clone()]).map_err(ioerr)?;
@@ -315,14 +345,86 @@ mod tests {
     }
 
     #[test]
+    fn dirty_ranges_include_split_dma_status_and_used_ring_even_on_short_read() {
+        use crate::{abi::PAGE, whp::dirty::Bitmap};
+        let mut disk = super::super::scratch();
+        let mut ram = request();
+        ram.resize(PAGE * 5, 0);
+        let mut rings = RINGS;
+        rings[4] = (PAGE * 4) as u32;
+        descriptor(&mut ram, 1, (PAGE * 2 - 128) as u64, 512, 3, 2);
+        descriptor(&mut ram, 2, (PAGE * 3) as u64, 1, 2, 0);
+        ram[256] = 0;
+        for expected in [IOERR, 0] {
+            let mut writes = Writes {
+                ram: Bitmap::new(ram.len()),
+                disk: Bitmap::new(DISK_BYTES as usize),
+            };
+            let mut q = Queue::new(8, rings, ram.len()).unwrap();
+            q.drain(
+                &mut ram,
+                &mut disk,
+                FEATURES,
+                &mut Counts::default(),
+                &mut writes,
+            )
+            .unwrap();
+            assert_eq!(ram[PAGE * 3], expected);
+            assert_eq!(writes.ram.0, [0b11110]);
+            assert_eq!(writes.disk.count(), 0);
+            disk.set_len(DISK_BYTES).unwrap();
+        }
+    }
+
+    #[test]
+    fn dirty_disk_blocks_do_not_count_guest_to_disk_data_as_host_ram_writes() {
+        use crate::whp::dirty::Bitmap;
+        let mut ram = request();
+        ram.resize(3 * 4096, 0);
+        ram[264..272].copy_from_slice(&7u64.to_le_bytes());
+        descriptor(&mut ram, 1, 4096, 1024, 1, 2);
+        let mut writes = Writes {
+            ram: Bitmap::new(ram.len()),
+            disk: Bitmap::new(DISK_BYTES as usize),
+        };
+        let mut q = Queue::new(8, RINGS, ram.len()).unwrap();
+        q.drain(
+            &mut ram,
+            &mut super::super::scratch(),
+            FEATURES,
+            &mut Counts::default(),
+            &mut writes,
+        )
+        .unwrap();
+        assert_eq!(writes.disk.0[0], 3);
+        assert_eq!(writes.ram.0, [1]);
+        let mut b = Block {
+            queue: Some(q),
+            size: 8,
+            addresses: RINGS,
+            ..Default::default()
+        };
+        assert!(b.valid(ram.len()));
+        b.queue.as_mut().unwrap().used.end += 1;
+        assert!(!b.valid(ram.len()));
+    }
+
+    #[test]
     fn feature_negotiation_irq_ack_and_reset() {
         let mut disk = super::super::scratch();
         let mut ram = request();
         let mut b = Block::default();
         let mut counts = Counts::default();
         let mut io = |offset, v| {
-            b.access(offset, v, &mut ram, &mut disk, &mut counts)
-                .unwrap()
+            b.access(
+                offset,
+                v,
+                &mut ram,
+                &mut disk,
+                &mut counts,
+                &mut Writes::default(),
+            )
+            .unwrap()
         };
         assert_eq!(io(0x00, None), 0x74726976);
         assert_eq!(io(0x10, None), FEATURES as u32);
@@ -365,14 +467,32 @@ mod tests {
         let mut counts = Counts::default();
         q.index = u16::MAX;
         ram[130] = 0;
-        assert!(q.drain(&mut ram, &mut disk, FEATURES, &mut counts).unwrap());
+        assert!(
+            q.drain(
+                &mut ram,
+                &mut disk,
+                FEATURES,
+                &mut counts,
+                &mut Writes::default()
+            )
+            .unwrap()
+        );
         assert_eq!((q.index, ram[272], half(&ram[162..])), (0, 0, 0));
         descriptor(&mut ram, 0, 256, 16, 1, 2);
         ram[256..272].fill(0);
         ram[256] = 4;
         ram[130] = 1;
         ram[128] = 1; // suppress the interrupt
-        assert!(!q.drain(&mut ram, &mut disk, FEATURES, &mut counts).unwrap());
+        assert!(
+            !q.drain(
+                &mut ram,
+                &mut disk,
+                FEATURES,
+                &mut counts,
+                &mut Writes::default()
+            )
+            .unwrap()
+        );
         assert_eq!(counts.flushes, 1);
         assert_eq!(disk.metadata().unwrap().len(), DISK_BYTES);
         ram = request();
@@ -381,7 +501,16 @@ mod tests {
         ram[512..1024].fill(0);
         descriptor(&mut ram, 1, 512, 128, 3, 3);
         descriptor(&mut ram, 3, 640, 384, 3, 2);
-        assert!(q.drain(&mut ram, &mut disk, FEATURES, &mut counts).unwrap());
+        assert!(
+            q.drain(
+                &mut ram,
+                &mut disk,
+                FEATURES,
+                &mut counts,
+                &mut Writes::default()
+            )
+            .unwrap()
+        );
         assert_eq!((ram[272], word(&ram[176..])), (0, 513));
         assert_eq!(counts.read_bytes, 512);
         assert_eq!(&ram[512..1024], &[0x5a; 512]);
@@ -417,7 +546,8 @@ mod tests {
                 &mut ram,
                 &mut super::super::scratch(),
                 FEATURES,
-                &mut Counts::default()
+                &mut Counts::default(),
+                &mut Writes::default()
             )
             .is_err()
         );
@@ -437,8 +567,14 @@ mod tests {
             let mut ram = request();
             ram[256] = op;
             ram[264..272].copy_from_slice(&sector.to_le_bytes());
-            q.drain(&mut ram, &mut disk, FEATURES, &mut Counts::default())
-                .unwrap();
+            q.drain(
+                &mut ram,
+                &mut disk,
+                FEATURES,
+                &mut Counts::default(),
+                &mut Writes::default(),
+            )
+            .unwrap();
             assert_eq!(ram[272], code);
             assert_eq!(disk.metadata().unwrap().len(), 0);
         }

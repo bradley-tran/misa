@@ -6,6 +6,8 @@ non-native operating systems on Windows.
 
 Misa boots [RV32 Linux](#boot-linux) and [ARM Linux](#boot-arm-linux)
 into persistent BusyBox shells with separate writable disks.
+You can [save a running shell](#save-and-resume-linux) and resume it in
+another process, including its open files, pending input and virtual clock.
 It also runs freestanding RV32IMA and [ARMv5TE](#run-an-arm-program) programs.
 ARM programs can mix ARM and Thumb functions and use ARMv5TE DSP arithmetic.
 `misa run` and [`misa run-s`](#run-a-supervisor-program) detect the architecture
@@ -18,6 +20,11 @@ virtual timer and reset services.
 Misa translates guest instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
 whether the x64 MMU can accelerate RISC-V Sv32 and ARMv5TE data accesses.
+
+The [v0.8.3 comparison](benchmarks/v0.8.3/report.md) measures full copies
+and incremental [Linux checkpoints](#measure-linux-checkpoints) on all six
+guest and backend combinations. It reports the cost of tracking changes,
+copying memory, rebuilding the machine and saving a file.
 
 In the [v0.8.2 experiment](benchmarks/v0.8.2/report.md), ARM Linux
 [reused translations after reboot](#measure-arm-linux-reboot-reuse) in a
@@ -110,6 +117,8 @@ An interrupted session may lose data.
 | Command after `misa linux <Image>` | Behavior |
 | --- | --- |
 | No flag or `--shell` | Boot the managed disk into ash. |
+| `--save <file>` | [Boot a private copy](#save-and-resume-linux) and enable F12 to save and exit. |
+| `--bench --compare-checkpoint` | [Measure full and incremental checkpoints](#measure-linux-checkpoints). |
 | `--ram-only` | Boot the embedded RAM filesystem. All files disappear on reset. |
 | `--timer` | Stop at the first verified timer enable without opening a disk. |
 | `--smoke` | Test a guest reboot using a private disk copy. |
@@ -305,6 +314,8 @@ ARM uses 128 MiB of RAM and defaults to shadow paging. Select
 `--backend tlb256` to use the software TLB. The default mode and `--shell`
 both open the managed disk. `--smoke` uses a private copy of the seed
 for each backend. Add `--ram-only` to either mode for a disposable shell.
+Use `--save <file>` for a [private shell with F12 checkpointing](#save-and-resume-linux).
+Use `--bench --compare-checkpoint` to [measure capture and restore](#measure-linux-checkpoints).
 The timer check and `--bench --compare-cache` run without a disk.
 Use `--bench` alone for the paired disk benchmark.
 Use `--bench --compare-reboot-cache` to [compare cold and warm disk reboots](#measure-arm-linux-reboot-reuse).
@@ -536,6 +547,90 @@ fresh WHP partition, CPU, RAM and devices. Only the
 For either operation, BusyBox syncs and remounts the disk read-only,
 then prints `MISA root clean`.
 The host flushes the file and verifies the ext2 superblock before continuing.
+
+## Save and resume Linux
+
+Start a disk-backed shell with a new checkpoint filename. Choose one
+backend and the usual RAM size for the guest. These examples use RV32
+and ARM respectively.
+
+```powershell
+cargo build --locked --release
+.\target\release\misa.exe linux target/misa-linux/Image --save first.misa
+.\target\release\misa.exe linux target/misa-linux/arm/Image --arch arm --save arm.misa
+```
+
+At the shell, try `echo hello >/tmp/note`. Press **F12** to save the running
+guest and exit Misa. To continue from that point, start a new process.
+
+```powershell
+.\target\release\misa.exe linux --resume first.misa --save second.misa
+```
+
+Press Enter for a new prompt if the console is idle. `cat /tmp/note`
+prints `hello`. F12 now creates `second.misa`. You can resume either file
+again using `linux --resume <file>`. F12 is active only with `--save`.
+Misa refuses to overwrite a file. If a write fails during the session,
+correct the problem and press F12 again.
+
+**Checkpoint sessions use a private disk.** The initial boot copies the
+managed disk for that architecture, or the seed beside the kernel when
+the managed disk is absent. A locked or unclean managed disk stops the
+boot. Guest `reboot` keeps the private disk and clears RAM as usual.
+Poweroff, `exit` and Ctrl+] discard any changes since the last save.
+Ordinary shells continue to write to their managed disks.
+
+Each file contains the original kernel for reboot, all RAM, the complete
+32 MiB disk and the state needed to continue execution. Allow about
+164 MiB for a 128 MiB guest. Resume uses the saved architecture, backend
+and RAM size and requires the same Misa version. Omit the Image and
+configuration flags. RAM-only sessions cannot be saved. Each run writes a
+new serial transcript under `target/misa-linux/checkpoints/`.
+
+**Only resume files you trust.** Checkpoints contain unencrypted guest
+memory and disk contents. CRC32 detects accidental damage. A captured
+filesystem can still be mounted, so its bytes belong with the saved
+CPU and RAM. Keep the file intact.
+
+The [checkpoint runner](src/linux/checkpoint.rs) stops at a dispatch
+boundary after servicing device operations. On ARM, a synchronous virtio
+access can return to Windows in the middle of a translated block.
+Misa finishes the access and waits for the dispatcher to save the registers.
+Restore creates a new WHP partition with empty translation caches, shadow
+mappings and software TLBs. Time spent suspended adds no guest ticks.
+
+## Measure Linux checkpoints
+
+Use the same kernels and seeds as the existing disk comparisons. RV32
+uses `rootfs.ext2` and ARM needs `benchmark.ext2`. Run each command by
+itself on an x64 WHP host with dirty-page tracking.
+
+```powershell
+cargo build --locked --release
+.\target\release\misa.exe linux target/misa-linux/Image --bench --compare-checkpoint
+.\target\release\misa.exe linux target/misa-linux/arm/Image --arch arm --bench --compare-checkpoint
+```
+
+The [comparison](src/linux/checkpoint/measure.rs) takes two checkpoints
+during the first boot. At the initial prompt the write command is queued.
+After the synced 1 MiB write the reboot command is queued. Both commands
+must run exactly once. RV32 also runs its 8 MiB memory workload before
+the write. Each replay reboots, verifies the file and powers off.
+
+The full trial copies all RAM and disk bytes. The incremental trial starts
+from the installed kernel, device tree and pristine disk. It combines the
+[WHP dirty bitmap](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvquerygparangedirtybitmap)
+with host writes from DMA, SBI input and Sv32 fetches. A separate bitmap
+tracks changed disk blocks. The second restore applies both sets of changes.
+Incremental checkpoints stay in memory. The shell always uses a full file
+and works without dirty tracking.
+
+One warm-up and 11 measured rounds run on every supported backend at
+128 MiB. Add `--quick` for three measured rounds. Find `samples.csv`,
+`summary.csv`, `host.json` and serial logs under
+`target/misa-bench/checkpoint/{rv32,arm}/` or its `quick/` subdirectory.
+See the [reference results](benchmarks/v0.8.3/report.md) for timing
+boundaries and replay checks.
 
 ## Measure WHP execution costs
 
@@ -1197,11 +1292,16 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The first command runs host-side tests, including all three RV32 ELFs in an
+To test F12, a failed save and retry, independent restores and a reboot
+across processes, build the Linux images and run `.\linux\checkpoint.ps1`
+and `.\linux\checkpoint.ps1 -Arch arm`. Each script drives its own hidden
+Windows console with a fresh working directory under `target/misa-linux/`.
+
+`cargo test` runs host-side tests, including all three RV32 ELFs in an
 [independent Rust interpreter](src/reference.rs) with its own Sv32 walker
 and all eight ARM ELFs in the [ARM interpreter](src/arm/reference.rs).
-The second also creates WHP
-partitions. [Differential tests](src/reference/whp.rs) compare the JIT with the
+The release run with ignored tests also creates WHP partitions.
+[Differential tests](src/reference/whp.rs) compare the JIT with the
 interpreter after each instruction on all four backends and the full-clear
 benchmark baseline. Each step checks guest state and all RAM, including
 page table updates. A mismatch identifies the backend, guest PC, instruction

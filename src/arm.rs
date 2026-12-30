@@ -7,6 +7,7 @@ mod reference;
 mod tests;
 mod traces;
 pub use measure::{run, run_guided};
+pub(crate) use program::linux as linux_guest;
 pub use program::{run_elf, run_linux};
 
 use crate::{

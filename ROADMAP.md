@@ -12,6 +12,9 @@ from separate writable ext2 disks. Both support guest reboot and a
 disposable RAM-only BusyBox shell.
 It runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
 and [ARM supervisors](README.md#arm-supervisor-guest-contract).
+The [v0.8.3 comparison](benchmarks/v0.8.3/report.md) measures capture and
+restore at two points in each Linux disk workload. Both architectures
+support [saving and resuming a shell](README.md#save-and-resume-linux).
 The [v0.8.2 experiment](benchmarks/v0.8.2/report.md) measures how much
 ARM Linux can reuse from a previous boot in a fresh WHP partition.
 The [v0.8.1 comparison](benchmarks/v0.8.1/report.md) measures WHP
@@ -467,6 +470,31 @@ matching guest checkpoints, serial output and private disks within each
 pair. All 221 release tests including WHP, both Linux smoke suites and
 the quick benchmarks passed.
 
+## v0.8.3 — Checkpoint and restore a running guest (complete)
+
+Run `misa linux target/misa-linux/Image --save first.misa`, press F12
+and continue with `misa linux --resume first.misa`. Both [Linux shells](README.md#save-and-resume-linux)
+save the CPU, devices, pending input, virtual time, RAM, private disk and
+original kernel. Each resume creates a fresh WHP partition and empty
+translation caches. The managed disk stays unchanged.
+
+The [paired comparison](benchmarks/v0.8.3/report.md) measured the first
+prompt and the prompt after a synced 1 MiB write. Across all 12 guest,
+backend and checkpoint combinations, median full capture took 51.02–78.77 ms.
+Incremental capture took 2.28–5.15 ms. Median restore times were 50.35–53.35 ms
+for full copies and 30.42–33.07 ms for incremental checkpoints.
+
+[WHP tracking](src/whp/dirty.rs) missed one host-written RAM page per boot
+and another 12 on RV32 or five on ARM in the second interval. Misa combines
+both bitmaps and tracks disk changes separately. Incremental captures
+require the base disk and earlier changes and remain benchmark-only.
+
+All 288 restores including warm-ups matched the uninterrupted guest at
+every remaining check, including RAM before reboot and at final poweroff.
+All 144 file round trips passed. Both Linux smoke suites, the
+[cross-process shell checks](linux/checkpoint.ps1), the quick benchmarks
+and all 232 release tests including WHP passed.
+
 ## Planned milestones
 
 Use the existing RV32 and ARM Linux workloads as regression tests throughout
@@ -474,19 +502,6 @@ v0.8. Pair each experiment with the current implementation on the same host.
 Compare guest state, serial output, virtual time and disk contents before
 interpreting timings. Publish the costs as well as the gains, including
 results that leave the defaults unchanged.
-
-### v0.8.3 — Checkpoint and restore a running guest
-
-Capture CPU state, devices, virtual time, RAM and a private disk overlay
-at a dispatch boundary with the VP stopped. Start with a full copy as the
-reference. Restore with empty translation caches and data mappings.
-
-Compare full copies with [WHP dirty-page tracking](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvquerygparangedirtybitmap).
-A local WHP probe detected a VP store but missed a direct host write to
-the backing memory. Track host writes separately, including virtio DMA and
-SBI console input, and merge both sets of dirty pages. Replay the same
-workload from both checkpoints and compare final RAM and disk contents.
-Report capture time, restore time and bytes copied.
 
 ### v0.8.4 — Retain multiple shadow address spaces
 

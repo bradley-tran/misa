@@ -5,6 +5,7 @@ use super::{
     terminal::Terminal,
 };
 use crate::rv32::{Event, system::System};
+use checkpoint::{Guest, MachineState, State, Target};
 use std::{
     fs::{self, File},
     io::{self, Write},
@@ -23,6 +24,7 @@ const MARKERS: [&str; 4] = [
 
 #[derive(Default)]
 struct Progress {
+    target: Target,
     seen: [bool; MARKERS.len()],
     tail: Vec<u8>,
     stopped: bool,
@@ -62,7 +64,7 @@ fn boot(
     let start = Instant::now();
     let mut stdout = io::stdout().lock();
     let mut poll = start;
-    if mode == Mode::Bench && !progress.session.second {
+    if mode == Mode::Bench && progress.target == Target::Normal && !progress.session.second {
         let counts = system.counts();
         progress.meter.start(&mut system.vm, counts);
     }
@@ -70,7 +72,9 @@ fn boot(
         if let Some(input) = &mut terminal
             && poll.elapsed() >= Duration::from_millis(5)
         {
-            input.poll(&mut system.console)?;
+            if input.poll(&mut system.console, progress.target == Target::Shell(true))? {
+                return Ok(());
+            }
             poll = Instant::now();
         }
         match system.next_event()? {
@@ -101,7 +105,10 @@ fn boot(
                 progress
                     .session
                     .observe(mode, console, (&*vm.cpu()).into())?;
-                if mode == Mode::Bench && (!workload || step != progress.session.benchmark_step) {
+                if progress.target == Target::Normal
+                    && mode == Mode::Bench
+                    && (!workload || step != progress.session.benchmark_step)
+                {
                     progress.meter.observe(&progress.session, vm, counts)?;
                 }
                 if !progress.enabled && progress.session.stage != Stage::Boot {
@@ -125,11 +132,119 @@ fn boot(
             Event::TimerEnabled => {}
             Event::Budget => system.vm.cpu().blocks_left = BLOCK_LIMIT,
         }
+        if progress.target.stop(&progress.session) {
+            return Ok(());
+        }
     }
     Err(format!(
         "Linux timed out after {timeout:?} at {:?}",
         progress.session.stage
     ))
+}
+
+pub(super) fn checkpoint_guest<'d>(
+    backend: Backend,
+    image: &Image,
+    disk: &'d mut File,
+    session: Session,
+) -> Result<Box<dyn Guest + 'd>, String> {
+    let system = System::reset(image, backend, CacheMode::Reuse, Some(disk))?;
+    Ok(Box::new((
+        system,
+        Progress {
+            session,
+            ..Default::default()
+        },
+    )))
+}
+
+impl Guest for (System<'_>, Progress) {
+    fn parts(&mut self) -> (&mut crate::whp::Vm, &mut File) {
+        (
+            self.0.vm.partition_mut(),
+            self.0.disk.as_deref_mut().unwrap(),
+        )
+    }
+    fn state(&mut self) -> State {
+        let (s, p) = self;
+        let mut cpu = *s.vm.cpu();
+        // Backend and translation diagnostics change when the mappings start cold.
+        cpu.refills = 0;
+        cpu.faults = 0;
+        cpu.invalidations = 0;
+        cpu.tlb_mask = 0;
+        cpu.full_shadow = 0;
+        cpu.reuse = Default::default();
+        State::new(
+            MachineState::Rv32 {
+                cpu,
+                devices: s.devices.clone(),
+                seen: p.seen,
+                tail: p.tail.clone(),
+                stopped: p.stopped,
+                enabled: p.enabled,
+            },
+            &p.session,
+            &s.console,
+        )
+    }
+    fn restore(&mut self, state: &State) {
+        let MachineState::Rv32 {
+            cpu,
+            devices,
+            seen,
+            tail,
+            stopped,
+            enabled,
+        } = &state.machine
+        else {
+            unreachable!()
+        };
+        let (s, p) = self;
+        let fresh = s.vm.cpu();
+        *fresh = Cpu {
+            tlb_mask: fresh.tlb_mask,
+            full_shadow: fresh.full_shadow,
+            ..*cpu
+        };
+        s.console = state.console.clone();
+        s.devices = devices.clone();
+        *p = Progress {
+            seen: *seen,
+            tail: tail.clone(),
+            stopped: *stopped,
+            enabled: *enabled,
+            session: state.session.clone(),
+            ..Default::default()
+        };
+    }
+    fn drive(&mut self, target: Target, log: &mut File) -> Result<checkpoint::Stop, String> {
+        let (s, p) = self;
+        p.target = target;
+        let mode = if matches!(target, Target::Shell(_)) {
+            Mode::Shell
+        } else {
+            Mode::Bench
+        };
+        boot(s, p, log, mode, SESSION_TIMEOUT)?;
+        if p.reboot || p.session.stage == Stage::Shutdown {
+            disk::finish(s.disk.as_deref_mut().unwrap())?;
+            if !p.session.clean
+                || s.counts().errors != 0
+                || s.counts().reads == 0
+                || s.vm.cpu().external_interrupts == 0
+            {
+                return Err("RV32 checkpoint shutdown disk checks failed".into());
+            }
+        }
+        Ok(if p.reboot {
+            checkpoint::Stop::Reboot
+        } else if p.session.stage == Stage::Shutdown {
+            checkpoint::Stop::Shutdown
+        } else {
+            checkpoint::Stop::Paused
+        })
+    }
 }
 
 fn run_one(
@@ -290,6 +405,12 @@ pub(super) fn trial(
 }
 
 pub fn run(options: Options<'_>) -> Result<(), String> {
+    if options.resume
+        || options.save.is_some()
+        || options.comparison == Some(Comparison::Checkpoint)
+    {
+        return checkpoint::run(options);
+    }
     let path = options.path;
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let seed = Path::new(path).with_file_name(if options.arm && options.mode == Mode::Bench {

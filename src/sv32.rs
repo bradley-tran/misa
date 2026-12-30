@@ -43,6 +43,18 @@ pub fn translate(
     access: Access,
     mmio: bool,
 ) -> Result<Mapping, u32> {
+    translate_tracking(ram, cpu, va, access, mmio, |_| {})
+}
+
+// Host translation misses may update the same PTEs as the VP walker.
+pub fn translate_tracking(
+    ram: &mut [u32],
+    cpu: &Cpu,
+    va: u32,
+    access: Access,
+    mmio: bool,
+    changed: impl FnOnce(usize),
+) -> Result<Mapping, u32> {
     let access_fault = match access {
         Access::Fetch => 1u32,
         Access::Load => 5,
@@ -100,7 +112,11 @@ pub fn translate(
             return Err(access_fault);
         }
         // No other hart or DMA can modify a PTE during this walk.
-        *pte |= A | if access == Access::Store { D } else { 0 };
+        let updated = bits | A | if access == Access::Store { D } else { 0 };
+        if updated != bits {
+            *pte = updated;
+            changed(table + vpn as usize * 4);
+        }
         // A clean writable page traps once more on its first write.
         return Ok(Mapping {
             pa,
@@ -120,6 +136,19 @@ mod tests {
             satp,
             ..Cpu::default()
         }
+    }
+
+    #[test]
+    fn host_fetch_marks_pte_only_on_change() {
+        let cpu = supervisor(MODE);
+        let mut ram = tables(R | X);
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            translate_tracking(&mut ram, &cpu, 0, Access::Fetch, false, |at| seen.push(at))
+                .unwrap();
+        }
+        assert_eq!(seen, [PAGE]);
+        assert_ne!(ram[PAGE / 4] & A, 0);
     }
 
     #[test]

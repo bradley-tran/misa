@@ -21,6 +21,7 @@ const ONE_SHOT: u32 = 1;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 struct Counter {
     load: u32,
     control: u32,
@@ -101,6 +102,7 @@ const RT: u32 = 1 << 6;
 // the host only while the VP is stopped, with excess bytes kept on the host.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 struct Uart {
     fifo: [u8; 16],
     head: u32,
@@ -193,6 +195,7 @@ impl Uart {
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 pub struct Board {
     pub ram_bytes: u32,
     pub ticks: u64,
@@ -231,6 +234,8 @@ pub struct Board {
     pub undefined_word: u32,
     pub data: u32,
     pub used: u32,
+    // Checkpoints are taken only after the stopped VP's serial buffer drains.
+    #[cfg_attr(misa_host, serde(skip, default = "empty_serial"))]
     pub serial: [u8; 1024],
     select: u32,
     enable: u32,
@@ -240,7 +245,29 @@ pub struct Board {
     delivered: u32,
 }
 
+#[cfg(misa_host)]
+fn empty_serial() -> [u8; 1024] {
+    [0; 1024]
+}
+
 impl Board {
+    #[cfg(misa_host)]
+    pub fn valid_checkpoint(&self) -> bool {
+        self.ram_bytes == RAM_BYTES
+            && self.session == 1
+            && self.disk == 1
+            && self.used == 0
+            && self.event == 0
+            && self.reboot == 0
+            && self.poweroff == 0
+            && self.uart.head < 16
+            && self.uart.len <= 16
+            && self.more_input <= 1
+            && matches!(self.block_line, 0 | BLOCK_LINE)
+            && self.idle_ticks <= self.ticks
+            && self.timers.iter().all(|timer| timer.pending <= 1)
+    }
+
     pub fn fault(&mut self, pc: u32, kind: u32, word: u32) {
         if self.exceptions == 0 {
             self.fault_pc = pc;

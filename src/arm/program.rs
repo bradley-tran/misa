@@ -3,7 +3,7 @@ use super::*;
 use crate::elf::{ARM_SP, ArmImage};
 use std::fmt;
 
-mod linux;
+pub(crate) mod linux;
 pub use linux::run as run_linux;
 
 #[cfg(test)]

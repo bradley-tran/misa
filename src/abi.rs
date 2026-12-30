@@ -228,6 +228,7 @@ impl ShadowTracker {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 pub enum Backend {
     Shadow,
     ShadowFull,
@@ -347,6 +348,7 @@ pub enum Outcome {
 /// Its optional disk adds the PLIC and virtio-mmio windows together.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 pub struct Rv32Config {
     pub ram_bytes: u32,
     services: u32,
@@ -404,7 +406,8 @@ impl Rv32Config {
 }
 
 #[repr(C)]
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 pub struct Cpu {
     pub x: [u32; 32],
     pub pc: u32,
@@ -437,6 +440,7 @@ pub struct Cpu {
     pub mmio_pa: u32,
     pub mmio_word: u32,
     pub sv32_fetch: u32,
+    #[cfg_attr(misa_host, serde(skip))]
     pub reuse: ReuseCounts,
     // Delivered instruction, load and store page faults, in scause order.
     pub page_faults: [u64; 3],

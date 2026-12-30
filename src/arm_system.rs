@@ -14,6 +14,7 @@ pub const SWAP_ACCESS: u32 = 1 << 9;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 pub struct State {
     pub r: [u32; 15],
     pub n: u8,
@@ -33,6 +34,7 @@ pub const SYS: u32 = 0x1f;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 pub struct System {
     // T lives in the dispatch key and NZCVQ in State. Keep only I:F:mode here.
     pub control: u32,
@@ -44,6 +46,7 @@ pub struct System {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 pub struct Cp15 {
     pub c1: u32,
     pub ttbr: u32,

@@ -93,6 +93,10 @@ pub struct Machine {
 }
 
 impl Machine {
+    pub(crate) fn partition_mut(&mut self) -> &mut Vm {
+        &mut self.vm
+    }
+
     pub(crate) fn partition(&self) -> &Vm {
         &self.vm
     }
@@ -228,8 +232,15 @@ impl Machine {
         let backend = self.backend;
         let profile = self.profile;
         let cpu = *self.cpu();
-        let words = self.ram();
-        let fetch = sv32::walk(words, &cpu, pc, Access::Fetch)?;
+        let (bytes, writes) = self.vm.ram_io();
+        let words = object::pod::slice_from_all_bytes_mut::<u32>(bytes).expect("aligned RAM");
+        let fetch = if writes.ram.0.is_empty() {
+            sv32::walk(words, &cpu, pc, Access::Fetch)
+        } else {
+            sv32::translate_tracking(words, &cpu, pc, Access::Fetch, false, |at| {
+                writes.ram.mark(at..at + 4);
+            })
+        }?;
         let remapped = cpu.satp & MODE != 0 && fetch.pa != pc as usize;
         let start = fetch.pa / 4;
         let remaining = (PAGE - fetch.pa % PAGE) / 4;
@@ -438,6 +449,31 @@ mod tests {
         let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
         for name in crate::demo::NAMES {
             crate::demo::run(name, &Backend::BENCH).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires WHP with dirty-page tracking"]
+    fn dirty_epochs_separate_vp_pte_and_host_writes() {
+        let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+        for backend in [Backend::Shadow, Backend::Tlb256] {
+            let mut m = Machine::new(crate::demo::SUM, backend).unwrap();
+            m.vm.track().unwrap();
+            m.translate(CODE_VA, false).unwrap();
+            let first = m.vm.take_dirty().unwrap();
+            assert_eq!(first.host.ram.0[0], 1 << (CODE_PT / PAGE));
+            let (ram, host) = m.vm.ram_io();
+            ram[OTHER] = 1;
+            host.ram.mark(OTHER..OTHER + 1);
+            assert_eq!(m.execute::<false>().unwrap(), Some(Outcome::Break));
+            let next = m.vm.take_dirty().unwrap();
+            assert_ne!(next.vp.0[0] & (1 << (DATA / PAGE)), 0);
+            assert_ne!(next.host.ram.0[0] & (1 << (OTHER / PAGE)), 0);
+            let empty = m.vm.take_dirty().unwrap();
+            assert_eq!(
+                empty.vp.count() + empty.host.ram.count() + empty.host.disk.count(),
+                0
+            );
         }
     }
 

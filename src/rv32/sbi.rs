@@ -10,7 +10,17 @@ pub const SRST: u32 = 0x5352_5354;
 const NOT_SUPPORTED: i32 = -2;
 const INVALID_PARAM: i32 = -3;
 
+#[cfg(test)]
 pub fn call(cpu: &mut Cpu, ram: &mut [u8], console: &mut Console) -> Option<Event> {
+    call_tracking(cpu, ram, console, |_| {})
+}
+
+pub fn call_tracking(
+    cpu: &mut Cpu,
+    ram: &mut [u8],
+    console: &mut Console,
+    mark: impl FnOnce(std::ops::Range<usize>),
+) -> Option<Event> {
     let mut event = None;
     console.output.clear();
     let [a0, a1, a2, _, _, _, fid, eid] = cpu.x[10..18].try_into().unwrap();
@@ -19,7 +29,7 @@ pub fn call(cpu: &mut Cpu, ram: &mut [u8], console: &mut Console) -> Option<Even
         _ if !supported(eid) => (NOT_SUPPORTED, 0),
         (BASE, 0) => (0, 2 << 24),
         (BASE, 1) => (0, 0x4d49_5341), // private implementation ID
-        (BASE, 2) => (0, 0x0000_0802),
+        (BASE, 2) => (0, 0x0000_0803),
         (BASE, 3) => (0, u32::from(supported(a0))),
         (BASE, 4..=6) => (0, 0),
         (TIME, 0) => {
@@ -33,6 +43,7 @@ pub fn call(cpu: &mut Cpu, ram: &mut [u8], console: &mut Console) -> Option<Even
                 (INVALID_PARAM, 0)
             } else if fid == 1 {
                 let count = console.input.len().min(a0 as usize);
+                mark(start..start + count);
                 for (dst, byte) in ram[start..].iter_mut().zip(console.input.drain(..count)) {
                     *dst = byte;
                 }
@@ -120,6 +131,25 @@ mod tests {
         for eid in [BASE, TIME, DBCN, SRST, 99] {
             assert_eq!(invoke(eid, 9, [0; 3]).0, NOT_SUPPORTED);
         }
+    }
+
+    #[test]
+    fn host_input_marks_only_consumed_bytes() {
+        let mut c = cpu();
+        c.x[17] = DBCN;
+        c.x[16] = 1;
+        let mut console = Console::default();
+        console.enqueue(b"ab").unwrap();
+        let mut ram = [0; 8192];
+        c.x[10..12].copy_from_slice(&[128, 4095]);
+        let mut written = None;
+        call_tracking(&mut c, &mut ram, &mut console, |r| written = Some(r));
+        assert_eq!(written, Some(4095..4097));
+        assert_eq!(&ram[4095..4097], b"ab");
+        c.x[10..12].copy_from_slice(&[128, 8191]);
+        call_tracking(&mut c, &mut ram, &mut console, |_| {
+            panic!("invalid read marked RAM")
+        });
     }
 
     #[test]

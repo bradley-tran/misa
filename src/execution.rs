@@ -358,6 +358,10 @@ pub struct FlatVm {
 }
 
 impl FlatVm {
+    pub(crate) fn partition_mut(&mut self) -> &mut Vm {
+        &mut self.vm
+    }
+
     pub(crate) fn partition(&self) -> &Vm {
         &self.vm
     }

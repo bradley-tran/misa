@@ -29,7 +29,8 @@ const SLEEP: &[u8] = b"echo sleeping && sleep 1 && echo awake\r";
 const DIGEST: &str =
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  /tmp/misa-test";
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 pub enum Stage {
     #[default]
     Boot,
@@ -46,7 +47,8 @@ pub enum Stage {
     Shutdown,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Eq)]
+#[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 pub struct Session {
     pub stage: Stage,
     pub disk: bool,
@@ -69,6 +71,26 @@ pub struct Session {
 }
 
 impl Session {
+    #[cfg(misa_host)]
+    pub fn checkpoint(arm: bool, second: bool) -> Self {
+        Self {
+            disk: true,
+            file_only: arm,
+            second,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(misa_host)]
+    pub fn valid_checkpoint(&self) -> bool {
+        self.disk
+            && self.line.len() <= 4096
+            && !self.clean
+            && !self.second
+            && self.token.is_empty()
+            && self.file_hash.is_none()
+    }
+
     pub fn file_benchmark() -> Self {
         Self {
             file_only: true,

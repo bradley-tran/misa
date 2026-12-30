@@ -295,6 +295,11 @@ fn simultaneous_uart_timeout_and_timer_wake_and_clear_independently() {
     b.wait();
     b.wait();
     assert_eq!((b.ticks, b.idle_ticks, b.deadline), (278, 278, 0));
+    // Resume with two simultaneously pending sources and one unread byte.
+    let encoded = serde_json::to_vec(&b).unwrap();
+    let mut restored: board::Board = serde_json::from_slice(&encoded).unwrap();
+    assert!(restored == b);
+    let b = &mut restored;
     b.irq(0x8000);
     assert_eq!((b.interrupts, b.uart_interrupts), (1, 1));
     assert_eq!(b.access(0, VIC, 4, None), Some(TIMER_LINE | UART_LINE));
@@ -548,6 +553,58 @@ fn virtio_refills_resume_inside_one_block_with_live_registers() {
         );
         assert_eq!(ctx.exec.refills, 0);
     });
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn checkpoint_between_blocks_does_not_reissue_synchronous_mmio() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    for backend in BACKENDS {
+        let code = [
+            0xe581_7014_u32,
+            0xe591_2010,
+            0xeaff_ffff,
+            0xe282_2001,
+            0xeaff_fffe,
+        ];
+        let make = || {
+            machine(
+                backend,
+                Plan::new(false, &[]),
+                object::pod::bytes_of_slice(&code),
+                &[],
+                CacheMode::ArmDisk,
+            )
+            .unwrap()
+        };
+        let mut disk = devices::scratch();
+        let mut m = make();
+        let mut out = Output {
+            disk: Some(&mut disk),
+            ..Default::default()
+        };
+        let c = context(&mut m.vm);
+        c.cpu.r[1] = VIRTIO;
+        c.cpu.r[7] = 1;
+        c.board.disk = 1;
+        c.board.session = 1;
+        c.exec.left = 1;
+        for _ in 0..2 {
+            assert_eq!(run_until_event(&mut m), SYNC_MMIO);
+            out.complete_block(&mut m.vm).unwrap();
+        }
+        assert_eq!(run_until_event(&mut m), BUDGET);
+        let saved = (m, out).state();
+        let mut fresh = (make(), Output::default());
+        fresh.restore(&saved);
+        assert!(fresh.state() == saved);
+        assert_eq!(fresh.1.counts.mmio, 2);
+        context(&mut fresh.0.vm).exec.left = 1;
+        fresh.0.vm.resume().unwrap();
+        assert_eq!(run_until_event(&mut fresh.0), BUDGET);
+        let c = context(&mut fresh.0.vm);
+        assert_eq!((c.board.ticks, c.cpu.r[2], c.board.mmio), (2, 2, 2));
+    }
 }
 
 #[test]

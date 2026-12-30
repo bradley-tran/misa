@@ -11,7 +11,7 @@ const DISK_PHASES: [&str; 5] = ["boot", "write", "boot2", "read", "session"];
 const COLUMNS: &str = "blocks,idle_ticks,refills,faults,exceptions,timer_interrupts,timer_acks,uart_interrupts,rx_bytes,mmio,translations,whp_returns,code_bytes,code_flushes,l2_probes,l2_hits,l2_source_mismatches,l2_fetch_rejections";
 const DISK_COLUMNS: &str = "block_interrupts,block_mmio,reads,writes,read_bytes,written_bytes,flushes,io_errors,replacements,code_full,source_full";
 const FILE_BYTES: u64 = 1 << 20;
-type Counters = [u64; 29];
+type Counters = [u64; 31];
 type Round<const P: usize> = [[f64; P]; BACKENDS.len()];
 
 fn check_io(phase: &str, before: Counts, after: Counts) -> Result<(), String> {
@@ -62,6 +62,8 @@ fn counters(m: &mut Machine<'_>, io: Counts) -> Counters {
         replacements as u64,
         (flushes - source_full) as u64,
         source_full as u64,
+        b.prefetch_aborts,
+        b.data_aborts,
     ]
 }
 
@@ -105,6 +107,7 @@ struct Timing {
 
 #[derive(Default)]
 pub(super) struct Meter {
+    pub profile: whp_bench::Profile,
     active: Option<(Instant, Counters, Counts)>,
     samples: Vec<Timing>,
     states: Vec<(&'static str, Snapshot)>,
@@ -121,6 +124,7 @@ impl Meter {
         // The exclusive private copy was acquired before the first partition.
         // Both disk flushes and clean-superblock checks are inside this time.
         let ns = self.session_start.take().unwrap().elapsed().as_nanos() as u64;
+        self.profile.session(ns, &self.total);
         self.samples.push(Timing {
             phase: "session",
             ns,
@@ -128,9 +132,9 @@ impl Meter {
         });
     }
 
-    pub fn start(&mut self, m: &mut Machine<'_>, io: Counts) {
+    pub fn start(&mut self, m: &mut Machine<'_>, io: Counts, disk_boot: bool) {
         let before = counters(m, io);
-        self.active = Some((Instant::now(), before, io));
+        self.active = Some((self.profile.start(m.vm.partition(), disk_boot), before, io));
     }
 
     pub fn observe(
@@ -153,7 +157,7 @@ impl Meter {
                     "write begin"
                 };
                 self.states.push((name, Snapshot::read(m, io, block)));
-                self.start(m, io);
+                self.start(m, io, false);
                 return Ok(());
             }
             (1, Stage::Workload, 2) => "write",
@@ -163,15 +167,13 @@ impl Meter {
         let (start, before, old_io) = self.active.take().ok_or("missing ARM benchmark start")?;
         let ns = start.elapsed().as_nanos() as u64;
         let now = counters(m, io);
+        let delta: Counters = std::array::from_fn(|i| now[i] - before[i]);
+        self.profile.stop(m.vm.partition(), phase, ns, &delta);
         check_io(phase, old_io, io)?;
-        self.samples.push(Timing {
-            phase,
-            ns,
-            delta: std::array::from_fn(|i| now[i] - before[i]),
-        });
+        self.samples.push(Timing { phase, ns, delta });
         self.states.push((phase, Snapshot::read(m, io, block)));
         if s.stage == Stage::Child {
-            self.active = Some((Instant::now(), now, io));
+            self.active = Some((self.profile.start(m.vm.partition(), false), now, io));
         }
         Ok(())
     }
@@ -195,6 +197,7 @@ impl Meter {
             return Err("undefined instruction during ARM benchmark".into());
         }
         let name = if reboot { "reboot" } else { "shutdown" };
+        self.profile.finish_boot(m.vm.partition());
         self.states.push((name, Snapshot::read(m, io, block)));
         // Per-boot counters restart from zero, including the translation cache.
         for (total, n) in self.total.iter_mut().zip(counters(m, io)) {
@@ -229,9 +232,28 @@ pub(super) fn run(
     dtb: &[u8],
     quick: bool,
     seed: Option<&Path>,
+    compare_whp: bool,
 ) -> Result<(), String> {
     if !quick && env!("MISA_PROFILE") != "release" {
         return Err("use a release build for ARM Linux measurements".into());
+    }
+    if compare_whp {
+        let (name, phases) = if seed.is_some() {
+            (whp_bench::Workload::ArmDisk, DISK_PHASES.as_slice())
+        } else {
+            (whp_bench::Workload::ArmRam, RAM_PHASES.as_slice())
+        };
+        return whp_bench::run(
+            name,
+            quick,
+            &BACKENDS,
+            phases,
+            &format!("{COLUMNS},{DISK_COLUMNS},guest_prefetch_aborts,guest_data_aborts"),
+            |backend, logs, config| {
+                let result = trial(backend, kernel, dtb, Mode::Bench, logs, seed, config)?;
+                Ok((result.profile, result.states))
+            },
+        );
     }
     if seed.is_some() {
         paired(
@@ -340,7 +362,7 @@ fn paired<const P: usize>(
                     Mode::Bench,
                     &logs,
                     seed,
-                    modes[variant],
+                    modes[variant].into(),
                 )
                 .map_err(|e| format!("{label}: {e}"))?;
                 if !result.samples.iter().map(|s| s.phase).eq(phases) {

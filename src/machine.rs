@@ -98,6 +98,10 @@ pub struct Machine {
 }
 
 impl Machine {
+    pub(crate) fn partition(&self) -> &Vm {
+        &self.vm
+    }
+
     pub fn new(program: &[u32], backend: Backend) -> Result<Self, String> {
         if program.is_empty() || program.len() > VECTOR_OFFSET / 4 {
             return Err("program must fit before the code page's trap vector".into());
@@ -438,6 +442,48 @@ mod tests {
         let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
         for name in crate::demo::NAMES {
             crate::demo::run(name, &Backend::BENCH).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an active WHP hypervisor"]
+    fn sampled_fault_controls() {
+        use crate::whp::counters::{Counters, NAMES};
+        let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+        for backend in [Backend::Shadow, Backend::Tlb256] {
+            for (name, program, denied) in [
+                ("sum", crate::demo::SUM, 0),
+                ("protect", crate::demo::PROTECT, 1),
+            ] {
+                let mut m = Machine::new(program, backend).unwrap();
+                let before = Counters::read(m.partition());
+                assert_eq!(m.execute::<false>().unwrap(), Some(Outcome::Break));
+                let delta = Counters::read(m.partition()).since(&before);
+                let c = *m.cpu();
+                assert_eq!(c.faults, if backend.is_shadow() { 2 } else { 0 });
+                assert_eq!(c.page_faults, [0, 0, denied]);
+                assert_eq!(m.whp_returns(), m.translations + 1);
+                // Event reporting depends on the host. The known counts above
+                // remain valid even if WHP reports zero or lacks a field.
+                println!(
+                    "{name} {} local={} guest={denied} returns={} {}",
+                    backend.name(),
+                    c.faults,
+                    m.whp_returns(),
+                    delta.issues
+                );
+                for (field, value) in NAMES.iter().zip(delta.values) {
+                    if matches!(
+                        *field,
+                        "vp_page_faults"
+                            | "intercept_page_faults"
+                            | "intercept_nested_page_faults"
+                            | "intercept_io"
+                    ) {
+                        println!("  {field} {value:?}");
+                    }
+                }
+            }
         }
     }
 

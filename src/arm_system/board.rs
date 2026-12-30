@@ -221,6 +221,8 @@ pub struct Board {
     pub mmio: u64,
     pub last_pa: u32,
     pub exceptions: u32,
+    pub prefetch_aborts: u64,
+    pub data_aborts: u64,
     pub fault_pc: u32,
     pub fault_kind: u32,
     pub fault_word: u32,

@@ -447,6 +447,7 @@ fn user_transfer_and_swap_cannot_power_off_through_kernel_mapping() {
             let ctx = context(&mut m.vm);
             assert_eq!(ctx.sys.mode(), crate::arm_system::ABT);
             assert_eq!((ctx.sys.cp.dfsr, ctx.sys.cp.far), (fsr, va));
+            assert_eq!(ctx.board.data_aborts, 1);
             assert_eq!(&ctx.cpu.r[..4], &[1, va, 42, 0]);
             assert_eq!((ctx.board.poweroff, ctx.board.mmio), (0, 1));
         }
@@ -764,6 +765,8 @@ fn ttbr_switch_rechecks_fetch_and_the_exact_block() {
             assert_eq!(ctx.reuse.hits, u64::from(expected == 0x5000));
             assert_eq!(ctx.reuse.changed, u64::from(expected == 0x6000));
             assert_eq!(ctx.reuse.denied, u64::from(expected == 12));
+            assert_eq!(ctx.board.prefetch_aborts, u64::from(expected == 12));
+            assert_eq!(ctx.board.data_aborts, 0);
             if expected == 12 {
                 assert_eq!(
                     (ctx.board.ticks, ctx.cpu.r[7], ctx.cpu.r[14]),

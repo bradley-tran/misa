@@ -6,6 +6,7 @@ use crate::linux::{
     Mode, disk,
     session::{Sample, Session, Stage},
     terminal::Terminal,
+    whp_bench,
 };
 use std::{
     fs,
@@ -302,7 +303,7 @@ fn boot(
     let start = Instant::now();
     let mut poll = start;
     if mode == Mode::Bench {
-        output.meter.start(m, output.counts);
+        output.meter.start(m, output.counts, output.session.disk);
     }
     while output.session.stage == Stage::Interactive || start.elapsed() < timeout {
         if let Some(input) = &mut terminal
@@ -518,7 +519,7 @@ fn trial(
     mode: Mode,
     dir: &Path,
     seed: Option<&Path>,
-    cache: CacheMode,
+    config: whp_bench::Trial,
 ) -> Result<measure::Meter, String> {
     // Hold the exclusive handle across resets, including the gap between VPs.
     let mut file = seed
@@ -530,6 +531,7 @@ fn trial(
         Session::first(file.is_some())
     };
     let mut meter = measure::Meter::default();
+    meter.profile.sampling = config.sampling;
     for i in 1.. {
         let boot_dir = if i == 1 {
             dir.to_owned()
@@ -543,7 +545,18 @@ fn trial(
             disk: file.as_mut(),
             ..Output::default()
         };
-        if !run_one(backend, kernel, dtb, mode, cache, &boot_dir, &mut output)? {
+        if !run_one(
+            backend,
+            kernel,
+            dtb,
+            mode,
+            config.cache,
+            &boot_dir,
+            &mut output,
+        )? {
+            if let Some(file) = output.disk {
+                output.meter.profile.capture_disk(file)?;
+            }
             return Ok(output.meter);
         }
         session = output.session.next(mode);
@@ -558,6 +571,7 @@ pub fn run(
     mode: Mode,
     quick: bool,
     seed: Option<&Path>,
+    compare_whp: bool,
 ) -> Result<(), String> {
     validate(kernel)?;
     let dtb = device_tree(seed.is_some()).map_err(|e| format!("ARM device tree: {e}"))?;
@@ -565,7 +579,7 @@ pub fn run(
         return Err("ARM device tree too large".into());
     }
     if mode == Mode::Bench {
-        return measure::run(kernel, &dtb, quick, seed);
+        return measure::run(kernel, &dtb, quick, seed, compare_whp);
     }
     let cache = if seed.is_some() {
         CacheMode::ArmDisk
@@ -575,7 +589,7 @@ pub fn run(
     let mut errors = vec![];
     for &backend in backends(selection)? {
         let dir = Path::new("target/misa-linux/arm").join(backend.name());
-        if let Err(e) = trial(backend, kernel, &dtb, mode, &dir, seed, cache) {
+        if let Err(e) = trial(backend, kernel, &dtb, mode, &dir, seed, cache.into()) {
             errors.push(format!("{}: {e}", backend.name()));
         }
     }

@@ -23,6 +23,12 @@ pub fn trap(cpu: &mut Cpu) -> Effect {
     if cpu.vector_set == 0 {
         return Effect::TerminalTrap;
     }
+    match cpu.scause {
+        12 => cpu.page_faults[0] += 1,
+        13 => cpu.page_faults[1] += 1,
+        15 => cpu.page_faults[2] += 1,
+        _ => {}
+    }
     let from_user = cpu.user != 0;
     let saved = if cpu.sstatus & SIE != 0 { SPIE } else { 0 };
     cpu.sstatus = (cpu.sstatus & !(SIE | SPIE | SPP)) | saved | if from_user { 0 } else { SPP };
@@ -256,6 +262,21 @@ fn atomic(cpu: &mut Cpu, ram: &mut [u32], word: u32) -> Result<(), Fault> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_only_delivered_page_faults() {
+        let mut cpu = Cpu {
+            scause: 12,
+            ..Cpu::default()
+        };
+        assert_eq!(trap(&mut cpu), Effect::TerminalTrap);
+        cpu.vector_set = 1;
+        for cause in [12, 13, 13, 15, 15, 15, 1, 5, 7, 8, 0x8000_0005] {
+            cpu.scause = cause;
+            trap(&mut cpu);
+        }
+        assert_eq!(cpu.page_faults, [1, 2, 3]);
+    }
 
     #[test]
     fn sbi_timer_access_and_interrupt_gating() {

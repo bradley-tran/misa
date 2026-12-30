@@ -168,6 +168,7 @@ fn run_one(
     });
     let io = system.counts();
     let vm = &mut system.vm;
+    progress.meter.checkpoint(vm, io);
     let c = *vm.cpu();
     let blocks = c.time.wrapping_sub(c.idle_ticks);
     let session = &progress.session;
@@ -246,9 +247,10 @@ pub(super) fn trial(
     dir: &Path,
     mode: Mode,
     seed: &Path,
-    cache: CacheMode,
-) -> Result<Vec<measure::Sample>, String> {
-    let mut samples = Vec::new();
+    config: whp_bench::Trial,
+) -> Result<measure::Meter, String> {
+    let mut meter = measure::Meter::default();
+    meter.profile.sampling = config.sampling;
     let mut file = if image.cpu.config.has_disk() {
         Some(disk::Platform::Rv32.acquire(seed, dir, mode != Mode::Shell)?)
     } else {
@@ -263,6 +265,7 @@ pub(super) fn trial(
         };
         let mut progress = Progress {
             session,
+            meter,
             ..Progress::default()
         };
         run_one(
@@ -270,13 +273,16 @@ pub(super) fn trial(
             backend,
             &boot_dir,
             mode,
-            cache,
+            config.cache,
             file.as_mut(),
             &mut progress,
         )?;
-        samples.extend(progress.meter.samples);
+        meter = progress.meter;
         if !progress.reboot {
-            return Ok(samples);
+            if let Some(file) = &mut file {
+                meter.profile.capture_disk(file)?;
+            }
+            return Ok(meter);
         }
         session = progress.session.next(mode);
     }
@@ -298,16 +304,30 @@ pub fn run(options: Options<'_>) -> Result<(), String> {
             options.mode,
             options.quick,
             options.disk.then_some(&seed),
+            options.compare_whp,
         );
     }
     let image = load(&bytes, options.mib, options.disk)?;
     if options.mode == Mode::Bench {
-        return measure::run(&image, &seed, options.quick, options.compare_cache);
+        return measure::run(
+            &image,
+            &seed,
+            options.quick,
+            options.compare_cache,
+            options.compare_whp,
+        );
     }
     let mut errors = Vec::new();
     for &backend in options.backends {
         let dir = Path::new("target/misa-linux").join(backend.name());
-        if let Err(e) = trial(&image, backend, &dir, options.mode, &seed, CacheMode::Reuse) {
+        if let Err(e) = trial(
+            &image,
+            backend,
+            &dir,
+            options.mode,
+            &seed,
+            CacheMode::Reuse.into(),
+        ) {
             errors.push(format!("{}: {e}", backend.name()));
         }
     }

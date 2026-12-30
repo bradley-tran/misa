@@ -19,6 +19,10 @@ Misa translates guest instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
 whether the x64 MMU can accelerate RISC-V Sv32 and ARMv5TE data accesses.
 
+The [v0.8.1 measurements](benchmarks/v0.8.1/report.md) compare WHP
+runtime, intercepts and page faults across three Linux workloads.
+[Run the comparison](#measure-whp-execution-costs) to measure the overhead
+of sampling on your host.
 The [v0.8.0 checks](benchmarks/v0.8.0/report.md) cover the shared RV32
 machine and compare RV32 and ARM Linux workloads with v0.7.2.
 The [v0.7.2 experiment](benchmarks/v0.7.2/report.md) tests whether the
@@ -108,6 +112,7 @@ An interrupted session may lose data.
 | `--smoke --ram-only` | Run the original RAM shell checks. |
 | `--bench` | Measure boot, memory, writes and reads on all four backends. |
 | `--bench --compare-cache` | Compare the original dispatcher and Linux block reuse on each backend. |
+| `--bench --compare-whp-counters` | [Measure WHP counters](#measure-whp-execution-costs) with the default cache. |
 
 The default RAM size is 128 MiB. Set `--ram` to 64 through 512 MiB in
 4 MiB increments. The default backend is `shadow`. Select `tlb64`,
@@ -298,6 +303,8 @@ both open the managed disk. `--smoke` uses a private copy of the seed
 for each backend. Add `--ram-only` to either mode for a disposable shell.
 The timer check and `--bench --compare-cache` run without a disk.
 Use `--bench` alone for the paired disk benchmark.
+Use `--bench --compare-whp-counters` to [sample WHP counters](#measure-whp-execution-costs)
+on disk or add `--ram-only` to measure the RAM shell.
 Use `--backend all` with `--timer` or `--smoke`. Both backends use
 [translated block reuse](#arm-linux-translation-cache) by default.
 
@@ -488,6 +495,64 @@ unlocks `0x10000020` and requests reset at `0x10000040`. Misa creates a
 fresh WHP partition, CPU, RAM, caches and devices. For either operation,
 BusyBox syncs and remounts the disk read-only, then prints `MISA root clean`.
 The host flushes the file and verifies the ext2 superblock before continuing.
+
+## Measure WHP execution costs
+
+Build the [RV32](#boot-linux) and [ARM](#boot-arm-linux) Linux images
+and their disk seeds first. Use a release build and run one command at
+a time. Add `--quick` for three measured rounds instead of eleven.
+
+```powershell
+cargo run --locked --release -- linux target/misa-linux/Image --bench --compare-whp-counters
+cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --bench --compare-whp-counters --ram-only
+cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --bench --compare-whp-counters
+```
+
+The [runner](src/linux/whp_bench.rs) discards one warm-up round. Each
+round rotates the backend order and reverses the order of sampling off and
+on within each pair. Both trials use 128 MiB of RAM and the same cache.
+The flag requires `--bench` and excludes `--compare-cache`.
+
+| Workload | Cache | Phases |
+| --- | --- | --- |
+| [RV32 disk](#reproduce-the-linux-comparison) | 8 MiB reuse | Boot, memory, write, read after reboot |
+| [ARM RAM](#measure-arm-linux-block-reuse) | 8 MiB reuse | Boot, shell |
+| [ARM disk](#measure-arm-linux-disk-sessions) | 32 MiB four-way | Boot, write, second boot, read, complete session |
+
+Each pair must agree on guest state, virtual time, software counters,
+device activity and every byte of the serial logs. Disk trials also compare
+the complete private disks after clean shutdown, outside the timers.
+The managed disks stay closed.
+
+Look under `target/misa-bench/whp/<workload>/` for `rv32-disk`, `arm-ram`
+or `arm-disk`. Quick runs use a `quick/` subdirectory. Each directory
+contains per-boot logs and three files.
+
+- `host.json` records the build, cache layout and [host capabilities](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvgetcapability).
+- `samples.csv` records the existing workload interval (`elapsed_ns`),
+  wall time including both measurement boundaries (`inclusive_ns`) and
+  time spent reading counters (`query_ns`). ARM disk session time already
+  includes all boundary reads, partition setup, reboot and disk checks.
+  The session row overlaps the individual phases.
+- `summary.csv` reports inclusive time quartiles, same-round differences
+  (on minus off), the median of paired percentage changes, median query
+  time and median WHP counters. Positive changes mean sampling took longer.
+
+The [sampler](src/whp/counters.rs) reads VP 0 while stopped at phase
+boundaries. It measures each boot against its own baseline and sums the
+two complete VP intervals for an ARM disk session. The [WHP API](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvgetvirtualprocessorcounters)
+reports total runtime, hypervisor runtime, events and individual intercept
+counts and times. These times can overlap. All time columns use nanoseconds.
+`NA` marks a disabled or unavailable reading. Check `counter_status` for
+the reason. A missing reading in any round makes its summary median
+unavailable. A reported zero stays zero.
+
+`local_x64_faults` counts faults handled by the partition's x64 page-fault
+handler. The `guest_*` columns count delivered RV32 instruction, load and
+store page faults or ARM prefetch and data aborts. WHP separately reports
+`vp_page_faults`, `intercept_page_faults` and `intercept_nested_page_faults`.
+`whp_returns` counts returns to the Windows application. See the
+[controlled fault checks and reference results](benchmarks/v0.8.1/report.md).
 
 ## Run a program with fixed mappings
 

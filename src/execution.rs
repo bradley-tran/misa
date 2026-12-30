@@ -339,6 +339,10 @@ pub struct FlatVm {
 }
 
 impl FlatVm {
+    pub(crate) fn partition(&self) -> &Vm {
+        &self.vm
+    }
+
     pub fn new(backend: Backend, plan: &Plan, blocks: &[(u64, Code)]) -> Result<Self, String> {
         Self::start(backend, plan, blocks, None, RAM_SIZE, CacheMode::Classic)
     }

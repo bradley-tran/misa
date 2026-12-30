@@ -1,6 +1,7 @@
 //! One WHP partition, a single synchronous VP and page-aligned backing
 //! memory. A mutable borrow of the backing cannot outlive a call to run().
 mod cache;
+pub(crate) mod counters;
 use crate::abi::*;
 pub(crate) use cache::CodeCache;
 use std::{mem::size_of_val, ptr, slice};

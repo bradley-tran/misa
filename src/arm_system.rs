@@ -185,13 +185,17 @@ impl Context {
                 self.enter(IRQ, 0x18, pc.wrapping_add(4))
             }
             ALIGN_FAULT | READ_FAULT | WRITE_FAULT => {
+                self.board.data_aborts += 1;
                 if self.exec.fault_kind == ALIGN_FAULT {
                     self.sys.cp.dfsr = 1;
                 }
                 self.sys.cp.far = self.exec.fault_va;
                 self.enter(ABT, 16, pc.wrapping_add(8))
             }
-            FETCH_FAULT => self.enter(ABT, 12, pc.wrapping_add(4)),
+            FETCH_FAULT => {
+                self.board.prefetch_aborts += 1;
+                self.enter(ABT, 12, pc.wrapping_add(4))
+            }
             INSTRUCTION_FAULT | TARGET_FAULT => self.enter(UND, 4, self.next()),
             _ => return None,
         })

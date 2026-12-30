@@ -4,9 +4,10 @@ use super::{
     Backend, Image, Mode,
     boot::trial,
     session::{Session, Stage},
+    whp_bench,
 };
 use crate::{
-    abi::{CacheMode, Cpu, L2_SIZE},
+    abi::{CacheMode, Cpu, GuestState, L2_SIZE},
     bench::{host_info, stats::quartiles},
     devices::Counts,
     machine::Machine,
@@ -15,7 +16,7 @@ use std::{fmt::Write as _, fs, io::Write, path::Path, time::Instant};
 
 const PHASES: [&str; 4] = ["boot", "memory", "write", "read"];
 const COLUMNS: &str = "blocks,idle_ticks,refills,faults,invalidations,translations,whp_returns,timer_interrupts,external_interrupts,mmio,reads,writes,read_bytes,written_bytes,flushes,code_bytes,code_flushes,l2_probes,l2_hits,l2_source_mismatches,l2_fetch_rejections";
-type Counters = [u64; 21];
+type Counters = [u64; 24];
 type Round = [[f64; PHASES.len()]; Backend::ALL.len()];
 
 fn counters(vm: &mut Machine, io: Counts) -> Counters {
@@ -42,6 +43,9 @@ fn counters(vm: &mut Machine, io: Counts) -> Counters {
         c.reuse.hits,
         c.reuse.changed,
         c.reuse.denied,
+        c.page_faults[0],
+        c.page_faults[1],
+        c.page_faults[2],
     ]
 }
 
@@ -54,13 +58,23 @@ pub(super) struct Sample {
 
 #[derive(Default)]
 pub(super) struct Meter {
+    pub profile: whp_bench::Profile,
+    states: Vec<(GuestState, Counters, Counts)>,
     active: Option<(Instant, Counters)>,
-    pub samples: Vec<Sample>,
+    samples: Vec<Sample>,
 }
 
 impl Meter {
+    pub fn checkpoint(&mut self, vm: &mut Machine, io: Counts) {
+        if self.profile.sampling.is_some() {
+            self.states
+                .push((vm.cpu().guest_state(), counters(vm, io), io));
+        }
+    }
+
     pub fn start(&mut self, vm: &mut Machine, io: Counts) {
-        self.active = Some((Instant::now(), counters(vm, io)));
+        self.checkpoint(vm, io);
+        self.active = Some((self.profile.start(vm.partition(), false), counters(vm, io)));
     }
 
     pub fn observe(
@@ -86,7 +100,9 @@ impl Meter {
         let (start, before) = self.active.take().ok_or("missing benchmark start")?;
         let ns = start.elapsed().as_nanos() as u64;
         let now = counters(vm, io);
-        let delta = std::array::from_fn(|i| now[i] - before[i]);
+        let delta: Counters = std::array::from_fn(|i| now[i] - before[i]);
+        self.profile.stop(vm.partition(), phase, ns, &delta);
+        self.checkpoint(vm, io);
         if (phase == "write" && delta[13] < 1 << 20) || (phase == "read" && delta[12] < 1 << 20) {
             return Err(format!("{phase} did not transfer 1 MiB through virtio"));
         }
@@ -137,9 +153,30 @@ fn check_pair(first: &[Sample], second: &[Sample]) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn run(image: &Image, seed: &Path, quick: bool, compare: bool) -> Result<(), String> {
+pub(super) fn run(
+    image: &Image,
+    seed: &Path,
+    quick: bool,
+    compare: bool,
+    whp: bool,
+) -> Result<(), String> {
     if !quick && env!("MISA_PROFILE") != "release" {
         return Err("use a release build for Linux measurements".into());
+    }
+    if whp {
+        return whp_bench::run(
+            whp_bench::Workload::Rv32Disk,
+            quick,
+            &Backend::ALL,
+            &PHASES,
+            &format!(
+                "{COLUMNS},guest_instruction_page_faults,guest_load_page_faults,guest_store_page_faults"
+            ),
+            |backend, logs, config| {
+                let meter = trial(image, backend, logs, Mode::Bench, seed, config)?;
+                Ok((meter.profile, meter.states))
+            },
+        );
     }
     let rounds = if quick { 3 } else { 11 };
     let mut dir = Path::new("target/misa-bench/linux").to_owned();
@@ -185,8 +222,9 @@ pub(super) fn run(image: &Image, seed: &Path, quick: bool, compare: bool) -> Res
                 } else {
                     path.clone()
                 };
-                let samples = trial(image, backend, &logs, Mode::Bench, seed, cache)
-                    .map_err(|e| format!("round {round} {} {name}: {e}", backend.name()))?;
+                let samples = trial(image, backend, &logs, Mode::Bench, seed, cache.into())
+                    .map_err(|e| format!("round {round} {} {name}: {e}", backend.name()))?
+                    .samples;
                 if !samples.iter().map(|s| s.phase).eq(PHASES) {
                     return Err("incomplete Linux measurements".into());
                 }
@@ -203,7 +241,7 @@ pub(super) fn run(image: &Image, seed: &Path, quick: bool, compare: bool) -> Res
                             write!(row, ",{name}").unwrap();
                         }
                         write!(row, ",{},{}", s.phase, s.ns).unwrap();
-                        for v in s.delta {
+                        for v in &s.delta[..COLUMNS.split(',').count()] {
                             write!(row, ",{v}").unwrap();
                         }
                         writeln!(csv, "{row}").map_err(|e| e.to_string())?;
@@ -338,7 +376,7 @@ mod tests {
         let sample = || Sample {
             phase: "boot",
             ns: 1,
-            delta: [0; 21],
+            delta: Counters::default(),
             end: Cpu::default(),
         };
         let a = [sample()];

@@ -38,6 +38,7 @@ fn run() -> Result<(), String> {
        misa linux <Image> --bench [--quick] [--compare-cache]
        misa linux <Image> --arch arm [--shell|--timer|--smoke] [--ram-only] [--ram 128] [--backend shadow|tlb256|all]
        misa linux <Image> --arch arm --bench [--quick] [--compare-cache]
+       misa linux <Image> --bench --compare-whp-counters [--arch arm [--ram-only]] [--quick]
        misa bench [--quick]
        misa bench arm [--quick]
        misa bench arm --profile-guided [--quick]";

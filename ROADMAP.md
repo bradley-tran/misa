@@ -12,6 +12,8 @@ from separate writable ext2 disks. Both support guest reboot and a
 disposable RAM-only BusyBox shell.
 It runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
 and [ARM supervisors](README.md#arm-supervisor-guest-contract).
+The [v0.8.1 comparison](benchmarks/v0.8.1/report.md) measures WHP
+execution costs and the overhead of collecting counters on both guests.
 The [v0.7.0 checks](#v070--boot-a-persistent-arm-linux-system-complete)
 verified ARM file persistence across reboots and backend changes.
 The [v0.7.2 experiment](benchmarks/v0.7.2/report.md) compares fixed and
@@ -414,6 +416,30 @@ benchmark and both quick ARM register comparisons also passed.
 The [quick Linux comparison](benchmarks/v0.8.0/report.md) covers RV32 boot, memory and file I/O,
 the ARM RAM shell and ARM disk sessions against v0.7.2.
 
+## v0.8.1 — Measure WHP execution costs (complete)
+
+Use [`--bench --compare-whp-counters`](README.md#measure-whp-execution-costs)
+to run the same workload with sampling off and on. Misa records
+[host capabilities](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvgetcapability)
+and reads [VP counters](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvgetvirtualprocessorcounters)
+at phase boundaries. Each reboot starts a new counter baseline.
+
+The [fault controls](src/machine.rs) show why the counts need separate
+labels. On the reference host, `protect` delivered one RV32 store page
+fault on shadow and TLB256. Shadow handled two local x64 faults and
+TLB256 handled none. WHP reported zero ordinary page-fault events and
+page-fault intercepts on both backends.
+
+The [paired report](benchmarks/v0.8.1/report.md) covers 88 measured
+pairs on RV32 disk, ARM RAM and ARM disk. Median counter reads cost
+4.9–7.9 µs per phase and 36.6–37.7 µs per two-boot ARM disk session.
+The middle half of paired wall-time differences included zero in 28
+of 30 comparisons. Sampling remains opt-in.
+
+All 212 release tests including WHP and both Linux smoke suites passed.
+Paired logs and guest checkpoints matched across 336 boots including
+warm-ups. All 72 disk pairs had byte-identical final disks.
+
 ## Planned milestones
 
 Use the existing RV32 and ARM Linux workloads as regression tests throughout
@@ -422,23 +448,14 @@ Compare guest state, serial output, virtual time and disk contents before
 interpreting timings. Publish the costs as well as the gains, including
 results that leave the defaults unchanged.
 
-### v0.8.1 — Measure WHP execution costs
-
-Record [host capabilities](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvgetcapability)
-and sample [virtual processor counters](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvgetvirtualprocessorcounters)
-at benchmark phase boundaries. Report virtual processor (VP) runtime,
-hypervisor time, intercepts and page faults alongside wall time, translations,
-refills and returns to the host. Distinguish x64 faults handled inside the
-partition from guest faults and WHP exits. Measure sampling overhead and
-mark unavailable counters explicitly.
-
 ### v0.8.2 — Reuse translations across guest reboots
 
-In the [v0.7.1 ARM disk comparison](benchmarks/v0.7.1/report.md), 67,292
-of 67,939 WHP returns in an optimized session were translation requests.
-In every [optimized trial](benchmarks/v0.7.1/samples.csv), both boots
-translated 30,848 blocks before the prompt. Measure how much work the
-second boot can reuse.
+The [v0.8.1 ARM disk measurements](benchmarks/v0.8.1/report.md) reproduced
+the [v0.7.1 result](benchmarks/v0.7.1/report.md). Translation requests
+accounted for 67,292 of 67,939 WHP returns per session. Both boots
+translated 30,848 blocks before the prompt. The second boot spent
+47.31–47.90 ms in WHP I/O intercepts across the two backends. Measure
+how much work the second boot can reuse.
 
 Retain an immutable [L2 cache](src/whp/cache.rs) across partition recreation
 in the same process. Map the index and source snapshots read-only and x64

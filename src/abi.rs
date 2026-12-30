@@ -438,7 +438,11 @@ pub struct Cpu {
     pub mmio_word: u32,
     pub sv32_fetch: u32,
     pub reuse: ReuseCounts,
+    // Delivered instruction, load and store page faults, in scause order.
+    pub page_faults: [u64; 3],
 }
+
+pub type GuestState = ([u32; 32], [u32; 14], u64, u64);
 
 impl Cpu {
     pub fn ram_bytes(&self) -> usize {
@@ -455,7 +459,7 @@ impl Cpu {
     }
 
     // Exclude backend metadata, execution budgets and diagnostic counters.
-    pub fn guest_state(&self) -> ([u32; 32], [u32; 14], u64, u64) {
+    pub fn guest_state(&self) -> GuestState {
         (
             self.x,
             [

@@ -5,7 +5,7 @@ use crate::{
 };
 
 // All programs are actual little-endian RV32 instruction words.
-const SUM: &[u32] = &[
+pub(crate) const SUM: &[u32] = &[
     0x4000_0537, // lui a0, 0x40000
     0x0080_0593, // addi a1, zero, 8
     0x0005_2603, // loop: lw a2, 0(a0)
@@ -17,7 +17,7 @@ const SUM: &[u32] = &[
     0x0010_0073, // ebreak
 ];
 
-const PROTECT: &[u32] = &[
+pub(crate) const PROTECT: &[u32] = &[
     0x4000_1537, // lui a0, 0x40001 (read-only alias)
     0x0005_2583, // lw a1, 0(a0)
     0x0630_0613, // addi a2, zero, 99
@@ -145,6 +145,7 @@ mod tests {
                 let c = report.cpu;
                 assert_eq!(c.refills, refills);
                 assert_eq!(c.faults, if backend.is_shadow() { faults } else { 0 });
+                assert_eq!(c.page_faults, [0, 0, u64::from(program == PROTECT)]);
                 assert_eq!(c.invalidations, fences);
                 assert_eq!(report.whp_returns, report.translations + 1);
                 if program == SUM {

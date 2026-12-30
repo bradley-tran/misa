@@ -12,6 +12,8 @@ pub(crate) mod session;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 pub(crate) mod terminal;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+pub(crate) mod whp_bench;
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 pub use boot::run;
 
 const ENTRY: u32 = 4 << 20;
@@ -33,6 +35,7 @@ pub struct Options<'a> {
     disk: bool,
     quick: bool,
     compare_cache: bool,
+    compare_whp: bool,
     backends: &'static [Backend],
 }
 
@@ -44,6 +47,7 @@ impl<'a> Options<'a> {
         let mut ram_only = false;
         let mut quick = false;
         let mut compare_cache = false;
+        let mut compare_whp = false;
         let mut mib = None;
         let mut selection = None;
         while !args.is_empty() {
@@ -70,6 +74,10 @@ impl<'a> Options<'a> {
                 }
                 ["--compare-cache", rest @ ..] if !compare_cache => {
                     compare_cache = true;
+                    args = rest;
+                }
+                ["--compare-whp-counters", rest @ ..] if !compare_whp => {
+                    compare_whp = true;
                     args = rest;
                 }
                 [
@@ -106,15 +114,19 @@ impl<'a> Options<'a> {
         if compare_cache && mode != Mode::Bench {
             return Err("--compare-cache requires --bench".into());
         }
+        if compare_whp && (mode != Mode::Bench || compare_cache) {
+            return Err("--compare-whp-counters requires --bench without --compare-cache".into());
+        }
         if quick && mode != Mode::Bench {
             return Err("--quick requires --bench".into());
         }
+        if mode == Mode::Bench && ram_only && !(arm && compare_whp) {
+            return Err("--bench --ram-only requires --arch arm --compare-whp-counters".into());
+        }
         if mode == Mode::Bench
-            && (ram_only
-                || mib.unwrap_or(128) != 128
-                || selection.is_some_and(|b| b != Backend::ALL))
+            && (mib.unwrap_or(128) != 128 || selection.is_some_and(|b| b != Backend::ALL))
         {
-            return Err("--bench requires 128 MiB, all backends and no --ram-only flag".into());
+            return Err("--bench requires 128 MiB and all backends".into());
         }
         let backends = selection.unwrap_or(if mode == Mode::Bench {
             &Backend::ALL
@@ -132,6 +144,7 @@ impl<'a> Options<'a> {
             disk: !ram_only && mode != Mode::Timer && !(arm && compare_cache),
             quick,
             compare_cache,
+            compare_whp,
             backends,
         })
     }
@@ -175,6 +188,28 @@ mod tests {
         h[32] = 2;
         h[56..60].copy_from_slice(b"RSC\x05");
         h
+    }
+
+    #[test]
+    fn whp_comparison_selects_only_supported_workloads() {
+        let flag = "--compare-whp-counters";
+        let rv = Options::parse(&[flag, "Image", "--bench"]).unwrap();
+        assert!(rv.compare_whp && rv.disk && !rv.arm);
+        let mut arm = vec!["Image", "--arch", "arm", "--bench", flag, "--quick"];
+        assert!(Options::parse(&arm).unwrap().disk);
+        arm.push("--ram-only");
+        let ram = Options::parse(&arm).unwrap();
+        assert!(ram.compare_whp && ram.quick && !ram.disk);
+        for args in [
+            &["Image", flag][..],
+            &["Image", "--smoke", flag],
+            &["Image", "--bench", flag, flag],
+            &["Image", "--bench", flag, "--compare-cache"],
+            &["Image", "--bench", flag, "--ram-only"],
+            &["Image", "--bench", flag, "--backend", "shadow"],
+        ] {
+            assert!(Options::parse(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

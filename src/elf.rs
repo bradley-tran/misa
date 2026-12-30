@@ -30,12 +30,13 @@ pub fn is_arm(bytes: &[u8]) -> Result<bool, String> {
     Ok(header(bytes)?.e_machine(LE) == EM_ARM)
 }
 
-fn load_segments(
+fn load_segments<'a>(
     header: &FileHeader32<LE>,
-    bytes: &[u8],
-    supervisor: bool,
-    mut install: impl FnMut(u32, u32, u32, &[u8]) -> Result<(), String>,
+    bytes: &'a [u8],
+    physical_limit: Option<u32>,
+    mut install: impl FnMut(u32, u32, u32, &'a [u8]) -> Result<(), String>,
 ) -> Result<(), String> {
+    let supervisor = physical_limit.is_some();
     let entry = header.e_entry(LE);
     let thumb = header.e_machine(LE) == EM_ARM && entry & 1 != 0;
     let pc = if thumb { entry & !1 } else { entry };
@@ -78,9 +79,9 @@ fn load_segments(
         {
             return Err(format!("unsupported segment permissions at {va:#010x}"));
         }
-        if supervisor {
+        if let Some(limit) = physical_limit {
             let end = va as u64 + size as u64;
-            if ph.p_paddr(LE) != va || end > RAM_SIZE as u64 {
+            if ph.p_paddr(LE) != va || end > u64::from(limit) {
                 return Err(format!(
                     "expected identity-linked segment inside RAM at {va:#010x}"
                 ));
@@ -104,6 +105,29 @@ fn load_segments(
         return Err(format!("invalid executable entry point {:#010x}", entry));
     }
     Ok(())
+}
+
+fn rv32_header(bytes: &[u8]) -> Result<&FileHeader32<LE>, String> {
+    let header = header(bytes)?;
+    if header.e_machine(LE) != EM_RISCV || header.e_flags(LE) != 0 {
+        return Err("expected a little-endian RV32IMA static executable (ELF32, ILP32)".into());
+    }
+    Ok(header)
+}
+
+/// Validate complete physical ranges, including BSS, before exposing an entry.
+/// A fresh machine supplies zeroed RAM, so only file-backed bytes need copying.
+pub fn physical_rv32<'a>(
+    bytes: &'a [u8],
+    limit: u32,
+    mut segment: impl FnMut(u32, &'a [u8]),
+) -> Result<u32, String> {
+    let header = rv32_header(bytes)?;
+    load_segments(header, bytes, Some(limit), |pa, _, _, data| {
+        segment(pa, data);
+        Ok(())
+    })?;
+    Ok(header.e_entry(LE))
 }
 
 pub const ARM_SP: u32 = RAM_SIZE as u32;
@@ -140,7 +164,7 @@ impl ArmImage {
             if image.entry & 3 != 0 {
                 return Err("ARM supervisor entry must be word aligned in ARM state".into());
             }
-            load_segments(header, bytes, true, |va, _, _, data| {
+            load_segments(header, bytes, Some(RAM_SIZE as u32), |va, _, _, data| {
                 let start = va as usize;
                 image.ram[start..start + data.len()].copy_from_slice(data);
                 Ok(())
@@ -148,7 +172,7 @@ impl ArmImage {
             return Ok(image);
         }
         image.permissions[(ARM_SP - STACK) as usize / PAGE..].fill(FLAT_R | FLAT_W);
-        load_segments(header, bytes, false, |va, size, flags, data| {
+        load_segments(header, bytes, None, |va, size, flags, data| {
             let start = va as usize;
             if u64::from(va) + u64::from(size) > u64::from(ARM_GUARD) {
                 return Err(format!(
@@ -195,25 +219,27 @@ impl Image {
     }
 
     fn parse(bytes: &[u8], supervisor: bool) -> Result<Self, String> {
-        let header = header(bytes)?;
-        if header.e_machine(LE) != EM_RISCV || header.e_flags(LE) != 0 {
-            return Err("expected a little-endian RV32IMA static executable (ELF32, ILP32)".into());
-        }
+        let header = rv32_header(bytes)?;
         let entry = header.e_entry(LE);
         let mut image = if supervisor {
             Self::bare(entry)
         } else {
             Self::new(entry)
         };
-        load_segments(header, bytes, supervisor, |va, size, flags, data| {
-            let mut pte = 0;
-            for (flag, bit) in [(PF_R, R), (PF_W, W), (PF_X, X)] {
-                if flags & flag != 0 {
-                    pte |= bit;
+        load_segments(
+            header,
+            bytes,
+            supervisor.then_some(RAM_SIZE as u32),
+            |va, size, flags, data| {
+                let mut pte = 0;
+                for (flag, bit) in [(PF_R, R), (PF_W, W), (PF_X, X)] {
+                    if flags & flag != 0 {
+                        pte |= bit;
+                    }
                 }
-            }
-            image.segment(va, size, pte, data)
-        })?;
+                image.segment(va, size, pte, data)
+            },
+        )?;
         Ok(image)
     }
 

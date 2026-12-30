@@ -1,10 +1,12 @@
-//! One level-triggered virtio-blk interrupt, routed via RV32 PLIC or ARM VIC.
-//! The VP is stopped during MMIO, including the entire synchronous DMA.
-use crate::abi::*;
+//! The RV32 PLIC routes the single virtio block interrupt to the supervisor.
+use crate::{
+    abi::*,
+    devices::{Block, Counts},
+};
 use std::fs::File;
 
-mod block;
-pub use block::{Block, DISK_BYTES};
+const SOURCE: u32 = Rv32Config::BLOCK_IRQ;
+const PRIORITY: u32 = SOURCE * 4;
 
 #[derive(Default)]
 struct Plic {
@@ -18,20 +20,20 @@ struct Plic {
 impl Plic {
     fn access(&mut self, offset: u32, write: Option<u32>) -> u32 {
         match (offset, write) {
-            (4, None) => return self.priority,
-            (4, Some(v)) => self.priority = v & 7,
-            (0x1000, None) => return u32::from(self.pending) << 1,
-            (0x2000, None) => return u32::from(self.enable) << 1,
-            (0x2000, Some(v)) => self.enable = v & 2 != 0,
+            (PRIORITY, None) => return self.priority,
+            (PRIORITY, Some(v)) => self.priority = v & 7,
+            (0x1000, None) => return u32::from(self.pending) << SOURCE,
+            (0x2000, None) => return u32::from(self.enable) << SOURCE,
+            (0x2000, Some(v)) => self.enable = v & (1 << SOURCE) != 0,
             (0x200000, None) => return self.threshold,
             (0x200000, Some(v)) => self.threshold = v & 7,
             // Claim ignores the notification threshold.
             (0x200004, None) if self.pending && self.enable && self.priority > 0 => {
                 self.pending = false;
                 self.claimed = true;
-                return 1;
+                return SOURCE;
             }
-            (0x200004, Some(1)) if self.enable => self.claimed = false,
+            (0x200004, Some(SOURCE)) if self.enable => self.claimed = false,
             _ => {}
         }
         0
@@ -49,21 +51,10 @@ impl Plic {
     }
 }
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Counts {
-    pub mmio: u64,
-    pub reads: u64,
-    pub writes: u64,
-    pub read_bytes: u64,
-    pub written_bytes: u64,
-    pub flushes: u64,
-    pub errors: u64,
-}
-
 #[derive(Default)]
 pub struct Devices {
     plic: Plic,
-    block: block::Block,
+    block: Block,
     pub counts: Counts,
 }
 
@@ -82,13 +73,12 @@ impl Devices {
             _ => return Err(format!("invalid MMIO instruction {word:#x}")),
         };
         self.counts.mmio += 1;
-        let value = if (PLIC..PLIC + PLIC_SIZE).contains(&pa) {
-            self.plic.access(pa - PLIC, write)
-        } else if (VIRTIO..VIRTIO + PAGE as u32).contains(&pa) {
-            self.block
-                .access(pa - VIRTIO, write, ram, disk, &mut self.counts)?
-        } else {
-            return Err(format!("invalid MMIO address {pa:#x}"));
+        let value = match cpu.config.mmio(pa as usize) {
+            Some(Rv32Mmio::Plic(reg)) => self.plic.access(reg, write),
+            Some(Rv32Mmio::Block(reg)) => {
+                self.block.access(reg, write, ram, disk, &mut self.counts)?
+            }
+            None => return Err(format!("invalid MMIO address {pa:#x}")),
         };
         cpu.external_pending = self.plic.update(self.block.irq);
         let rd = (word >> 7 & 31) as usize;
@@ -100,27 +90,6 @@ impl Devices {
         cpu.pc = cpu.pc.wrapping_add(4);
         Ok(())
     }
-}
-
-#[cfg(test)]
-pub(crate) fn scratch() -> File {
-    use std::{
-        os::windows::fs::OpenOptionsExt,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-    static ID: AtomicUsize = AtomicUsize::new(0);
-    let name = format!(
-        "misa-test-{}-{}",
-        std::process::id(),
-        ID.fetch_add(1, Ordering::Relaxed)
-    );
-    File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .custom_flags(0x04000000) // FILE_FLAG_DELETE_ON_CLOSE
-        .open(std::env::temp_dir().join(name))
-        .unwrap()
 }
 
 #[cfg(test)]

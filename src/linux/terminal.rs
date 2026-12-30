@@ -1,5 +1,5 @@
 //! The Windows console is owned only for the duration of a live session.
-use super::session::Console;
+use crate::devices::Console;
 use std::io;
 use windows_sys::Win32::{Foundation::HANDLE, System::Console::*};
 

@@ -81,7 +81,7 @@ impl CodeCache {
         if let Some((index, layout)) = self.index
             && bytes != 0
         {
-            let pc = u32::try_from(key).expect("Linux dispatch key exceeds 32 bits");
+            let pc = u32::try_from(key).expect("dispatch key exceeds 32 bits");
             let block = CachedBlock {
                 pc,
                 code: self.next as u32,

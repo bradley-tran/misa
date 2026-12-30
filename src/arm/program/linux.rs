@@ -1,9 +1,10 @@
 //! Direct boot of the repo-built, uncompressed ARM926 Linux Image.
 use super::*;
 use crate::arm_system::board::{self, RAM_BYTES};
+use crate::devices::{self, Console};
 use crate::linux::{
-    Mode, devices, disk,
-    session::{Console, Sample, Session, Stage},
+    Mode, disk,
+    session::{Sample, Session, Stage},
     terminal::Terminal,
 };
 use std::{

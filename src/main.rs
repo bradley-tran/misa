@@ -1,4 +1,5 @@
 mod abi;
+mod devices;
 mod elf;
 #[cfg(test)]
 mod guest;
@@ -6,6 +7,7 @@ mod jit;
 mod linux;
 #[cfg(test)]
 mod reference;
+mod rv32;
 mod sv32;
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
@@ -29,8 +31,9 @@ fn run() -> Result<(), String> {
     const USAGE: &str =
         "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa run <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]
-       misa run-s <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]
+       misa run-s <program.elf> [--machine rv32-sbi] [--backend shadow|tlb64|tlb256|tlb1024|all]
            ARM ELF supports shadow, tlb256 or all for both commands
+           --machine rv32-sbi requires an RV32 supervisor ELF
        misa linux <Image> [--shell|--timer|--smoke] [--ram-only] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa linux <Image> --bench [--quick] [--compare-cache]
        misa linux <Image> --arch arm [--shell|--timer|--smoke] [--ram-only] [--ram 128] [--backend shadow|tlb256|all]
@@ -41,6 +44,10 @@ fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let (command, selection) = match args.as_slice() {
+        ["run-s", options @ ..] => {
+            let (path, mode, backends) = supervisor_options(options)?;
+            return run_elf(path, backends, mode);
+        }
         ["linux", options @ ..] => return linux::run(linux::Options::parse(options)?),
         ["bench"] => return bench::run(false),
         ["bench", "--quick"] => return bench::run(true),
@@ -65,12 +72,48 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        ["run", path] => run_elf(path, backends, false),
-        ["run-s", path] => run_elf(path, backends, true),
-        ["run" | "run-s"] => Err(USAGE.into()),
+        ["run", path] => run_elf(path, backends, ElfMode::Program),
+        ["run"] => Err(USAGE.into()),
         [name] => demo::run(name, backends),
         _ => Err(USAGE.into()),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ElfMode {
+    Program,
+    Supervisor,
+    Sbi,
+}
+
+fn supervisor_options<'a>(
+    mut args: &[&'a str],
+) -> Result<(&'a str, ElfMode, &'static [abi::Backend]), String> {
+    let mut path = None;
+    let mut selection = None;
+    let mut mode = ElfMode::Supervisor;
+    while !args.is_empty() {
+        match args {
+            ["--machine", "rv32-sbi", rest @ ..] if mode == ElfMode::Supervisor => {
+                mode = ElfMode::Sbi;
+                args = rest;
+            }
+            ["--backend", name, rest @ ..] if selection.is_none() => {
+                selection = Some(backends(name)?);
+                args = rest;
+            }
+            [file, rest @ ..] if path.is_none() && !file.starts_with("--") => {
+                path = Some(*file);
+                args = rest;
+            }
+            _ => return Err(format!("invalid or repeated run-s argument: {}", args[0])),
+        }
+    }
+    Ok((
+        path.ok_or("run-s requires a supervisor ELF")?,
+        mode,
+        selection.unwrap_or(&[abi::Backend::Shadow]),
+    ))
 }
 
 fn backends(name: &str) -> Result<&'static [abi::Backend], String> {
@@ -86,8 +129,12 @@ fn backends(name: &str) -> Result<&'static [abi::Backend], String> {
 }
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
-fn run_elf(path: &str, backends: &[abi::Backend], supervisor: bool) -> Result<(), String> {
+fn run_elf(path: &str, backends: &[abi::Backend], mode: ElfMode) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if mode == ElfMode::Sbi {
+        return rv32::supervisor::run(&bytes, backends).map_err(|e| format!("{path}: {e}"));
+    }
+    let supervisor = mode == ElfMode::Supervisor;
     if elf::is_arm(&bytes).map_err(|e| format!("{path}: {e}"))? {
         return arm::run_elf(&bytes, backends, supervisor).map_err(|e| format!("{path}: {e}"));
     }
@@ -144,4 +191,37 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_s_machine_is_optional_and_unambiguous() {
+        assert_eq!(
+            supervisor_options(&["x"]).unwrap(),
+            ("x", ElfMode::Supervisor, &[abi::Backend::Shadow][..])
+        );
+        for args in [
+            ["x", "--machine", "rv32-sbi", "--backend", "all"],
+            ["--backend", "all", "x", "--machine", "rv32-sbi"],
+        ] {
+            assert_eq!(
+                supervisor_options(&args).unwrap(),
+                ("x", ElfMode::Sbi, &abi::Backend::ALL[..])
+            );
+        }
+        for args in [
+            &["x", "--machine"][..],
+            &["x", "--machine", "arm"],
+            &["x", "--machine", "rv32-sbi", "--machine", "rv32-sbi"],
+            &["x", "--backend", "all", "--backend", "shadow"],
+            &["--machine", "rv32-sbi"],
+            &["x", "y"],
+            &["x", "--ram", "128"],
+        ] {
+            assert!(supervisor_options(args).is_err(), "{args:?}");
+        }
+    }
 }

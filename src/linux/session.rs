@@ -1,34 +1,7 @@
 //! Drive the same interactive ash prompt used by a human. Treat the serial
 //! stream as bytes: either transport may split lines or combine writes.
 use super::{Cpu, Mode, TIMEBASE};
-use std::collections::VecDeque;
-
-#[derive(Default)]
-pub struct Console {
-    pub(super) input: VecDeque<u8>,
-    pub output: Vec<u8>,
-}
-
-impl Console {
-    pub fn enqueue(&mut self, bytes: &[u8]) -> Result<(), String> {
-        if bytes.len() > 4096 - self.input.len() {
-            return Err("console input queue full".into());
-        }
-        self.input.extend(bytes);
-        Ok(())
-    }
-
-    #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
-    pub fn feed(&mut self, mut accept: impl FnMut(u8) -> bool) -> bool {
-        while let Some(&byte) = self.input.front() {
-            if !accept(byte) {
-                return true;
-            }
-            self.input.pop_front();
-        }
-        false
-    }
-}
+use crate::devices::Console;
 
 #[derive(Clone, Copy)]
 pub struct Sample {
@@ -326,7 +299,10 @@ mod tests {
     #[test]
     fn scripted_session_requires_ordered_responses_and_shutdown() {
         let mut s = Session::default();
-        let mut cpu = Cpu::default();
+        let mut cpu = Cpu {
+            config: crate::abi::Rv32Config::sbi(128 << 20, false),
+            ..Cpu::default()
+        };
         let mut console = Console::default();
         for (response, command) in [
             (START.to_owned(), CHILD),
@@ -345,10 +321,10 @@ mod tests {
             }
             // Observe queued commands over the actual guest read interface.
             let mut ram = [0; 128];
-            cpu.x[17] = super::super::sbi::DBCN;
+            cpu.x[17] = crate::rv32::sbi::DBCN;
             cpu.x[16] = 1;
             cpu.x[10..12].copy_from_slice(&[128, 0]);
-            super::super::sbi::call(&mut cpu, &mut ram, &mut console);
+            crate::rv32::sbi::call(&mut cpu, &mut ram, &mut console);
             assert_eq!(&ram[..cpu.x[11] as usize], command);
             cpu.time += u64::from(TIMEBASE);
             cpu.timer_interrupts += 1;

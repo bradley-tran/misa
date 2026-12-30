@@ -1,6 +1,6 @@
-//! Exercise the Linux dispatcher without requiring a Linux image.
+//! Exercise the SBI dispatcher without requiring a Linux image.
 use super::*;
-use crate::linux::sbi;
+use crate::rv32::sbi;
 
 const VECTOR: u32 = 0x2000;
 const ECALL: u32 = 0x73;
@@ -12,7 +12,7 @@ fn platform(main: &[u32], handler: &[u32]) -> Reference {
     map_code(&mut image, CODE_VA, main);
     map_code(&mut image, VECTOR, handler);
     let mut r = Reference::new(&image);
-    r.cpu.linux_ram = RAM_SIZE as u32;
+    r.cpu.config = Rv32Config::sbi(RAM_SIZE as u32, false);
     r.cpu.deadline = u64::MAX;
     r.cpu.stvec = VECTOR;
     r.cpu.vector_set = 1;
@@ -24,7 +24,7 @@ fn machine(r: &Reference, backend: Backend) -> Machine {
 }
 
 fn with_cache(r: &Reference, backend: Backend, cache: CacheMode) -> Machine {
-    Machine::linux(backend, r.cpu, cache, |ram| {
+    Machine::sbi(backend, r.cpu, cache, |ram| {
         ram.copy_from_slice(object::pod::bytes_of_slice(&r.ram))
     })
     .unwrap()
@@ -185,7 +185,7 @@ fn lockstep(initial: Reference, n: usize) -> Cpu {
                     SBI => {
                         assert_eq!(
                             sbi::call(vm.cpu(), &mut [], &mut sbi::Console::default()),
-                            sbi::Action::Resume
+                            Some(crate::rv32::Event::TimerSet(vm.cpu().deadline))
                         );
                         vm.redispatch().unwrap();
                     }
@@ -260,7 +260,7 @@ fn timer_interrupts_in_cached_loop() {
             if port == SBI {
                 assert_eq!(
                     sbi::call(vm.cpu(), &mut [], &mut sbi::Console::default()),
-                    sbi::Action::Resume
+                    Some(crate::rv32::Event::TimerSet(vm.cpu().deadline))
                 );
             }
             vm.redispatch().unwrap();
@@ -388,7 +388,7 @@ fn external_priority_masking_and_wfi() {
 }
 
 fn run_mmio(r: &Reference, backend: Backend) -> (Cpu, u64) {
-    use crate::linux::devices::{Devices, scratch};
+    use crate::{devices::scratch, rv32::plic::Devices};
     let mut devices = Devices::default();
     let mut disk = scratch();
     let mut vm = machine(r, backend);
@@ -438,7 +438,7 @@ fn mmio_restarts_once_on_cached_paths_and_remaps_to_ram() {
             ],
             &[ECALL],
         );
-        r.cpu.devices = 1;
+        r.cpu.config = Rv32Config::sbi(RAM_SIZE as u32, true);
         r.cpu.x[1] = PLIC + 4;
         r.cpu.x[2] = 7;
         r.cpu.x[4] = 0x3400;
@@ -475,7 +475,7 @@ fn mmio_permission_alignment_width_and_atomic_faults() {
         (0x1000_a32f, 0x4000_0000, 5),  // LR.W
     ] {
         let mut r = platform(&[word], &[ECALL]);
-        r.cpu.devices = 1;
+        r.cpu.config = Rv32Config::sbi(RAM_SIZE as u32, true);
         r.cpu.satp = 0x8000_0003;
         r.cpu.blocks_left = 8;
         r.cpu.x[1] = address;

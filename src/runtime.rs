@@ -22,7 +22,7 @@ global_asm!(
     .text
     .globl vectors
 vectors:
-    .quad dispatch, page_fault, trap, soft_refill, page_fault_full, clear_shadow, instruction, linux_dispatch, reuse_dispatch
+    .quad dispatch, page_fault, trap, soft_refill, page_fault_full, clear_shadow, instruction, sbi_dispatch, reuse_dispatch
     .quad legacy_dispatch, native_dispatch, legacy_fault, native_fault, flat_refill, exit_trap
     .quad mapped_fault, mapped_refill
     .quad arm_dispatch, arm_fault, arm_refill, arm_trap, arm_instruction
@@ -71,7 +71,7 @@ dispatch:
     cmp dword ptr [r15 + {left}], 0
     je exhausted
     lookup 0, miss
-    .macro linux_poll
+    .macro sbi_poll
     // Resumable exits must happen here, after all helper frames have unwound.
     cmp dword ptr [r15 + {event}], 0
     jne event_exit
@@ -88,11 +88,11 @@ dispatch:
     add rsp, 32
 1:
     .endm
-linux_dispatch:
-    linux_poll
+sbi_dispatch:
+    sbi_poll
     lookup {time}, miss
 reuse_dispatch:
-    linux_poll
+    sbi_poll
 retry_lookup:
     lookup {time}, probe
 probe:

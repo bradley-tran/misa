@@ -1,6 +1,6 @@
 //! Single-hart Bare and Sv32 translation. Guest physical addresses name
 //! RAM or device registers, never the partition's own structures.
-use crate::abi::{Cpu, MXR, PAGE, PLIC, PLIC_SIZE, SUM, VIRTIO};
+use crate::abi::{Cpu, MXR, SUM};
 
 pub const V: u32 = 1;
 pub const R: u32 = 2;
@@ -34,7 +34,7 @@ pub fn walk(ram: &mut [u32], cpu: &Cpu, va: u32, access: Access) -> Result<Mappi
     translate(ram, cpu, va, access, false)
 }
 
-// Only the Linux data refill path can opt in to word MMIO. Instruction
+// Only the disk-equipped data refill path can opt in to word MMIO. Instruction
 // fetches, page table reads, LR/SC and AMOs always require ordinary RAM.
 pub fn translate(
     ram: &mut [u32],
@@ -55,13 +55,7 @@ pub fn translate(
     };
     let bytes = core::mem::size_of_val(ram);
     let valid = |pa: usize| {
-        pa < bytes
-            || (mmio
-                && cpu.devices != 0
-                && access != Access::Fetch
-                && pa & 3 == 0
-                && ((PLIC as usize..(PLIC + PLIC_SIZE) as usize).contains(&pa)
-                    || (VIRTIO as usize..VIRTIO as usize + PAGE).contains(&pa)))
+        pa < bytes || (mmio && access != Access::Fetch && cpu.config.mmio(pa).is_some())
     };
     if cpu.satp & MODE == 0 {
         let pa = va as usize;
@@ -119,6 +113,7 @@ pub fn translate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::abi::{PAGE, PLIC, PLIC_SIZE, VIRTIO};
 
     fn supervisor(satp: u32) -> Cpu {
         Cpu {
@@ -209,14 +204,18 @@ mod tests {
     }
 
     #[test]
-    fn mmio_requires_linux_word_data_access_and_full_physical_address() {
+    fn mmio_requires_disk_word_data_access_and_full_physical_address() {
         let mut cpu = supervisor(0);
         let mut ram = tables(R | W);
         assert_eq!(
             translate(&mut ram, &cpu, VIRTIO, Access::Load, true),
             Err(5)
         );
-        cpu.devices = 1;
+        cpu.config = crate::abi::Rv32Config::sbi(cpu.config.ram_bytes, false);
+        for pa in [PLIC, VIRTIO] {
+            assert_eq!(translate(&mut ram, &cpu, pa, Access::Load, true), Err(5));
+        }
+        cpu.config = crate::abi::Rv32Config::sbi(cpu.config.ram_bytes, true);
         for pa in [PLIC, PLIC + PLIC_SIZE - 4, VIRTIO, VIRTIO + PAGE as u32 - 4] {
             assert_eq!(
                 translate(&mut ram, &cpu, pa, Access::Load, true)

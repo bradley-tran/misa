@@ -3,8 +3,9 @@
 The [next milestones](#planned-milestones) focus on running non-Linux
 guests on shared machine models and measuring how Windows Hypervisor
 Platform (WHP) can accelerate translation, memory access and guest restore.
-Start with a small supervisor on an existing machine, then work toward
-running several BSDs on one RV64 platform.
+The [RV32 SBI machine](README.md#rv32-sbi-machine) runs Linux and a
+standalone supervisor. The longer-term goal is to run several BSDs
+on one RV64 platform.
 
 Misa boots [RV32 Linux](README.md#boot-linux) and [ARM Linux](README.md#boot-arm-linux)
 from separate writable ext2 disks. Both support guest reboot and a
@@ -112,8 +113,8 @@ with the cached toolchains reproduced the same image byte for byte.
 ## v0.4.0 — Boot a persistent Linux system (complete)
 
 The [Linux runner](README.md#boot-linux) boots a static RV32IMA ILP32
-BusyBox system from a 32 MiB ext2 disk. A [virtio-mmio block device](src/linux/devices/block.rs)
-raises supervisor external interrupts through a [PLIC](src/linux/devices.rs).
+BusyBox system from a 32 MiB ext2 disk. A [virtio-mmio block device](src/devices/block.rs)
+raises supervisor external interrupts through a [PLIC](src/rv32/plic.rs).
 Guest `reboot` starts a fresh WHP partition with the same disk.
 Use `--ram-only` for the disposable shell or `--timer` for the early boot check.
 
@@ -317,7 +318,7 @@ TLB256 share this disk. Use `--ram-only` for a disposable shell.
 
 The [runner](src/arm/program/linux.rs) holds the disk open exclusively
 while `reboot` creates a fresh WHP partition, CPU, RAM, caches and devices.
-The [virtio block device](src/linux/devices/block.rs) shares its queue and
+The [virtio block device](src/devices/block.rs) shares its queue and
 DMA checks with RV32 and signals IRQ 13 through the [ARM VIC](src/arm_system/board.rs).
 The [platform tests](src/arm/program/linux/tests.rs) verified that an
 uncached load and store each complete once in the same translated block,
@@ -389,6 +390,30 @@ reproduced all eight ARM ELFs byte for byte. All 197 release tests
 including WHP, both Linux smoke suites and both quick ARM register
 comparisons passed.
 
+## v0.8.0 — Share machine models across operating systems (complete)
+
+Run `cargo run --locked --release -- run-s tests/fixtures/rv32-sbi.elf --machine rv32-sbi --backend all`.
+The [supervisor](tests/fixtures/rv32-sbi.S) and diskless RV32 Linux use
+the same [SBI machine](src/rv32/system.rs). The [configuration](src/abi.rs)
+selects memory, services, interrupt routing and device windows. Each
+loader supplies the entry point and [device tree](src/rv32.rs).
+The [Linux session](src/linux/boot.rs) owns kernel and shell checks.
+RV32 and ARM share [console queues](src/devices.rs) and the
+[virtio block device](src/devices/block.rs).
+
+All four RV32 backends executed 40 blocks, skipped 995 idle ticks and
+requested a cold reboot at PC `0x4001010c`. Each fetched instructions
+through a non-identity Sv32 mapping, printed both messages through DBCN
+and handled one timer interrupt. The [reset test](src/rv32/supervisor.rs)
+repeated the boot on shadow and TLB256 with fresh partitions. Registers,
+RAM, console output and virtual time matched.
+
+Two rebuilds reproduced the new ELF byte for byte. All 204 release tests
+including WHP and both Linux smoke suites passed. The quick RV32
+benchmark and both quick ARM register comparisons also passed.
+The [quick Linux comparison](benchmarks/v0.8.0/report.md) covers RV32 boot, memory and file I/O,
+the ARM RAM shell and ARM disk sessions against v0.7.2.
+
 ## Planned milestones
 
 Use the existing RV32 and ARM Linux workloads as regression tests throughout
@@ -396,23 +421,6 @@ v0.8. Pair each experiment with the current implementation on the same host.
 Compare guest state, serial output, virtual time and disk contents before
 interpreting timings. Publish the costs as well as the gains, including
 results that leave the defaults unchanged.
-
-### v0.8.0 — Share machine models across operating systems
-
-Let the machine define its physical memory map, devices, interrupt routing,
-virtual clock and reset behavior. Select SBI services, timer access and MMIO
-from the machine configuration. Today the [RV32 runtime](src/guest.rs)
-uses `linux_ram` to make several of those decisions.
-
-Separate image loading, initial registers and device tree generation from
-execution. Keep kernel banners, shell prompts and filesystem checks in
-guest-specific sessions and tests. Reuse the [console](src/linux/session.rs) and
-[virtio block device](src/linux/devices/block.rs) independently of those
-checks. Preserve the existing `misa linux` and `run-s` commands.
-
-Run a small non-Linux supervisor on the same machine as Linux. Have it
-enable the MMU, print to the console, handle a timer interrupt and request
-reset. Verify those events on shadow and TLB256 without Linux boot markers.
 
 ### v0.8.1 — Measure WHP execution costs
 

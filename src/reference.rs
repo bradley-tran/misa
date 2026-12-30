@@ -125,7 +125,7 @@ impl Reference {
         let c = &mut self.cpu;
         let external = c.external_pending & c.sie & 512 != 0;
         let timer = c.deadline != u64::MAX && c.time >= c.deadline && c.sie & 32 != 0;
-        if c.linux_ram != 0 && (external || timer) && (c.user == 1 || c.sstatus & 2 != 0) {
+        if c.config.has_sbi() && (external || timer) && (c.user == 1 || c.sstatus & 2 != 0) {
             c.stval = 0;
             if external {
                 c.scause = 0x8000_0009;
@@ -205,13 +205,13 @@ impl Reference {
         let c = &mut self.cpu;
         let register = w >> 20;
         let old = match register {
-            0x104 if c.linux_ram != 0 => c.sie,
-            0x106 if c.linux_ram != 0 => c.scounteren,
-            0x144 if c.linux_ram != 0 => {
+            0x104 if c.config.has_sbi() => c.sie,
+            0x106 if c.config.has_sbi() => c.scounteren,
+            0x144 if c.config.has_sbi() => {
                 c.external_pending | u32::from(c.deadline != u64::MAX && c.deadline <= c.time) << 5
             }
-            0xc01 if c.linux_ram != 0 => c.time as u32,
-            0xc81 if c.linux_ram != 0 => (c.time >> 32) as u32,
+            0xc01 if c.config.has_sbi() => c.time as u32,
+            0xc81 if c.config.has_sbi() => (c.time >> 32) as u32,
             0x100 => c.sstatus,
             0x105 => c.stvec,
             0x140 => c.sscratch,
@@ -261,8 +261,8 @@ impl Reference {
 
     fn execute(&mut self) -> Result<Option<Outcome>, Fault> {
         let w = self.read(self.cpu.pc, 4, true)?;
-        // Linux lockstep uses single-instruction blocks.
-        if self.cpu.linux_ram != 0 {
+        // SBI lockstep uses single-instruction blocks.
+        if self.cpu.config.has_sbi() {
             self.cpu.time = self.cpu.time.wrapping_add(1);
         }
         self.instruction = Some(w);
@@ -362,11 +362,15 @@ impl Reference {
             }
             0x0f if f <= 1 => None,
             _ if w == 0x73 && self.cpu.user == 1 => return Err((8, 0)),
-            _ if w == 0x73 && self.cpu.linux_ram != 0 => {
-                // Timer-only supervisor fixture, independent of the host SBI code.
-                assert_eq!(&self.cpu.x[16..18], &[0, 0x5449_4d45]);
-                self.cpu.deadline = u64::from(self.cpu.x[10]) | u64::from(self.cpu.x[11]) << 32;
-                self.cpu.x[10..12].fill(0);
+            _ if w == 0x73 && self.cpu.config.has_sbi() => {
+                // Model TIME independently for the lockstep tests. Hand other
+                // supervisor calls to the test guest's own host-side checks.
+                if self.cpu.x[16..18] == [0, 0x5449_4d45] {
+                    self.cpu.deadline = u64::from(self.cpu.x[10]) | u64::from(self.cpu.x[11]) << 32;
+                    self.cpu.x[10..12].fill(0);
+                } else {
+                    self.cpu.host_event = SBI.into();
+                }
                 self.cpu.reservation = 0;
                 None
             }
@@ -375,7 +379,7 @@ impl Reference {
             }
             _ if w == 0x73 => return Err((9, 0)),
             _ if w == 0x0010_0073 => return Err((3, self.cpu.pc)),
-            0x73 if self.cpu.linux_ram != 0
+            0x73 if self.cpu.config.has_sbi()
                 && self.cpu.user == 1
                 && self.cpu.scounteren & 2 != 0
                 && matches!(w >> 20, 0xc01 | 0xc81) =>
@@ -390,7 +394,7 @@ impl Reference {
                     c.sstatus = (c.sstatus & (SUM | MXR)) | SPIE | ((c.sstatus & SPIE) >> 4);
                     c.reservation = 0;
                     None
-                } else if w == 0x1050_0073 && self.cpu.linux_ram != 0 {
+                } else if w == 0x1050_0073 && self.cpu.config.has_sbi() {
                     let c = &mut self.cpu;
                     if c.sie & c.external_pending == 0 && c.sie & 32 != 0 && c.deadline < u64::MAX {
                         let wait = c.deadline.saturating_sub(c.time);
@@ -470,4 +474,44 @@ fn compiled_checksum() {
         }
     }
     panic!("checksum timed out");
+}
+
+#[test]
+fn sbi_supervisor_round_trip() {
+    let image =
+        crate::rv32::Boot::supervisor(include_bytes!("../tests/fixtures/rv32-sbi.elf")).unwrap();
+    let mut reference = Reference {
+        cpu: image.cpu,
+        ram: vec![0; image.cpu.ram_bytes() / 4],
+        supervisor: true,
+        instruction: None,
+    };
+    image.install(object::pod::bytes_of_slice_mut(&mut reference.ram));
+    let mut output = Vec::new();
+    for _ in 0..1000 {
+        assert_eq!(reference.step(), None);
+        let c = &mut reference.cpu;
+        if std::mem::take(&mut c.host_event) == 0 {
+            continue;
+        }
+        assert_eq!(c.x[16], 0);
+        match c.x[17] {
+            0x4442_434e => {
+                let start = c.x[11] as usize;
+                let count = c.x[10] as usize;
+                let bytes = object::pod::bytes_of_slice(&reference.ram);
+                output.extend_from_slice(&bytes[start..start + count]);
+                c.x[10..12].copy_from_slice(&[0, count as u32]);
+            }
+            0x5352_5354 => {
+                assert_eq!(&c.x[10..12], &[1, 0]);
+                assert_eq!(output, b"Sv32 active\nTimer handled\n");
+                assert_eq!((c.timer_interrupts, c.deadline), (1, u64::MAX));
+                assert!(c.idle_ticks > 0);
+                return;
+            }
+            eid => panic!("unexpected SBI extension {eid:#x}"),
+        }
+    }
+    panic!("SBI supervisor timed out");
 }

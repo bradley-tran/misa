@@ -22,7 +22,7 @@ const VECTOR_OFFSET: usize = PAGE - size_of_val(&HANDLER);
 fn setup_x64(
     mem: &mut [u8],
     backend: Backend,
-    linux: bool,
+    sbi: bool,
     cache: CacheMode,
 ) -> (u64, u64, u64, u64) {
     let v = whp::vectors();
@@ -39,8 +39,8 @@ fn setup_x64(
     };
     let dispatch = if cache == CacheMode::Reuse {
         v.reuse_dispatch
-    } else if linux {
-        v.linux_dispatch
+    } else if sbi {
+        v.sbi_dispatch
     } else {
         v.dispatch
     };
@@ -123,16 +123,16 @@ impl Machine {
         })
     }
 
-    pub fn linux(
+    pub fn sbi(
         backend: Backend,
         initial: Cpu,
         cache: CacheMode,
         install: impl FnOnce(&mut [u8]),
     ) -> Result<Self, String> {
-        assert_ne!(initial.linux_ram, 0);
+        assert!(initial.config.has_sbi());
         Self::start(
             backend,
-            jit::Profile::Linux,
+            jit::Profile::Sbi,
             initial.ram_bytes(),
             cache,
             |mem| {
@@ -151,7 +151,7 @@ impl Machine {
     ) -> Result<Self, String> {
         let mut vm = Vm::new(ram_bytes, cache)?;
         let (dispatch, trap, helper, instruction) =
-            setup_x64(vm.memory(), backend, profile == jit::Profile::Linux, cache);
+            setup_x64(vm.memory(), backend, profile == jit::Profile::Sbi, cache);
         setup(vm.memory());
         cpu(vm.memory()).tlb_mask = backend.entries().saturating_sub(1) as u32;
         cpu(vm.memory()).full_shadow = u32::from(backend == Backend::ShadowFull);
@@ -356,22 +356,26 @@ impl Report {
                 self.outcome, other.outcome
             ));
         }
-        if self.cpu.guest_state() != other.cpu.guest_state() {
-            return Err(format!(
-                "guest state mismatch: {:#x?} vs {:#x?}",
-                self.cpu, other.cpu
-            ));
-        }
-        if let Some(i) = self.ram.iter().zip(&other.ram).position(|(a, b)| a != b) {
-            return Err(format!(
-                "RAM mismatch at PA {:#x}: {:#x} vs {:#x}",
-                i * 4,
-                self.ram[i],
-                other.ram[i]
-            ));
-        }
-        Ok(())
+        compare_state(&self.cpu, &self.ram, &other.cpu, &other.ram)
     }
+}
+
+pub fn compare_state(cpu: &Cpu, ram: &[u32], other: &Cpu, other_ram: &[u32]) -> Result<(), String> {
+    if cpu.guest_state() != other.guest_state() {
+        return Err(format!("guest state mismatch: {cpu:#x?} vs {other:#x?}"));
+    }
+    if ram.len() != other_ram.len() {
+        return Err("guest RAM sizes differ".into());
+    }
+    if let Some(i) = ram.iter().zip(other_ram).position(|(a, b)| a != b) {
+        return Err(format!(
+            "RAM mismatch at PA {:#x}: {:#x} vs {:#x}",
+            i * 4,
+            ram[i],
+            other_ram[i]
+        ));
+    }
+    Ok(())
 }
 
 // Serialize hardware tests to avoid concurrent WHP partition setup.
@@ -397,18 +401,18 @@ mod tests {
 
     #[test]
     #[ignore = "requires an active WHP hypervisor"]
-    fn linux_recycles_code_without_leaving_stale_targets_or_exposing_cache_ram() {
+    fn sbi_recycles_code_without_leaving_stale_targets_or_exposing_cache_ram() {
         let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
         for mib in [64, 512] {
             let size = mib << 20;
             let initial = Cpu {
                 pc: (size - 4) as u32,
-                linux_ram: size as u32,
+                config: Rv32Config::sbi(size as u32, false),
                 deadline: u64::MAX,
                 blocks_left: 1,
                 ..Cpu::default()
             };
-            let mut vm = Machine::linux(Backend::Shadow, initial, CacheMode::Reuse, |ram| {
+            let mut vm = Machine::sbi(Backend::Shadow, initial, CacheMode::Reuse, |ram| {
                 assert_eq!(ram.len(), size);
                 ram[size - 4..].copy_from_slice(&0x0010_0073_u32.to_le_bytes()); // ebreak
                 ram[..4].copy_from_slice(&0x6f_u32.to_le_bytes()); // spin

@@ -4,7 +4,7 @@ use super::{
     session::{Session, Stage},
     terminal::Terminal,
 };
-use crate::machine::Machine;
+use crate::rv32::{Event, system::System};
 use std::{
     fs::{self, File},
     io::{self, Write},
@@ -28,7 +28,6 @@ struct Progress {
     stopped: bool,
     enabled: bool,
     session: Session,
-    devices: devices::Devices,
     reboot: bool,
     meter: measure::Meter,
 }
@@ -49,12 +48,11 @@ impl Progress {
 }
 
 fn boot(
-    vm: &mut Machine,
+    system: &mut System,
     progress: &mut Progress,
     log: &mut impl Write,
     mode: Mode,
     timeout: Duration,
-    mut disk: Option<&mut File>,
 ) -> Result<(), String> {
     let mut terminal = if mode == Mode::Shell {
         Some(Terminal::open()?)
@@ -62,86 +60,57 @@ fn boot(
         None
     };
     let start = Instant::now();
-    let mut console = sbi::Console::default();
     let mut stdout = io::stdout().lock();
     let mut poll = start;
     if mode == Mode::Bench && !progress.session.second {
-        progress.meter.start(vm, progress.devices.counts);
+        let counts = system.counts();
+        progress.meter.start(&mut system.vm, counts);
     }
     while progress.session.stage == Stage::Interactive || start.elapsed() < timeout {
         if let Some(input) = &mut terminal
             && poll.elapsed() >= Duration::from_millis(5)
         {
-            input.poll(&mut console)?;
+            input.poll(&mut system.console)?;
             poll = Instant::now();
         }
-        match vm.enter()? {
-            TRANSLATE => {
-                vm.translation_miss(false)?;
-                continue;
+        match system.next_event()? {
+            Event::Shutdown => return progress.session.shutdown(),
+            Event::Reboot => {
+                progress.session.reboot()?;
+                progress.reboot = true;
+                return Ok(());
             }
-            MMIO => {
-                let mut cpu = *vm.cpu();
-                progress.devices.complete(
-                    &mut cpu,
-                    object::pod::bytes_of_slice_mut(vm.ram()),
-                    disk.as_deref_mut().ok_or("MMIO without disk")?,
-                )?;
-                *vm.cpu() = cpu;
-            }
-            SBI => {
-                let mut cpu = *vm.cpu();
-                let timer = cpu.x[17] == sbi::TIME && cpu.x[16] == 0;
-                let action = sbi::call(
-                    &mut cpu,
-                    object::pod::bytes_of_slice_mut(vm.ram()),
-                    &mut console,
-                );
-                *vm.cpu() = cpu;
-                match action {
-                    sbi::Action::Shutdown => return progress.session.shutdown(),
-                    sbi::Action::Reboot => {
-                        progress.session.reboot()?;
-                        progress.reboot = true;
-                        return Ok(());
-                    }
-                    sbi::Action::SystemFailure => {
-                        return Err("SBI shutdown due to system failure".into());
-                    }
-                    sbi::Action::Resume => {}
+            Event::SystemFailure => return Err("SBI shutdown due to system failure".into()),
+            Event::Console => {
+                let counts = system.counts();
+                let console = &mut system.console;
+                let vm = &mut system.vm;
+                log.write_all(&console.output)
+                    .map_err(|e| format!("serial log: {e}"))?;
+                if mode != Mode::Bench {
+                    stdout
+                        .write_all(&console.output)
+                        .and_then(|_| stdout.flush())
+                        .map_err(|e| e.to_string())?;
                 }
-                if !console.output.is_empty() {
-                    log.write_all(&console.output)
-                        .map_err(|e| format!("serial log: {e}"))?;
-                    if mode != Mode::Bench {
-                        stdout
-                            .write_all(&console.output)
-                            .and_then(|_| stdout.flush())
-                            .map_err(|e| e.to_string())?;
-                    }
-                    if !progress.enabled {
-                        progress.observe(&console.output);
-                    }
-                    let step = progress.session.benchmark_step;
-                    let workload = progress.session.stage == Stage::Workload;
-                    progress
-                        .session
-                        .observe(mode, &mut console, (&cpu).into())?;
-                    if mode == Mode::Bench && (!workload || step != progress.session.benchmark_step)
-                    {
-                        progress
-                            .meter
-                            .observe(&progress.session, vm, progress.devices.counts)?;
-                    }
-                    if !progress.enabled && progress.session.stage != Stage::Boot {
-                        return Err("init started before timer initialization".into());
-                    }
+                if !progress.enabled {
+                    progress.observe(&console.output);
                 }
-                if timer && cpu.deadline == u64::MAX {
-                    progress.stopped = true;
+                let step = progress.session.benchmark_step;
+                let workload = progress.session.stage == Stage::Workload;
+                progress
+                    .session
+                    .observe(mode, console, (&*vm.cpu()).into())?;
+                if mode == Mode::Bench && (!workload || step != progress.session.benchmark_step) {
+                    progress.meter.observe(&progress.session, vm, counts)?;
+                }
+                if !progress.enabled && progress.session.stage != Stage::Boot {
+                    return Err("init started before timer initialization".into());
                 }
             }
-            TIMER_ENABLED if progress.stopped && !progress.enabled => {
+            Event::TimerSet(deadline) => progress.stopped |= deadline == u64::MAX,
+            Event::TimerEnabled if progress.stopped && !progress.enabled => {
+                let vm = &mut system.vm;
                 if !progress.seen.iter().all(|v| *v)
                     || vm.cpu().sv32_fetch == 0
                     || vm.cpu().satp & crate::sv32::MODE == 0
@@ -153,12 +122,9 @@ fn boot(
                     return Ok(());
                 }
             }
-            TIMER_ENABLED => {}
-            BUDGET => vm.cpu().blocks_left = BLOCK_LIMIT,
-            TRAP => return Err("unhandled Linux exception".into()),
-            other => return Err(format!("unexpected Linux exit {other:#x}")),
+            Event::TimerEnabled => {}
+            Event::Budget => system.vm.cpu().blocks_left = BLOCK_LIMIT,
         }
-        vm.redispatch()?;
     }
     Err(format!(
         "Linux timed out after {timeout:?} at {:?}",
@@ -172,46 +138,40 @@ fn run_one(
     dir: &Path,
     mode: Mode,
     cache: CacheMode,
-    mut disk: Option<&mut File>,
+    disk: Option<&mut File>,
     progress: &mut Progress,
 ) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut log = File::create(dir.join("serial.log")).map_err(|e| e.to_string())?;
     let mut info = File::create(dir.join("status.txt")).map_err(|e| e.to_string())?;
-    let mut vm = Machine::linux(backend, image.cpu, cache, |ram| image.install(ram))?;
+    let mut system = System::reset(image, backend, cache, disk)?;
     println!(
         "--- {} ({} MiB, {cache:?}) ---",
         backend.name(),
-        image.cpu.linux_ram >> 20
+        image.cpu.config.ram_bytes >> 20
     );
     let timeout = if mode == Mode::Timer {
         TIMEOUT
     } else {
         SESSION_TIMEOUT
     };
-    let result = boot(
-        &mut vm,
-        progress,
-        &mut log,
-        mode,
-        timeout,
-        disk.as_deref_mut(),
-    )
-    .and_then(|()| {
-        if let Some(file) = disk {
+    let result = boot(&mut system, progress, &mut log, mode, timeout).and_then(|()| {
+        if let Some(file) = system.disk.as_deref_mut() {
             disk::finish(file)?;
-            let counts = progress.devices.counts;
+            let counts = system.counts();
+            let vm = &mut system.vm;
             if counts.errors != 0 || counts.reads == 0 || vm.cpu().external_interrupts == 0 {
                 return Err(format!("disk or interrupt checks failed: {counts:?}"));
             }
         }
         Ok(())
     });
+    let io = system.counts();
+    let vm = &mut system.vm;
     let c = *vm.cpu();
     let blocks = c.time.wrapping_sub(c.idle_ticks);
     let session = &progress.session;
     let [banner, time, dbcn, clocksource] = progress.seen;
-    let io = progress.devices.counts;
     let status = format!(
         "{}\nbanner={banner} sv32={} time={time} dbcn={dbcn} clocksource={clocksource} timer_stopped={} timer_enabled={}\n\
          pc={:#010x} satp={:#010x} stvec={:#010x} sepc={:#010x} scause={:#010x} stval={:#010x}\n\
@@ -289,7 +249,7 @@ pub(super) fn trial(
     cache: CacheMode,
 ) -> Result<Vec<measure::Sample>, String> {
     let mut samples = Vec::new();
-    let mut file = if image.cpu.devices != 0 {
+    let mut file = if image.cpu.config.has_disk() {
         Some(disk::Platform::Rv32.acquire(seed, dir, mode != Mode::Shell)?)
     } else {
         None
@@ -340,7 +300,7 @@ pub fn run(options: Options<'_>) -> Result<(), String> {
             options.disk.then_some(&seed),
         );
     }
-    let image = Image::load(&bytes, options.mib, options.disk)?;
+    let image = load(&bytes, options.mib, options.disk)?;
     if options.mode == Mode::Bench {
         return measure::run(&image, &seed, options.quick, options.compare_cache);
     }
@@ -380,32 +340,32 @@ mod tests {
         let _guard = crate::machine::WHP
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut cpu = Cpu {
-            linux_ram: RAM_SIZE as u32,
-            deadline: u64::MAX,
-            blocks_left: 2,
-            ..Cpu::default()
-        };
-        cpu.x[10] = b'.' as u32;
-        cpu.x[16] = 2;
-        cpu.x[17] = sbi::DBCN;
-        let mut vm = Machine::linux(Backend::Shadow, cpu, CacheMode::Reuse, |ram| {
-            ram[..8].copy_from_slice(&[0x73, 0, 0, 0, 0x6f, 0, 0, 0]);
-        })
+        let code = [0x73, 0, 0, 0, 0x6f, 0, 0, 0];
+        let mut image = Image::new(
+            Rv32Config::sbi(RAM_SIZE as u32, false),
+            0,
+            vec![(0, &code)],
+            None,
+            0,
+        )
         .unwrap();
+        image.cpu.blocks_left = 2;
+        image.cpu.x[10] = b'.' as u32;
+        image.cpu.x[16] = 2;
+        image.cpu.x[17] = rv32::sbi::DBCN;
+        let mut system = System::reset(&image, Backend::Shadow, CacheMode::Reuse, None).unwrap();
         let mut log = Vec::new();
         let error = boot(
-            &mut vm,
+            &mut system,
             &mut Progress::default(),
             &mut log,
             Mode::Timer,
             Duration::from_millis(100),
-            None,
         )
         .unwrap_err();
         assert!(error.contains("timed out"));
         assert_eq!(log, b".");
-        assert_eq!(vm.cpu().pc, 4);
-        assert!(vm.cpu().time > 2);
+        assert_eq!(system.vm.cpu().pc, 4);
+        assert!(system.vm.cpu().time > 2);
     }
 }

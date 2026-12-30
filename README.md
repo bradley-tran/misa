@@ -2,7 +2,7 @@
 
 Misa is an experimental CPU emulator built around dynamic binary
 translation and Windows Hypervisor Platform (WHP). The long-term goal is to run
-non-native Linux distributions on Windows.
+non-native operating systems on Windows.
 
 Misa boots [RV32 Linux](#boot-linux) and [ARM Linux](#boot-arm-linux)
 into persistent BusyBox shells with separate writable disks.
@@ -11,11 +11,16 @@ ARM programs can mix ARM and Thumb functions and use ARMv5TE DSP arithmetic.
 `misa run` and [`misa run-s`](#run-a-supervisor-program) detect the architecture
 from the ELF header. Supervisor programs on [RV32](#supervisor-guest-contract)
 and [ARM](#arm-supervisor-guest-contract) can manage page tables, run user
-code and handle exceptions.
+code and handle exceptions. A [standalone RV32 supervisor](#rv32-sbi-machine)
+can also use the same SBI machine as Linux, including its console,
+virtual timer and reset services.
+
 Misa translates guest instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
 whether the x64 MMU can accelerate RISC-V Sv32 and ARMv5TE data accesses.
 
+The [v0.8.0 checks](benchmarks/v0.8.0/report.md) cover the shared RV32
+machine and compare RV32 and ARM Linux workloads with v0.7.2.
 The [v0.7.2 experiment](benchmarks/v0.7.2/report.md) tests whether the
 registers used most often by one compiled ARM program also speed up
 other programs. [Run the comparison](#profile-guided-arm-register-selection)
@@ -221,13 +226,13 @@ Compare both image digests before and after.
   `root=/dev/vda rootfstype=ext2 rw rootwait init=/init`. RAM boots use
   `rdinit=/ram-init`. The embedded archive omits `/init` so Linux mounts
   the requested disk before starting userspace.
-- The [SBI implementation](src/linux/sbi.rs) provides v2.0 BASE, TIME,
+- The [SBI implementation](src/rv32/sbi.rs) provides v2.0 BASE, TIME,
   DBCN and SRST. DBCN supports byte and buffer writes and nonblocking
   reads into checked physical buffers. User environment calls trap.
   Cold and warm reboot both recreate the CPU, RAM, translation caches,
   timer and devices, retaining the disk.
-- The [PLIC](src/linux/devices.rs) at `0x30000000` routes source 1
-  to supervisor external interrupt 9. The [virtio-mmio block device](src/linux/devices/block.rs)
+- The [PLIC](src/rv32/plic.rs) at `0x30000000` routes source 1
+  to supervisor external interrupt 9. The [virtio-mmio block device](src/devices/block.rs)
   at `0x30400000` supports a single split queue of up to 128 direct
   descriptors, 512-byte sectors, synchronous reads, writes and flushes.
   Aligned word MMIO follows the guest's page permissions and never
@@ -450,7 +455,7 @@ Neither backend caches device pages. Fetches and page table walks require RAM.
 | PL011 UART0 | `0x101f1000` | Early output, transmit status, receive FIFO and IRQ 12 |
 | virtio-mmio block | `0x30400000` | Disk boots only, level-triggered IRQ 13 |
 
-The [block device](src/linux/devices/block.rs) uses the same synchronous
+The [block device](src/devices/block.rs) uses the same synchronous
 queue and DMA checks as RV32. The ARM refill helper pauses the VP for each
 register access. The host limits DMA to guest RAM and updates the VIC
 line before resuming the same translated block. The line stays asserted
@@ -659,8 +664,9 @@ access and privileged execution. Thumb-2 and AArch64 remain unsupported.
 ## Run a supervisor program
 
 Use `run-s` with either an [ARM](#arm-supervisor-guest-contract) or an
-RV32 supervisor ELF. Both examples report 43 on success and `0xffffffff`
-if a guest-side check fails.
+RV32 supervisor ELF. By default, both examples report 43 on success and
+`0xffffffff` if a guest-side check fails. Use [`--machine rv32-sbi`](#rv32-sbi-machine)
+to run an RV32 supervisor that expects SBI services.
 
 ### RV32 example
 
@@ -677,6 +683,8 @@ The program computes 40 + 2, patches its addition through a writable alias,
 executes `FENCE.I` and repeats the calculation with 3.
 
 ### Supervisor guest contract
+
+These defaults apply to RV32 `run-s` without a machine flag.
 
 - Use the [RV32 static ELF32 format](#guest-contract). Link each nonempty `PT_LOAD` with
   `p_vaddr == p_paddr` inside `0x00000000..0x00400000` (end exclusive).
@@ -700,6 +708,46 @@ executes `FENCE.I` and repeats the calculation with 3.
 - Only S-mode can report a result using `a7 = 0x4d495341`, `a0` and
   `ECALL`. U-mode calls always trap with cause 8. Other S-mode calls
   trap with cause 9.
+
+### RV32 SBI machine
+
+Run the included [supervisor](tests/fixtures/rv32-sbi.S) without a Linux
+image, disk or build toolchain for the guest.
+
+```powershell
+cargo run --locked --release -- run-s tests/fixtures/rv32-sbi.elf --machine rv32-sbi --backend all
+```
+
+Each backend prints `Sv32 active` and `Timer handled`, then reports a
+reboot request. The supervisor checks the boot registers and device tree
+magic, installs a trap handler and jumps to an executable alias of its
+code at a different virtual address. It sets an absolute SBI deadline,
+waits with `WFI`, checks the interrupt cause and saved PC, disarms the
+timer and returns with `SRET` before requesting a cold reboot.
+
+The [RV32 SBI board](src/rv32.rs) is the diskless configuration used by
+[RV32 Linux](#linux-platform). These changes to the default supervisor
+contract apply with `--machine rv32-sbi`.
+
+- RAM is 128 MiB. Identity-linked ELF segments, including zero-filled
+  data, must fit in `0x00000000..0x07e00000` (end exclusive). The top
+  2 MiB hold the generated device tree. The tree describes hart 0, Sv32,
+  RAM and the 10 MHz clock. It omits Linux boot arguments, the low-memory
+  reservation, the PLIC and the block device.
+- Start in Bare S-mode at the ELF entry with interrupts disabled,
+  `a0 = 0`, `a1 = 0x07e00000` and all other integer registers zero.
+  The timer starts disarmed. The guest can use `sie`, `sip`, `scounteren`,
+  `time`, `timeh` and `WFI`.
+- Supervisor `ECALL` invokes SBI v2.0 BASE, TIME, DBCN or SRST. The
+  private result call is unavailable. U-mode calls still trap. DBCN
+  uses physical buffers. This command supplies no console input.
+- The command exits successfully on the first normal SRST shutdown or
+  reboot request. A failure reset, an unhandled exception or exhaustion
+  of the 100,000-block budget fails the command. The [reset test](src/rv32/supervisor.rs)
+  recreates the machine and boots the same ELF again.
+- Shadow is the default. `--backend all` compares the reset request,
+  console bytes, registers, virtual time, timer interrupts and RAM across
+  shadow, TLB64, TLB256 and TLB1024. The machine flag requires RV32.
 
 ### ARM example
 
@@ -797,11 +845,11 @@ suffix. CP15 operations, refills and exception delivery run inside WHP.
 
 ## Rebuild the examples
 
-All ten ELFs are included for normal builds and tests.
+All eleven ELFs are included for normal builds and tests.
 The [RV32 build script](tests/fixtures/build.ps1) uses Rust's bundled
-assembler and linker. It enables M, A, Zicsr and Zifencei for the supervisor
-example. To regenerate both binaries with Rust 1.100.1, run these commands
-from the repository root.
+assembler and linker. It enables M, A, Zicsr and Zifencei for both supervisor
+examples. To regenerate the three RV32 binaries with Rust 1.100.1, run
+these commands from the repository root.
 
 ```powershell
 rustup target add riscv32i-unknown-none-elf
@@ -942,6 +990,19 @@ with memory-backed registers and the fixed plan of the same size.
 
 ## How the prototype works
 
+The [machine configuration](src/abi.rs) selects physical RAM and services.
+The [Linux loader](src/linux.rs) validates a raw kernel and supplies boot
+arguments. The [ELF loader](src/elf.rs) checks physical segments and the
+entry point. Both prepare a [boot image](src/rv32.rs) before the
+[RV32 machine](src/rv32/system.rs) creates a fresh WHP partition.
+
+The machine handles translations, SBI and device accesses. It reports
+console output, timer changes, budget exhaustion and reset requests to
+the caller. Only the [Linux session](src/linux/boot.rs) requires kernel
+boot milestones, shell prompts and filesystem checks. Both RV32 and ARM
+use the same [console queues](src/devices.rs) and [virtio block device](src/devices/block.rs).
+Each board routes its own interrupts.
+
 The RV32 execution path works as follows.
 
 1. The [host](src/machine.rs) sets up one x64 virtual processor in long mode.
@@ -950,7 +1011,7 @@ The RV32 execution path works as follows.
    state, stack, code cache, page tables and guest RAM.
 2. The [dispatcher](src/runtime.rs) checks a 4,096-entry direct-mapped
    table tagged with full guest PCs. A hit jumps straight to cached code.
-   Linux also checks a [second level](#linux-translation-cache) on a miss.
+   The SBI machine checks a [second level](#linux-translation-cache) on a miss.
    If neither level can supply a block, the host checks fetch permissions
    and [translates](src/jit.rs) up to 64 instructions within one page.
    Control transfers end the block.
@@ -991,12 +1052,13 @@ An L2 hit advances virtual time and consumes the same budget as an L1 hit.
 The [partition](src/whp.rs) maps the 1 MiB index and 1 MiB instruction
 snapshots read-only, and 6 MiB of x64 code read-only and executable.
 The host clears both levels before recycling either storage area.
-The classic benchmark control, demos, ELF runners and single-step tests
-use the original single-level dispatcher and 1 MiB of code storage.
+The classic benchmark control, demos, fixed-mapping ELFs, bare supervisor
+ELFs and single-step tests use the original single-level dispatcher and
+1 MiB of code storage.
 
 ## Scope
 
-Both RV32 runners support RV32IMA and `FENCE.I`. Misaligned instruction targets,
+RV32 guests support RV32IMA and `FENCE.I`. Misaligned instruction targets,
 halfwords and words trap. The JIT emits native multiply and divide sequences.
 The partition runtime executes LR/SC and all nine word AMOs through the
 guest page walker. One reservation covers an aligned physical word. A new
@@ -1015,9 +1077,10 @@ Demos and external programs have a 100,000-block limit. Each failed fetch
 also consumes one block, bounding faults in the handler itself. Benchmarks
 derive a checked block budget from their loop counts.
 
-Only the RV32 Linux profile enables SBI, supervisor timer and external interrupts,
-and the optional virtio disk. Compressed instructions, M-mode, networking,
-multiple disks and multiple harts remain outside this release.
+The RV32 SBI machine provides the supervisor clock, timer and SBI services.
+RV32 Linux disk boots also attach the PLIC and virtio disk. Compressed
+instructions, M-mode, networking, multiple disks and multiple harts remain
+outside this release.
 
 ## Tests
 
@@ -1028,7 +1091,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The first command runs host-side tests, including both RV32 ELFs in an
+The first command runs host-side tests, including all three RV32 ELFs in an
 [independent Rust interpreter](src/reference.rs) with its own Sv32 walker
 and all eight ARM ELFs in the [ARM interpreter](src/arm/reference.rs).
 The second also creates WHP
@@ -1039,9 +1102,11 @@ page table updates. A mismatch identifies the backend, guest PC, instruction
 and differing value. The tests repeat the programs with normal blocks,
 compare final RAM and registers, and exercise dispatch collisions, cache
 eviction, traps, selective invalidation and the demo and benchmark counters.
-The [Linux dispatcher tests](src/reference/whp/linux.rs) also exercise
+The [SBI dispatcher tests](src/reference/whp/linux.rs) also exercise
 cache hits across remaps and fences, execute permission changes, patches
-to the final word of a block, MMIO and timer delivery.
+to the final word of a block, MMIO and timer delivery. The [SBI supervisor
+tests](src/rv32/supervisor.rs) compare two successive boots on shadow
+and TLB256, including all RAM, console bytes and virtual time.
 
 The [ARM differential tests](src/arm/program/tests.rs) cover shadow and
 TLB256 with memory-backed registers and with r0–r7 pinned. They compare

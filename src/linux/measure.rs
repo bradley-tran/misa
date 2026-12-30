@@ -3,12 +3,12 @@
 use super::{
     Backend, Image, Mode,
     boot::trial,
-    devices::Counts,
     session::{Session, Stage},
 };
 use crate::{
     abi::{CacheMode, Cpu, L2_SIZE},
     bench::{host_info, stats::quartiles},
+    devices::Counts,
     machine::Machine,
 };
 use std::{fmt::Write as _, fs, io::Write, path::Path, time::Instant};

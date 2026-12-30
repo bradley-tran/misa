@@ -11,7 +11,7 @@ pub enum Profile {
     Builtin,
     Elf,
     Supervisor,
-    Linux,
+    Sbi,
 }
 
 #[derive(Debug, PartialEq)]
@@ -360,7 +360,7 @@ pub fn translate(
         let rs1 = ((word >> 15) & 31) as u8;
         let rs2 = ((word >> 20) & 31) as u8;
         let insn = match (profile, word & 0x7f) {
-            (Profile::Supervisor | Profile::Linux, 0x73) => Some(Runtime),
+            (Profile::Supervisor | Profile::Sbi, 0x73) => Some(Runtime),
             (_, 0x2f) if profile != Profile::Builtin => Some(Runtime),
             (_, 0x0f) if word >> 12 & 7 == 1 => Some(Runtime),
             _ => decode(word)
@@ -374,7 +374,7 @@ pub fn translate(
         // Pass the original instruction in R8D to both refill helpers
         // (Win64 argument 3). The shadow #PF entry preserves it. Never
         // re-fetch potentially modified code when completing MMIO.
-        if profile == Profile::Linux && matches!(insn, Load { .. } | Store { .. }) {
+        if profile == Profile::Sbi && matches!(insn, Load { .. } | Store { .. }) {
             block.emit(&[0x41, 0xb8]);
             block.imm(word);
         }
@@ -551,7 +551,7 @@ mod tests {
     fn snapshot_includes_exactly_the_translated_words() {
         let nop = 0x13;
         for backend in Backend::ALL {
-            let count = |words: &[u32]| translate(CODE_VA, words, backend, Profile::Linux).1;
+            let count = |words: &[u32]| translate(CODE_VA, words, backend, Profile::Sbi).1;
             assert_eq!(count(&[nop; 70]), 64);
             assert_eq!(count(&[nop; 3]), 3);
             for end in [0x63, 0x6f, 0x67, 0x73, 0x100f, 0xffff_ffff] {

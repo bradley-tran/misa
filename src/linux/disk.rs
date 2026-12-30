@@ -1,6 +1,6 @@
 //! The build seed is immutable. Test files are private and deleted by
 //! Windows on close, including if the hosting process terminates.
-use super::devices::DISK_BYTES;
+use crate::devices::DISK_BYTES;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},

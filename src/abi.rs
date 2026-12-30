@@ -41,7 +41,7 @@ pub struct Vectors {
     pub full_handler: u64,
     pub clear_shadow: u64,
     pub instruction: u64,
-    pub linux_dispatch: u64,
+    pub sbi_dispatch: u64,
     pub reuse_dispatch: u64,
     pub legacy_dispatch: u64,
     pub native_dispatch: u64,
@@ -325,7 +325,7 @@ pub const SYNC_MMIO: u8 = 0xea;
 pub const PLIC: u32 = 0x3000_0000;
 pub const PLIC_SIZE: u32 = 0x20_1000;
 pub const VIRTIO: u32 = 0x3040_0000;
-pub const SEIE: u32 = 1 << 9;
+pub const SEIE: u32 = 1 << Rv32Config::EXTERNAL_IRQ;
 pub const STIE: u32 = 1 << 5;
 pub const TM: u32 = 1 << 1;
 pub const RESULT_CALL: u32 = 0x4d49_5341;
@@ -340,6 +340,67 @@ pub enum Outcome {
     Break,
     Result(u32),
     Trap,
+}
+
+/// Physical platform installed by the host. Keep the partition ABI integer-only.
+/// The SBI board supplies BASE, TIME, DBCN, SRST and a supervisor clock.
+/// Its optional disk adds the PLIC and virtio-mmio windows together.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rv32Config {
+    pub ram_bytes: u32,
+    services: u32,
+}
+
+impl Default for Rv32Config {
+    fn default() -> Self {
+        Self {
+            ram_bytes: RAM_SIZE as u32,
+            services: 0,
+        }
+    }
+}
+
+pub enum Rv32Mmio {
+    Plic(u32),
+    Block(u32),
+}
+
+impl Rv32Config {
+    const SBI: u32 = 1;
+    const DISK: u32 = 2;
+    pub const TIMEBASE: u32 = 10_000_000;
+    pub const BLOCK_IRQ: u32 = 1;
+    pub const EXTERNAL_IRQ: u32 = 9;
+
+    pub fn sbi(ram_bytes: u32, disk: bool) -> Self {
+        Self {
+            ram_bytes,
+            services: Self::SBI | if disk { Self::DISK } else { 0 },
+        }
+    }
+
+    pub fn has_sbi(self) -> bool {
+        self.services & Self::SBI != 0
+    }
+
+    pub fn has_disk(self) -> bool {
+        self.services & Self::DISK != 0
+    }
+
+    // Test the full Sv32 physical address before narrowing the register offset.
+    pub fn mmio(self, pa: usize) -> Option<Rv32Mmio> {
+        if !self.has_disk() || pa & 3 != 0 {
+            return None;
+        }
+        if (PLIC as usize..(PLIC + PLIC_SIZE) as usize).contains(&pa) {
+            Some(Rv32Mmio::Plic(pa as u32 - PLIC))
+        } else if (VIRTIO as usize..VIRTIO as usize + PAGE).contains(&pa) {
+            Some(Rv32Mmio::Block(pa as u32 - VIRTIO))
+        } else {
+            None
+        }
+    }
 }
 
 #[repr(C)]
@@ -363,8 +424,7 @@ pub struct Cpu {
     pub tlb_mask: u32,
     pub full_shadow: u32,
     pub blocks_left: u32,
-    // A zero size selects the original fixed-size machine without SBI.
-    pub linux_ram: u32,
+    pub config: Rv32Config,
     pub host_event: u32,
     pub sie: u32,
     pub scounteren: u32,
@@ -374,7 +434,6 @@ pub struct Cpu {
     pub timer_interrupts: u64,
     pub external_interrupts: u64,
     pub external_pending: u32,
-    pub devices: u32,
     pub mmio_pa: u32,
     pub mmio_word: u32,
     pub sv32_fetch: u32,
@@ -383,11 +442,7 @@ pub struct Cpu {
 
 impl Cpu {
     pub fn ram_bytes(&self) -> usize {
-        if self.linux_ram == 0 {
-            RAM_SIZE
-        } else {
-            self.linux_ram as usize
-        }
+        self.config.ram_bytes as usize
     }
 
     pub fn sip(&self) -> u32 {

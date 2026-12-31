@@ -1,4 +1,4 @@
-//! RV64IM to x64. RAX and RCX hold operands, RDX and R8 are scratch.
+//! RV64IMA to x64. RAX and RCX hold operands, RDX and R8 are scratch.
 //! A faulting operation publishes its exact PC before any memory access.
 use super::*;
 use crate::execution::{
@@ -225,6 +225,7 @@ impl Block<'_> {
             0x23 if f <= 3 => {
                 self.address(rs1, s);
                 self.memory(true, f, rs2);
+                self.code.put32(offset_of!(Context, reservation), 0);
             }
             0x13 | 0x33 | 0x1b | 0x3b => {
                 let narrow = op & 8 != 0;
@@ -248,6 +249,16 @@ impl Block<'_> {
                 self.write(rd);
             }
             0x0f if f == 0 => {} // one hart and ordinary RAM
+            _ if op == 0x2f || (op == 0x0f && f == 1) => {
+                self.key(self.pc);
+                self.plan.instruction_at(
+                    &mut self.code,
+                    word,
+                    crate::whp::vectors().rv64_instruction,
+                    TRAP,
+                );
+                return Some(true);
+            }
             0x73 if word == 0x73 => {
                 self.key(self.pc);
                 self.code.stop(RESULT);

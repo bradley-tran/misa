@@ -8,6 +8,7 @@ pub(super) struct Reference {
     pub pc: u64,
     pub ram: Vec<u64>,
     pub word: Option<u32>,
+    pub reservation: Option<(usize, usize)>, // byte address and size
 }
 
 fn extend(v: u64, bits: u32) -> u64 {
@@ -40,6 +41,7 @@ impl Reference {
             pc: image.entry,
             ram: image.ram.clone(),
             word: None,
+            reservation: None,
         }
     }
 
@@ -90,12 +92,58 @@ impl Reference {
 
     fn read(&mut self, va: u64, width: usize, permission: u64) -> Result<u64, Stop> {
         let at = self.physical(va, width, permission)?;
+        Ok(self.read_at(at, width))
+    }
+
+    fn read_at(&self, at: usize, width: usize) -> u64 {
         let mut bytes = [0; 8];
         bytes[..width].copy_from_slice(&object::pod::bytes_of_slice(&self.ram)[at..at + width]);
-        Ok(u64::from_le_bytes(bytes))
+        u64::from_le_bytes(bytes)
+    }
+
+    fn atomic(&mut self, w: u64, va: u64, b: u64, width: usize) -> Result<u64, Stop> {
+        let op = w >> 27;
+        let bits = width as u32 * 8;
+        if op == 2 && w & 0x01f0_0000 == 0 {
+            let pa = self.physical(va, width, 2)?;
+            self.reservation = Some((pa, width));
+            return Ok(extend(self.read_at(pa, width), bits));
+        }
+        // Sign extension preserves the unsigned ordering of the two
+        // operands as well. Only the low 'width' bytes are written back.
+        let update: fn(u64, u64) -> u64 = match op {
+            0 => u64::wrapping_add,
+            1 | 3 => |_, b| b,
+            4 => |a, b| a ^ b,
+            8 => |a, b| a | b,
+            12 => |a, b| a & b,
+            16 => |a, b| if (a as i64) < (b as i64) { a } else { b },
+            20 => |a, b| if (a as i64) > (b as i64) { a } else { b },
+            24 => u64::min,
+            28 => u64::max,
+            _ => return Err(Trap(2, w)),
+        };
+        let pa = self.physical(va, width, 4)?;
+        let previous = self.reservation.take();
+        if op == 3 && previous != Some((pa, width)) {
+            return Ok(1);
+        }
+        let a = extend(self.read_at(pa, width), bits);
+        let new = update(a, extend(b, bits));
+        object::pod::bytes_of_slice_mut(&mut self.ram)[pa..pa + width]
+            .copy_from_slice(&new.to_le_bytes()[..width]);
+        Ok(if op == 3 { 0 } else { a })
     }
 
     pub fn step(&mut self) -> Result<(), Stop> {
+        let result = self.execute();
+        if matches!(result, Err(Trap(..))) {
+            self.reservation = None;
+        }
+        result
+    }
+
+    fn execute(&mut self) -> Result<(), Stop> {
         self.word = None;
         let pc = self.pc;
         let w = self.read(pc, 4, 8)?;
@@ -156,8 +204,10 @@ impl Reference {
                 let at = self.physical(a.wrapping_add(offset), width, 4)?;
                 object::pod::bytes_of_slice_mut(&mut self.ram)[at..at + width]
                     .copy_from_slice(&b.to_le_bytes()[..width]);
+                self.reservation = None;
                 None
             }
+            0x2f if f == 2 || f == 3 => Some(self.atomic(w, a, b, 1 << f)?),
             0x13 => Some(match f {
                 0 => a.wrapping_add(imm),
                 1 if w >> 26 == 0 => a << (imm & 63),
@@ -200,7 +250,7 @@ impl Reference {
                 };
                 Some(value as i32 as u64)
             }
-            0x0f if f == 0 => None,
+            0x0f if f <= 1 => None, // every step already fetches from RAM
             0x73 if w == 0x73 && self.x[17] == 0x4d49_5341 => return Err(Done(self.x[10])),
             0x73 if w == 0x73 => return Err(Trap(9, 0)),
             0x73 if w == 0x0010_0073 => return Err(Trap(3, pc)),

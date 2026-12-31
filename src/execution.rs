@@ -115,12 +115,23 @@ impl Plan {
     }
 
     pub fn instruction(&self, code: &mut Code, word: u32) {
+        self.instruction_at(
+            code,
+            word,
+            self.runtime.as_ref().unwrap().instruction,
+            RESULT,
+        );
+    }
+
+    // The helper commits the next key on success. A nonzero return asks
+    // the leave stub to report the guest-specific terminal condition.
+    pub fn instruction_at(&self, code: &mut Code, word: u32, address: u64, stop: u8) {
         code.emit(&[0xb9]); // mov ecx,word
         code.imm(word);
-        self.helper(code, self.runtime.as_ref().unwrap().instruction);
+        self.helper(code, address);
         code.emit(&[0x85, 0xc0]);
         let resume = code.jcc(4);
-        code.stop(RESULT);
+        code.stop(stop);
         code.patch(resume);
         code.dispatch();
     }

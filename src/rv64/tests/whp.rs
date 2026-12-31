@@ -3,6 +3,8 @@ use super::*;
 use crate::machine::WHP;
 use Stop::{Result as Done, Trap};
 
+mod atomics;
+
 const END: u32 = 0x0010_0073; // EBREAK
 const DATA_VA: u64 = (HIGH + STATE) as u64;
 
@@ -27,6 +29,14 @@ fn image(pc: u64, code: &[u32], pages: &[(u64, u64, &[u8])]) -> Image {
 fn compare(m: &mut Machine, r: &Reference, backend: Backend) {
     let ctx = m.ctx();
     assert_eq!(ctx.exec.key, r.pc, "{backend:?} PC after {:?}", r.word);
+    assert_eq!(
+        ctx.reservation,
+        r.reservation
+            .map_or(0, |(pa, width)| pa as u32 | width.ilog2()),
+        "{backend:?} reservation at PC {:#x}, word {:x?}",
+        r.pc,
+        r.word
+    );
     assert_eq!(
         ctx.x, r.x,
         "{backend:?} registers at PC {:#x}, word {:x?}",
@@ -280,7 +290,7 @@ fn faults_do_not_alias_cached_or_partition_memory() {
 fn terminal_exceptions_and_unsupported_encodings() {
     let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
     for word in [
-        0x100f,
+        0x200f,
         0x2f,
         0x13_0053,
         0x3000_1073,

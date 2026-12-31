@@ -1,10 +1,33 @@
-//! RV64 data refills run on the VP. The host performs fetch walks only.
+//! RV64 data refills, atomics and instruction fences run on the VP.
 use crate::{
     abi::*,
     stop,
     sv39::{self, Access, Context, Mapping, WINDOW},
 };
 use core::arch::asm;
+
+#[path = "../rv64/atomic.rs"]
+mod atomic;
+
+#[unsafe(no_mangle)]
+extern "C" fn rv64_instruction(word: u32) -> u32 {
+    // SAFETY: the running VP owns the context and disjoint guest RAM.
+    let ctx = unsafe { &mut *((HIGH + STATE) as *mut Context) };
+    if word & 0x7f == 0x2f {
+        let ram =
+            unsafe { core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u64, RAM_SIZE / 8) };
+        if let Err((cause, value)) = atomic::execute(ctx, ram, word) {
+            ctx.exec.fault_kind = cause;
+            ctx.stval = value;
+            return 1;
+        }
+    } else {
+        // FENCE.I ends the block. Only instruction entry points are stale.
+        crate::invalidate_mappings(true, false, ctx.exec.tlb_mask, false);
+    }
+    ctx.exec.key = ctx.exec.key.wrapping_add(4);
+    0
+}
 
 fn resolve(ctx: &mut Context, va: u64, store: bool, shadow: bool) -> Option<Mapping> {
     if shadow != (ctx.exec.tlb_mask == 0) {

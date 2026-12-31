@@ -3,10 +3,123 @@ use reference::Reference;
 use sv39::{Access::*, WINDOW, walk};
 
 const ELF: &[u8] = include_bytes!("../../tests/fixtures/rv64-checksum.elf");
+const ATOMICS: &[u8] = include_bytes!("../../tests/fixtures/rv64-atomics.elf");
+const ATOMIC_RESULT: u64 = 0x0000_0001_8000_002a;
 const ENTRY: u64 = 0x1_0001_0000;
 const HIGH_HALF: u64 = 0xffff_ffc0_0000_0000;
 const CHECKSUM: u64 = 0x7bde_f7bd_ef7b_deef;
 const DATA: usize = 64 + 56;
+
+fn amo(op: u32, f: u32, rd: u32, base: u32, src: u32) -> u32 {
+    op << 27 | src << 20 | base << 15 | f << 12 | rd << 7 | 0x2f
+}
+
+fn leaf(ram: &[u64], va: u64) -> usize {
+    let mut table = 0;
+    for shift in [30, 21] {
+        table = (ram[table + (va as usize >> shift & 511)] >> 10) as usize * 512;
+    }
+    table + (va as usize >> 12 & 511)
+}
+
+#[test]
+fn atomic_image_and_interpreter() {
+    let image = Image::load(ATOMICS).unwrap();
+    assert_eq!(image.entry, ENTRY);
+    let mut r = Reference::new(&image);
+    let mut operations = BTreeSet::new();
+    let mut fences = 0;
+    for _ in 0..128 {
+        let stop = r.step().err();
+        let w = r.word.unwrap();
+        if w & 127 == 0x2f {
+            operations.insert((w >> 27, w >> 12 & 7));
+        } else if w == 0x100f {
+            fences += 1;
+        }
+        if let Some(stop) = stop {
+            assert_eq!(stop, Stop::Result(ATOMIC_RESULT));
+            // AMOADD.W, LR.D and SC.D must actually execute.
+            assert_eq!(operations, BTreeSet::from([(0, 2), (2, 3), (3, 3)]));
+            assert_eq!(fences, 1);
+            return;
+        }
+    }
+    panic!("atomic fixture failed to terminate");
+}
+
+#[test]
+fn atomic_permissions_and_dirty_bits() {
+    let mut b = Builder::default();
+    b.segment(HIGH_HALF, 8, R | W, &[42]).unwrap();
+    b.segment(ENTRY, 8, R, &[]).unwrap();
+    let mut ram = b.finish(ENTRY).ram;
+    let mut c = sv39::Context::default();
+    let slot = leaf(&ram, HIGH_HALF);
+    let at = (ram[slot] >> 10) as usize * 512;
+    c.x[3] = HIGH_HALF;
+    c.x[4] = u64::MAX;
+    let lr = amo(2, 3, 0, 3, 0);
+    let sc = amo(3, 3, 5, 3, 4);
+    atomic::execute(&mut c, &mut ram, lr).unwrap();
+    assert_ne!(c.reservation, 0);
+    assert_eq!(ram[slot] & 0xc0, 0x40);
+    // A mismatched SC.W dirties the translation and consumes LR.D.
+    atomic::execute(&mut c, &mut ram, amo(3, 2, 5, 3, 4)).unwrap();
+    assert_eq!((c.x[5], c.reservation, ram[at]), (1, 0, 42));
+    assert_eq!(ram[slot] & 0xc0, 0xc0);
+    atomic::execute(&mut c, &mut ram, sc).unwrap();
+    assert_eq!((c.x[5], ram[at]), (1, 42));
+    c.x[3] = ENTRY;
+    let ro = leaf(&ram, ENTRY);
+    for word in [sc, amo(0, 2, 5, 3, 4)] {
+        assert_eq!(atomic::execute(&mut c, &mut ram, word), Err((15, ENTRY)));
+        assert_eq!(ram[ro] & 0xc0, 0);
+        assert_eq!(c.x[5], 1);
+    }
+
+    // A valid leaf pointing past RAM raises an access fault before A/D updates.
+    ram[ro] = V | R | W | (1 << 40);
+    for (word, cause) in [(lr, 5), (sc, 7), (amo(1, 2, 5, 3, 4), 7)] {
+        assert_eq!(atomic::execute(&mut c, &mut ram, word), Err((cause, ENTRY)));
+        assert_eq!(ram[ro] & 0xc0, 0);
+        assert_eq!(c.x[5], 1);
+    }
+}
+
+#[test]
+fn amo_results_with_signed_and_unsigned_operands() {
+    let mut b = Builder::default();
+    b.segment(0, 8, R | W, &[]).unwrap();
+    let mut ram = b.finish(0).ram;
+    let at = walk(&mut ram, 0, Load).unwrap().pa / 8;
+    let mut c = sv39::Context::default();
+    // In either width, the old value has its sign bit set and the
+    // source is positive. Give the two operands one common low bit.
+    for (f, sign) in [(2, 1u64 << 31), (3, 1 << 63)] {
+        let a = sign | 3;
+        c.x[4] = 5;
+        for (op, expected) in [
+            (0, sign | 8),
+            (1, 5),
+            (4, sign | 6),
+            (8, sign | 7),
+            (12, 1),
+            (16, a),
+            (20, 5),
+            (24, 5),
+            (28, a),
+        ] {
+            for order in 0..4 {
+                ram[at] = a;
+                let word = amo(op, f, 5, 0, 4) | order << 25;
+                atomic::execute(&mut c, &mut ram, word).unwrap();
+                assert_eq!(ram[at], expected, "word {word:#x}");
+                assert_eq!(c.x[5], if f == 2 { a as i32 as u64 } else { a });
+            }
+        }
+    }
+}
 
 #[test]
 fn checksum_image_and_interpreter() {

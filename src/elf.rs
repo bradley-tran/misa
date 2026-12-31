@@ -49,7 +49,7 @@ pub(crate) fn rv64_header(bytes: &[u8]) -> Result<&FileHeader64<LE>, String> {
     let h = header::<FileHeader64<LE>>(bytes)?;
     if h.e_machine(LE) != EM_RISCV || h.e_flags(LE) != 0 {
         return Err(
-            "expected a little-endian RV64IM static executable (ELF64, LP64, zero flags)".into(),
+            "expected a little-endian RV64IMA static executable (ELF64, LP64, zero flags)".into(),
         );
     }
     Ok(h)

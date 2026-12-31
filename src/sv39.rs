@@ -20,6 +20,8 @@ pub struct Context {
     // The shared prefix's fault_va is only 32 bits. fault_kind holds scause.
     pub stval: u64,
     pub shadow_pages: usize,
+    // Aligned PA with the LR width (funct3 = 2 or 3) in bits 1:0. Zero is invalid.
+    pub reservation: u32,
 }
 
 const _: () = assert!(size_of::<Context>() <= PAGE);

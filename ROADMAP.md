@@ -1,6 +1,6 @@
 # Misa roadmap
 
-The [next milestones](#planned-milestones) extend RV64IM to RV64GC,
+The [next milestones](#planned-milestones) extend RV64IMA to RV64GC,
 measure sparse Sv39 paging on Windows Hypervisor Platform (WHP) and
 bring up non-Linux guests on a shared RISC-V machine.
 The [RV32 SBI machine](README.md#rv32-sbi-machine) runs Linux and a
@@ -12,8 +12,9 @@ from separate writable ext2 disks. Both support guest reboot and a
 disposable RAM-only BusyBox shell.
 It runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
 and [ARM supervisors](README.md#arm-supervisor-guest-contract).
-The [RV64IM runner](README.md#run-an-rv64-program) runs static ELF64
-programs with fixed Sv39 mappings on all four RISC-V backends.
+The [RV64IMA runner](README.md#run-an-rv64-program) runs static ELF64
+programs with fixed Sv39 mappings, word and doubleword atomics and
+`FENCE.I` on all four RISC-V backends.
 The [v0.8.4 results](benchmarks/v0.8.4/report.md) compare retaining
 ARM shadow address spaces with and without 2 MiB pages.
 The [v0.8.3 comparison](benchmarks/v0.8.3/report.md) measures capture and
@@ -550,6 +551,30 @@ the three demos, both Linux smoke suites and both cross-process
 checkpoint checks passed. The quick benchmarks verified 450 RV32 trials,
 300 ARM register trials and 564 profile-guided trials.
 
+## v0.9.1 — Run freestanding RV64IMA programs (complete)
+
+Run `cargo run --locked --release -- run tests/fixtures/rv64-atomics.elf --backend all`.
+The [Rust example](tests/fixtures/rv64-atomics.rs) uses `AtomicU32::fetch_add`,
+checks both outcomes of `AtomicU64::compare_exchange` and executes `FENCE.I`.
+Shadow, TLB64, TLB256 and TLB1024 each returned `0x000000018000002a` in
+12 blocks with 12 translations, 13 WHP returns and no code cache evictions.
+Two rebuilds with Rust 1.100.1 reproduced both RV64 ELFs byte for byte.
+
+The [atomic helper](src/rv64/atomic.rs) executes LR/SC and all nine AMOs
+at both widths inside WHP. The [differential tests](src/rv64/tests/whp/atomics.rs)
+checked registers, reservations, traps and all 4 MiB of RAM against the
+interpreter. A write through a test alias patched the next cached block.
+After `FENCE.I` the new instruction ran and the data mapping stayed warm.
+
+The original checksum still returned `0x7bdef7bdef7bdeef` in 259 blocks
+with five translations and six WHP returns on each backend. Clearing the
+reservation after stores added 44 bytes of generated code to that example.
+
+All 265 release tests including WHP passed. All thirteen ELF examples,
+the three demos, both Linux smoke suites and both cross-process checkpoint
+checks passed. The quick benchmarks verified 450 RV32 trials, 300 ARM
+register trials and 564 profile-guided trials.
+
 ## Planned milestones
 
 Keep the RV32 and ARM Linux workloads as regression tests.
@@ -560,9 +585,9 @@ results that leave the defaults unchanged.
 
 ### v0.9.x — RV64GC and sparse Sv39 shadow paging
 
-Extend RV64IM with atomics, compressed instructions, floating point,
-CSRs and instruction-cache maintenance. Add supervisor execution with
-guest-managed page tables, traps, user mode and address-space switches.
+Extend RV64IMA with compressed instructions, floating point and CSRs.
+Add supervisor execution with guest-managed page tables, traps, user
+mode and address-space switches.
 Compare sparse shadow paging with software TLBs on user and kernel
 addresses, large pages and address-space switches. Retain RV32 and ARM
 as regression targets.

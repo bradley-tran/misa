@@ -15,6 +15,7 @@ fn main() {
         "src/runtime.rs",
         "src/runtime/arm.rs",
         "src/runtime/rv64.rs",
+        "src/rv64/atomic.rs",
         "src/sv39.rs",
         "src/arm_system.rs",
         "src/arm_system/mmu.rs",

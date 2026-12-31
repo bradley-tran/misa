@@ -62,20 +62,24 @@ impl Machine {
             let port = self.vm.run()?;
             let ctx = self.ctx();
             let pc = ctx.exec.key;
-            match port {
+            let stop = match port {
                 TRANSLATE => {
-                    if let Some(stop) = self.translate(pc, limit)? {
-                        return Ok(stop);
-                    }
+                    let Some(stop) = self.translate(pc, limit)? else {
+                        continue;
+                    };
+                    stop
                 }
-                RESULT if ctx.x[17] == u64::from(RESULT_CALL) => {
-                    return Ok(Stop::Result(ctx.x[10]));
-                }
-                RESULT => return Ok(Stop::Trap(9, 0)),
-                TRAP => return Ok(Stop::Trap(ctx.exec.fault_kind, ctx.stval)),
-                BUDGET => return Ok(Stop::Budget),
+                RESULT if ctx.x[17] == u64::from(RESULT_CALL) => Stop::Result(ctx.x[10]),
+                RESULT => Stop::Trap(9, 0),
+                TRAP => Stop::Trap(ctx.exec.fault_kind, ctx.stval),
+                BUDGET => Stop::Budget,
                 _ => return Err(format!("unexpected RV64 exit {port:#x} at PC {pc:#018x}")),
+            };
+            // Fetch faults, runtime faults and JIT traps all terminate here.
+            if matches!(stop, Stop::Trap(..)) {
+                self.ctx().reservation = 0;
             }
+            return Ok(stop);
         }
     }
 }
@@ -89,7 +93,7 @@ pub fn run(bytes: &[u8], backends: &[Backend]) -> Result<(), String> {
         let ctx = m.ctx();
         let pc = ctx.exec.key;
         let blocks = BLOCK_LIMIT - ctx.exec.left;
-        let state = (stop, pc, ctx.x);
+        let state = (stop, pc, ctx.x, ctx.reservation);
         let ram = m.vm.ram();
         if let Some((expected, ref previous)) = first {
             if state != expected {

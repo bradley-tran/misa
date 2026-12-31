@@ -31,7 +31,7 @@ vectors:
     .quad mapped_fault, mapped_refill
     .quad arm_dispatch, arm_fault, arm_refill, arm_trap, arm_instruction
     .quad arm_linux_dispatch, arm_reuse_dispatch, arm_disk_dispatch
-    .quad rv64_fault, rv64_refill
+    .quad rv64_fault, rv64_refill, rv64_instruction
 trap:
     // Reached from the JIT, a redirected #PF, or a host fetch failure.
     // A data miss can instead request host MMIO. In both cases unwind

@@ -207,7 +207,13 @@ impl Plan {
             return;
         }
 
-        code.emit(&[0x89, 0xca, 0xc1, 0xea, 12, 0x89, 0xd0, 0x25]); // edx = vpn, eax = index
+        code.emit(&[0x89, 0xca, 0xc1, 0xea, 12]); // edx = vpn
+        self.tlb_address(code, backend, store);
+    }
+
+    // RCX retains the full guest address. EDX holds the validated VPN.
+    pub fn tlb_address(&self, code: &mut Code, backend: Backend, store: bool) {
+        code.emit(&[0x89, 0xd0, 0x25]); // eax = index
         code.imm(backend.entries() as u32 - 1);
         code.emit(&[0xc1, 0xe0, 4, 0x48, 0x01, 0xd8]); // rax = rbx + index * 16
         let tag = if store {
@@ -250,7 +256,7 @@ impl Plan {
 pub struct Code(Vec<u8>);
 
 impl Code {
-    // EAX was written with a 32-bit target, zero-extending the full key.
+    // RAX holds the complete key (zero-extended for 32-bit targets).
     pub fn key_from_ax(&mut self) {
         self.emit(&[0x49, 0x89, 0x47, offset_of!(Execution, key) as u8]);
     }
@@ -357,6 +363,13 @@ pub struct FlatVm {
     pub code_bytes: usize,
 }
 
+#[derive(Clone, Copy)]
+enum Memory<'a> {
+    Default,
+    Mapped(&'a [u8; FLAT_PAGES]),
+    Sv39,
+}
+
 impl FlatVm {
     pub(crate) fn partition_mut(&mut self) -> &mut Vm {
         &mut self.vm
@@ -371,7 +384,7 @@ impl FlatVm {
             backend,
             plan,
             blocks,
-            None,
+            Memory::Default,
             RAM_SIZE,
             CacheMode::Classic,
             None,
@@ -386,7 +399,15 @@ impl FlatVm {
         retained: Option<Retained>,
     ) -> Result<Self, String> {
         assert!(plan.managed());
-        Self::start(backend, plan, &[], None, ram_bytes, cache, retained)
+        Self::start(
+            backend,
+            plan,
+            &[],
+            Memory::Default,
+            ram_bytes,
+            cache,
+            retained,
+        )
     }
 
     pub(crate) fn freeze(self) -> Result<Retained, String> {
@@ -408,7 +429,20 @@ impl FlatVm {
             backend,
             plan,
             &[],
-            Some(permissions),
+            Memory::Mapped(permissions),
+            RAM_SIZE,
+            CacheMode::Classic,
+            None,
+        )
+    }
+
+    pub fn sv39(backend: Backend, plan: &Plan) -> Result<Self, String> {
+        assert!(!plan.legacy && !plan.managed());
+        Self::start(
+            backend,
+            plan,
+            &[],
+            Memory::Sv39,
             RAM_SIZE,
             CacheMode::Classic,
             None,
@@ -419,7 +453,7 @@ impl FlatVm {
         backend: Backend,
         plan: &Plan,
         blocks: &[(u64, Code)],
-        permissions: Option<&[u8; FLAT_PAGES]>,
+        memory: Memory<'_>,
         ram_bytes: usize,
         cache: CacheMode,
         retained: Option<Retained>,
@@ -437,9 +471,11 @@ impl FlatVm {
         let mut vm = Vm::with_frozen(ram_bytes, cache, frozen)?;
         let v = whp::vectors();
         let (dispatch, handler, refill) = if let Some(runtime) = &plan.runtime {
-            assert!(permissions.is_none());
+            assert!(matches!(memory, Memory::Default));
             (runtime.dispatch, runtime.handler, runtime.refill)
-        } else if let Some(perms) = permissions {
+        } else if matches!(memory, Memory::Sv39) {
+            (v.native_dispatch, v.rv64_fault, v.rv64_refill)
+        } else if let Memory::Mapped(perms) = memory {
             vm.memory()[FLAT_PERMS..FLAT_PERMS + FLAT_PAGES].copy_from_slice(perms);
             (v.native_dispatch, v.mapped_fault, v.mapped_refill)
         } else if plan.legacy {
@@ -447,7 +483,11 @@ impl FlatVm {
         } else {
             (v.native_dispatch, v.native_fault, v.flat_refill)
         };
-        vm.install_x64(handler);
+        if matches!(memory, Memory::Sv39) {
+            vm.install_sv39(handler);
+        } else {
+            vm.install_x64(handler);
+        }
         let mem = vm.memory();
         let (enter, leave) = plan.stubs();
         let mut next = CODE_CACHE;

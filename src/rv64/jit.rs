@@ -1,0 +1,345 @@
+//! RV64IM to x64. RAX and RCX hold operands, RDX and R8 are scratch.
+//! A faulting operation publishes its exact PC before any memory access.
+use super::*;
+use crate::execution::{
+    Code, Field, Plan,
+    Scratch::{Ax, Cx},
+    Width,
+};
+use std::mem::offset_of;
+use sv39::Context;
+
+fn field(offset: usize) -> Field {
+    Field {
+        offset,
+        width: Width::W64,
+    }
+}
+
+fn x(index: u32) -> Field {
+    field(offset_of!(Context, x) + index as usize * 8)
+}
+
+struct Block<'a> {
+    code: Code,
+    plan: &'a Plan,
+    backend: Backend,
+    pc: u64,
+}
+
+pub(super) fn block(words: &[[u8; 4]], pc: u64, plan: &Plan, backend: Backend) -> Code {
+    let mut b = Block {
+        code: Code::default(),
+        plan,
+        backend,
+        pc,
+    };
+    for &bytes in words {
+        let word = u32::from_le_bytes(bytes);
+        match b.instruction(word) {
+            Some(true) => return b.code,
+            Some(false) => b.pc = b.pc.wrapping_add(4),
+            None => {
+                b.trap(2, u64::from(word));
+                return b.code;
+            }
+        }
+    }
+    b.key(b.pc);
+    b.code.dispatch();
+    b.code
+}
+
+impl Block<'_> {
+    fn constant(&mut self, value: u64) {
+        self.code.emit(&[0x48, 0xb8]); // movabs rax, value
+        self.code.emit(&value.to_le_bytes());
+    }
+
+    fn key(&mut self, pc: u64) {
+        self.constant(pc);
+        self.code.key_from_ax();
+    }
+
+    fn write(&mut self, rd: u32) {
+        if rd != 0 {
+            self.plan.write(&mut self.code, x(rd), Ax);
+        }
+    }
+
+    fn trap(&mut self, cause: u32, value: u64) {
+        self.key(self.pc);
+        self.constant(value);
+        self.plan
+            .write(&mut self.code, field(offset_of!(Context, stval)), Ax);
+        self.code.put32(offset_of!(Execution, fault_kind), cause);
+        self.code.stop(TRAP);
+    }
+
+    // A failed check leaves the original VA in RCX, even if the low bits
+    // would otherwise hit a valid cached mapping.
+    fn check(&mut self, cause: u32) {
+        let ok = self.code.jcc(4); // je
+        self.plan
+            .write(&mut self.code, field(offset_of!(Context, stval)), Cx);
+        self.code.put32(offset_of!(Execution, fault_kind), cause);
+        self.code.stop(TRAP);
+        self.code.patch(ok);
+    }
+
+    fn address(&mut self, rs1: u32, offset: i32) {
+        self.key(self.pc);
+        self.plan.read(&mut self.code, Cx, x(rs1));
+        if offset != 0 {
+            self.code.emit(&[0x48, 0x81, 0xc1]); // add rcx, sign-extended imm32
+            self.code.imm(offset as u32);
+        }
+    }
+
+    fn memory(&mut self, store: bool, f: u32, reg: u32) {
+        let width = 1 << (f & 3);
+        if width > 1 {
+            self.code.emit(&[0xf6, 0xc1, width - 1]); // test cl, mask
+            self.check(if store { 6 } else { 4 });
+        }
+        // Sign-extend bit 38, compare with the original, then extract the
+        // unique low 39 bits. A raw guest pointer is never dereferenced.
+        self.code.emit(&[
+            0x48, 0x89, 0xc8, 0x48, 0xc1, 0xe0, 25, 0x48, 0xc1, 0xf8, 25, 0x48, 0x39, 0xc8,
+        ]);
+        self.check(if store { 15 } else { 13 });
+        if self.backend.is_shadow() {
+            // shl rcx,25; shr rcx,25; bts rcx,39 (PML4[1])
+            self.code.emit(&[
+                0x48, 0xc1, 0xe1, 25, 0x48, 0xc1, 0xe9, 25, 0x48, 0x0f, 0xba, 0xe9, 39,
+            ]);
+        } else {
+            // mov rdx,rcx; shl rdx,25; shr rdx,37 (27-bit VPN)
+            self.code
+                .emit(&[0x48, 0x89, 0xca, 0x48, 0xc1, 0xe2, 25, 0x48, 0xc1, 0xea, 37]);
+            self.plan.tlb_address(&mut self.code, self.backend, store);
+        }
+        if store {
+            // A refill clobbers volatile registers. Read the source last.
+            self.plan.read(&mut self.code, Ax, x(reg));
+            self.code.emit(match f {
+                0 => &[0x88, 0x01],
+                1 => &[0x66, 0x89, 0x01],
+                2 => &[0x89, 0x01],
+                3 => &[0x48, 0x89, 0x01],
+                _ => unreachable!(),
+            });
+        } else {
+            self.code.emit(match f {
+                0 => &[0x48, 0x0f, 0xbe, 0x01],
+                1 => &[0x48, 0x0f, 0xbf, 0x01],
+                2 => &[0x48, 0x63, 0x01],
+                3 => &[0x48, 0x8b, 0x01],
+                4 => &[0x0f, 0xb6, 0x01],
+                5 => &[0x0f, 0xb7, 0x01],
+                6 => &[0x8b, 0x01],
+                _ => unreachable!(),
+            });
+            self.write(reg);
+        }
+    }
+
+    fn link(&mut self, rd: u32) {
+        if rd != 0 {
+            self.constant(self.pc.wrapping_add(4));
+            self.write(rd);
+        }
+    }
+
+    fn jump(&mut self, target: u64, rd: u32) {
+        if target & 3 != 0 {
+            self.trap(0, target);
+        } else {
+            self.link(rd);
+            self.key(target);
+            self.code.dispatch();
+        }
+    }
+
+    // Some(true) ends the block. None emits an illegal-instruction trap
+    // after any preceding instructions have executed.
+    fn instruction(&mut self, word: u32) -> Option<bool> {
+        let op = word & 127;
+        let f = word >> 12 & 7;
+        let rd = word >> 7 & 31;
+        let rs1 = word >> 15 & 31;
+        let rs2 = word >> 20 & 31;
+        let i = (word as i32) >> 20;
+        let s = (i & !31) | rd as i32;
+        match op {
+            0x37 | 0x17 => {
+                let upper = (word & !4095) as i32 as u64;
+                self.constant(if op == 0x17 {
+                    self.pc.wrapping_add(upper)
+                } else {
+                    upper
+                });
+                self.write(rd);
+            }
+            0x6f => {
+                let delta =
+                    (i & !0xfffff) | (word as i32 & 0xff000) | ((i & 1) << 11) | (i & 0x7fe);
+                self.jump(self.pc.wrapping_add_signed(delta.into()), rd);
+                return Some(true);
+            }
+            0x67 if f == 0 => {
+                self.address(rs1, i);
+                self.code.emit(&[0x48, 0x83, 0xe1, 0xfe, 0xf6, 0xc1, 2]); // clear bit 0, test bit 1
+                self.check(0);
+                self.link(rd);
+                self.code.emit(&[0x48, 0x89, 0xc8]); // mov rax,rcx
+                self.code.key_from_ax();
+                self.code.dispatch();
+                return Some(true);
+            }
+            0x63 => {
+                let cc = match f {
+                    0 => 4,
+                    1 => 5,
+                    4 => 12,
+                    5 => 13,
+                    6 => 2,
+                    7 => 3,
+                    _ => return None,
+                };
+                let delta = (s & !0x801) | ((s & 1) << 11);
+                self.plan.read(&mut self.code, Ax, x(rs1));
+                self.plan.read(&mut self.code, Cx, x(rs2));
+                self.code.emit(&[0x48, 0x39, 0xc8]);
+                let taken = self.code.jcc(cc);
+                self.key(self.pc.wrapping_add(4));
+                self.code.dispatch();
+                self.code.patch(taken);
+                self.jump(self.pc.wrapping_add_signed(delta.into()), 0);
+                return Some(true);
+            }
+            0x03 if f <= 6 => {
+                self.address(rs1, i);
+                self.memory(false, f, rd);
+            }
+            0x23 if f <= 3 => {
+                self.address(rs1, s);
+                self.memory(true, f, rs2);
+            }
+            0x13 | 0x33 | 0x1b | 0x3b => {
+                let narrow = op & 8 != 0;
+                let immediate = op & 32 == 0;
+                let high = word >> 25;
+                self.plan.read(&mut self.code, Ax, x(rs1));
+                if immediate {
+                    self.code.emit(&[0x48, 0xc7, 0xc1]); // mov rcx,sign-extended imm32
+                    self.code.imm(i as u32);
+                } else {
+                    self.plan.read(&mut self.code, Cx, x(rs2));
+                }
+                if !immediate && high == 1 {
+                    self.multiply_divide(f, narrow)?;
+                } else {
+                    self.alu(f, high, narrow, immediate)?;
+                }
+                if narrow {
+                    self.code.emit(&[0x48, 0x98]); // cdqe, including unsigned W operations
+                }
+                self.write(rd);
+            }
+            0x0f if f == 0 => {} // one hart and ordinary RAM
+            0x73 if word == 0x73 => {
+                self.key(self.pc);
+                self.code.stop(RESULT);
+                return Some(true);
+            }
+            0x73 if word == 0x0010_0073 => {
+                self.trap(3, self.pc);
+                return Some(true);
+            }
+            _ => return None,
+        }
+        Some(false)
+    }
+
+    fn alu(&mut self, f: u32, high: u32, narrow: bool, immediate: bool) -> Option<()> {
+        let high = if immediate && !matches!(f, 1 | 5) {
+            0
+        } else if immediate && !narrow {
+            high & !1 // shamt[5]
+        } else {
+            high
+        };
+        // Validate before emitting any REX prefix for an illegal encoding.
+        let bytes: &[u8] = match (f, high) {
+            (0, 0) => &[0x01, 0xc8],
+            (0, 32) if !immediate => &[0x29, 0xc8],
+            (1, 0) => &[0xd3, 0xe0],
+            (5, 0) => &[0xd3, 0xe8],
+            (5, 32) => &[0xd3, 0xf8],
+            (2, 0) if !narrow => &[0x39, 0xc8, 0x0f, 0x9c, 0xc0, 0x0f, 0xb6, 0xc0],
+            (3, 0) if !narrow => &[0x39, 0xc8, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0],
+            (4, 0) if !narrow => &[0x31, 0xc8],
+            (6, 0) if !narrow => &[0x09, 0xc8],
+            (7, 0) if !narrow => &[0x21, 0xc8],
+            _ => return None,
+        };
+        self.sized(narrow, bytes);
+        Some(())
+    }
+
+    fn sized(&mut self, narrow: bool, bytes: &[u8]) {
+        if !narrow {
+            self.code.emit(&[0x48]);
+        }
+        self.code.emit(bytes);
+    }
+
+    fn multiply_divide(&mut self, f: u32, narrow: bool) -> Option<()> {
+        match f {
+            0 => self.sized(narrow, &[0x0f, 0xaf, 0xc1]),
+            1 if !narrow => self.code.emit(&[0x48, 0xf7, 0xe9, 0x48, 0x89, 0xd0]),
+            2 if !narrow => {
+                // MULHSU: correct the unsigned high half by subtracting
+                // the multiplier when the multiplicand was negative.
+                self.code.emit(&[
+                    0x49, 0x89, 0xc0, 0x49, 0xc1, 0xf8, 63, 0x49, 0x21, 0xc8, 0x48, 0xf7, 0xe1,
+                    0x4c, 0x29, 0xc2, 0x48, 0x89, 0xd0,
+                ]);
+            }
+            3 if !narrow => self.code.emit(&[0x48, 0xf7, 0xe1, 0x48, 0x89, 0xd0]),
+            4..=7 => self.divide(f, narrow),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn divide(&mut self, f: u32, narrow: bool) {
+        // Divisor zero gives (-1, dividend). Handle signed -1 with NEG
+        // so MIN / -1 cannot raise an x64 divide exception.
+        self.sized(narrow, &[0x85, 0xc9]);
+        let nonzero = self.code.jcc(5);
+        self.code
+            .emit(&[0x48, 0x89, 0xc2, 0x48, 0xc7, 0xc0, 255, 255, 255, 255]);
+        let done = self.code.jump();
+        self.code.patch(nonzero);
+        if f & 1 == 0 {
+            self.sized(narrow, &[0x83, 0xf9, 0xff]);
+            let normal = self.code.jcc(5);
+            self.sized(narrow, &[0xf7, 0xd8]);
+            self.code.emit(&[0x31, 0xd2]);
+            let skip = self.code.jump();
+            self.code.patch(normal);
+            self.sized(narrow, &[0x99]); // cdq / cqo
+            self.sized(narrow, &[0xf7, 0xf9]);
+            self.code.patch(skip);
+        } else {
+            self.code.emit(&[0x31, 0xd2]);
+            self.sized(narrow, &[0xf7, 0xf1]);
+        }
+        self.code.patch(done);
+        if f & 2 != 0 {
+            self.code.emit(&[0x48, 0x89, 0xd0]);
+        }
+    }
+}

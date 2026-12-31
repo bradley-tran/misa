@@ -8,7 +8,9 @@ mod linux;
 #[cfg(test)]
 mod reference;
 mod rv32;
+mod rv64;
 mod sv32;
+mod sv39;
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod arm;
@@ -32,6 +34,7 @@ fn run() -> Result<(), String> {
         "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa run <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa run-s <program.elf> [--machine rv32-sbi] [--backend shadow|tlb64|tlb256|tlb1024|all]
+           RV64IM ELF64 supports run only, with all four backends
            ARM ELF supports shadow, tlb256 or all for both commands
            --machine rv32-sbi requires an RV32 supervisor ELF
        misa linux <Image> [--shell|--timer|--smoke] [--ram-only] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
@@ -138,11 +141,20 @@ fn backends(name: &str) -> Result<&'static [abi::Backend], String> {
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 fn run_elf(path: &str, backends: &[abi::Backend], mode: ElfMode) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let arch = elf::architecture(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    if arch == elf::Arch::Rv64 {
+        if mode != ElfMode::Program {
+            return Err(format!(
+                "{path}: RV64 supervisor execution is unsupported, use run for freestanding RV64IM programs"
+            ));
+        }
+        return rv64::run(&bytes, backends).map_err(|e| format!("{path}: {e}"));
+    }
     if mode == ElfMode::Sbi {
         return rv32::supervisor::run(&bytes, backends).map_err(|e| format!("{path}: {e}"));
     }
     let supervisor = mode == ElfMode::Supervisor;
-    if elf::is_arm(&bytes).map_err(|e| format!("{path}: {e}"))? {
+    if arch == elf::Arch::Arm {
         return arm::run_elf(&bytes, backends, supervisor).map_err(|e| format!("{path}: {e}"));
     }
     let image = if supervisor {
@@ -203,6 +215,16 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(misa_host)]
+    #[test]
+    fn rv64_requires_freestanding_run() {
+        let path = "tests/fixtures/rv64-checksum.elf";
+        for mode in [ElfMode::Supervisor, ElfMode::Sbi] {
+            let err = run_elf(path, &abi::Backend::ALL, mode).unwrap_err();
+            assert!(err.contains("RV64 supervisor execution is unsupported"));
+        }
+    }
 
     #[test]
     fn run_s_machine_is_optional_and_unambiguous() {

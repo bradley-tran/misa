@@ -1,0 +1,8 @@
+$ErrorActionPreference = 'Stop'
+# Keep the distributed bare-metal target's LP64 ABI, disabling both
+# extensions and the component features that also enable them.
+rustc --edition=2024 --target riscv64imac-unknown-none-elf -C panic=abort -C opt-level=s `
+    -C target-feature=-c,-zca,-a,-zaamo,-zalrsc -C code-model=medium -C strip=symbols `
+    -C "link-arg=-T$PSScriptRoot/rv64-checksum.ld" -C link-arg=--no-relax `
+    "$PSScriptRoot/rv64-checksum.rs" -o "$PSScriptRoot/rv64-checksum.elf"
+if ($LASTEXITCODE -ne 0) { throw "Failed to build rv64-checksum.elf" }

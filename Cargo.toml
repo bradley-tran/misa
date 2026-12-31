@@ -1,9 +1,9 @@
 [package]
 name = "misa"
-version = "0.8.4"
+version = "0.9.0"
 edition = "2024"
 license-file = "LICENSE"
-description = "Experimental RV32 and ARMv5TE dynamic translation on Windows Hypervisor Platform"
+description = "Experimental RV32, RV64 and ARMv5TE dynamic translation on Windows Hypervisor Platform"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(misa_host)'] }

@@ -27,17 +27,21 @@ pub(crate) fn vectors() -> Vectors {
     }
 }
 
-fn install_x64(mem: &mut [u8], handler: u64, mapped: usize) {
+fn install_x64(mem: &mut [u8], handler: u64, mapped: usize, sv39: bool) {
     mem[RUNTIME..RUNTIME + IMAGE.len()].copy_from_slice(IMAGE);
 
-    // One PML4 entry. The first four PDPT entries cover 4 GiB of 4 KiB
-    // shadow pages. All leaves are absent until the first access.
+    // PML4[0] always owns the runtime direct map. RV64 data accesses
+    // use only PML4[1], whose private PDPT starts the sparse pool.
     put64(mem, 0x1000, 0x2003);
-    for i in 0..4 {
-        put64(mem, 0x2000 + 8 * i, (0x3000 + i * PAGE) as u64 | 3);
-    }
-    for i in 0..SHADOW_TABLES {
-        put64(mem, 0x3000 + 8 * i, (SHADOW + i * PAGE) as u64 | 3);
+    if sv39 {
+        put64(mem, 0x1008, SHADOW as u64 | 3);
+    } else {
+        for i in 0..4 {
+            put64(mem, 0x2000 + 8 * i, (0x3000 + i * PAGE) as u64 | 3);
+        }
+        for i in 0..SHADOW_TABLES {
+            put64(mem, 0x3000 + 8 * i, (SHADOW + i * PAGE) as u64 | 3);
+        }
     }
     // 2 MiB pages directly map partition RAM above the guest window.
     put64(mem, 0x2000 + 4 * 8, 0x7003);
@@ -237,7 +241,12 @@ impl Vm {
 
     pub fn install_x64(&mut self, handler: u64) {
         let mapped = self.local_base() + self.local.as_ref().map_or(0, |l| l.size);
-        install_x64(self.memory(), handler, mapped);
+        install_x64(self.memory(), handler, mapped, false);
+    }
+
+    pub fn install_sv39(&mut self, handler: u64) {
+        let mapped = self.main.size;
+        install_x64(self.memory(), handler, mapped, true);
     }
 
     pub fn code_cache(&self, cache: CacheMode, first_free: usize) -> CodeCache {

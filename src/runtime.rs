@@ -9,8 +9,12 @@ mod arm;
 #[allow(dead_code)]
 mod arm_system;
 mod guest;
+#[path = "runtime/rv64.rs"]
+mod rv64;
 #[allow(dead_code)]
 mod sv32;
+#[allow(dead_code)]
+mod sv39;
 
 use abi::*;
 use core::arch::{asm, global_asm};
@@ -27,6 +31,7 @@ vectors:
     .quad mapped_fault, mapped_refill
     .quad arm_dispatch, arm_fault, arm_refill, arm_trap, arm_instruction
     .quad arm_linux_dispatch, arm_reuse_dispatch, arm_disk_dispatch
+    .quad rv64_fault, rv64_refill
 trap:
     // Reached from the JIT, a redirected #PF, or a host fetch failure.
     // A data miss can instead request host MMIO. In both cases unwind
@@ -257,6 +262,8 @@ mapped_fault:
     handle_page_fault protected_fault, 1
 arm_fault:
     handle_page_fault arm_shadow, 1, 1
+rv64_fault:
+    handle_page_fault rv64_shadow, 1, 1
 "#,
     exec_key = const core::mem::offset_of!(Execution, key),
     exec_kind = const core::mem::offset_of!(Execution, fault_kind),

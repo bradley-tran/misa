@@ -14,6 +14,8 @@ fn main() {
     for file in [
         "src/runtime.rs",
         "src/runtime/arm.rs",
+        "src/runtime/rv64.rs",
+        "src/sv39.rs",
         "src/arm_system.rs",
         "src/arm_system/mmu.rs",
         "src/arm_system/shadow.rs",

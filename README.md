@@ -8,7 +8,8 @@ Misa boots [RV32 Linux](#boot-linux) and [ARM Linux](#boot-arm-linux)
 into persistent BusyBox shells with separate writable disks.
 You can [save a running shell](#save-and-resume-linux) and resume it in
 another process, including its open files, pending input and virtual clock.
-It also runs freestanding RV32IMA and [ARMv5TE](#run-an-arm-program) programs.
+It also runs freestanding RV32IMA, [RV64IM](#run-an-rv64-program) and
+[ARMv5TE](#run-an-arm-program) programs.
 ARM programs can mix ARM and Thumb functions and use ARMv5TE DSP arithmetic.
 `misa run` and [`misa run-s`](#run-a-supervisor-program) detect the architecture
 from the ELF header. Supervisor programs on [RV32](#supervisor-guest-contract)
@@ -19,7 +20,12 @@ virtual timer and reset services.
 
 Misa translates guest instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
-whether the x64 MMU can accelerate RISC-V Sv32 and ARMv5TE data accesses.
+whether the x64 MMU can accelerate RISC-V Sv32, Sv39 and ARMv5TE data accesses.
+
+The [RV64 runner](src/rv64/program.rs) loads static ELF64 programs into
+fixed Sv39 mappings. The included checksum runs above 4 GiB on shadow
+paging and all three software TLB sizes. Both canonical halves of the
+address space are available within a 4 MiB physical memory budget.
 
 ARM supervisor and Linux guests now [retain shadow mappings](#arm-address-translation-and-maintenance)
 across exceptions and address-space switches. With 2 MiB mappings for
@@ -770,6 +776,65 @@ across fresh partitions. Both RV32 ELF commands accept the same backend options.
   Other environment calls, breakpoints and faults stop the program, report
   the guest PC, `scause` and `stval`, and return a failing process status.
 
+## Run an RV64 program
+
+```powershell
+cargo run --locked --release -- run tests/fixtures/rv64-checksum.elf --backend all
+```
+
+Expect `result = 0x7bdef7bdef7bdeef` on all four backends. The
+[Rust example](tests/fixtures/rv64-checksum.rs) starts at
+`0x0000000100010000`, saves a zero-initialized seed on the stack and
+calls a function on the next page. For each byte from 0 through 255 it
+rotates the 64-bit accumulator left five bits and adds the byte.
+
+Use `misa run program.elf` for shadow paging or select `--backend tlb64`,
+`tlb256`, `tlb1024` or `all`. The last option compares the outcome,
+full PC, integer registers and all guest RAM including page tables
+across independent partitions.
+
+### RV64 guest contract
+
+- Supply a static little-endian RISC-V ELF64 executable for RV64IM and
+  LP64 (`ET_EXEC`, zero ELF flags). Use four-byte instructions and a
+  word-aligned entry in executable file data. Dynamic loading, TLS,
+  runtime relocation and Linux system calls are unsupported.
+- The [loader](src/rv64.rs) maps each `PT_LOAD` at its virtual address
+  and zero-fills the bytes beyond the file data. Segments must occupy
+  disjoint 4 KiB pages with matching file and virtual page offsets.
+  Permissions are R, RW, X or RX. The low canonical half ends at
+  `0x0000003fffffffff` and the high half starts at `0xffffffc000000000`.
+- The image, three-level page tables and 64 KiB stack share 4 MiB of
+  RAM. The stack grows down from `sp = 0x0000003ffffff000` with one
+  unmapped guard page below it. All other integer registers start at zero.
+  The hart runs in S-mode with fixed mappings, SUM and MXR clear.
+- To finish, set `a0` to the unsigned 64-bit result, set
+  `a7 = 0x000000004d495341` and execute `ECALL`. Other environment
+  calls, breakpoints and faults report PC, `scause` and `stval` and fail
+  the command. Execution is limited to 100,000 blocks.
+- The [translator](src/rv64/jit.rs) supports RV64I and M, including
+  word operations and 64-bit multiply and divide. Misaligned accesses
+  trap. Atomic, compressed, floating-point, CSR, privileged and
+  `FENCE.I` instructions are unsupported. RV64 accepts only `run`.
+
+### RV64 address translation
+
+The host checks instruction fetches with the [Sv39 walker](src/sv39.rs)
+and translates up to 64 instructions within one page. The dispatcher
+compares the entire 64-bit PC on a cache hit. The partition uses the same
+walker for [data refills](src/runtime/rv64.rs). Only 4 KiB leaves are
+supported. The first permitted access sets the accessed bit. A store
+also sets the dirty bit before a writable translation can be cached.
+
+Generated code checks alignment and canonicality before using a data
+address. Shadow paging maps the low 39 bits into a separate 512 GiB
+x64 window at PML4 slot 1. The runtime and code cache stay in slot 0.
+Directories and non-executable data mappings use an 8 MiB pool on demand.
+If the pool fills, the handler checks each new access and retries it
+through the direct mapping of the resolved RAM address. Software TLBs
+use all 27 virtual page number bits, separate read and write tags, and a
+64-bit address bias.
+
 ## Run an ARM program
 
 ```powershell
@@ -1105,7 +1170,7 @@ suffix. CP15 operations, refills and exception delivery run inside WHP.
 
 ## Rebuild the examples
 
-All eleven ELFs are included for normal builds and tests.
+All twelve ELFs are included for normal builds and tests.
 The [RV32 build script](tests/fixtures/build.ps1) uses Rust's bundled
 assembler and linker. It enables M, A, Zicsr and Zifencei for both supervisor
 examples. To regenerate the three RV32 binaries with Rust 1.100.1, run
@@ -1114,6 +1179,16 @@ these commands from the repository root.
 ```powershell
 rustup target add riscv32i-unknown-none-elf
 .\tests\fixtures\build.ps1
+```
+
+To regenerate the [RV64 checksum](tests/fixtures/rv64-checksum.ld)
+with Rust 1.100.1, use the distributed IMAC target. The
+[build script](tests/fixtures/build-rv64.ps1) disables atomics,
+compressed instructions and linker relaxation.
+
+```powershell
+rustup target add riscv64imac-unknown-none-elf
+.\tests\fixtures\build-rv64.ps1
 ```
 
 To regenerate the ARM checksum, both interworking ELFs, the DSP example,
@@ -1357,7 +1432,8 @@ and `.\linux\checkpoint.ps1 -Arch arm`. Each script drives its own hidden
 Windows console with a fresh working directory under `target/misa-linux/`.
 
 `cargo test` runs host-side tests, including all three RV32 ELFs in an
-[independent Rust interpreter](src/reference.rs) with its own Sv32 walker
+[independent Rust interpreter](src/reference.rs) with its own Sv32 walker,
+the RV64 checksum in the [RV64 interpreter](src/rv64/reference.rs)
 and all eight ARM ELFs in the [ARM interpreter](src/arm/reference.rs).
 The release run with ignored tests also creates WHP partitions.
 [Differential tests](src/reference/whp.rs) compare the JIT with the
@@ -1372,6 +1448,12 @@ cache hits across remaps and fences, execute permission changes, patches
 to the final word of a block, MMIO and timer delivery. The [SBI supervisor
 tests](src/rv32/supervisor.rs) compare two successive boots on shadow
 and TLB256, including all RAM, console bytes and virtual time.
+
+The [RV64 differential tests](src/rv64/tests/whp.rs) compare single-step
+and cached execution with an [independent interpreter and Sv39 walker](src/rv64/reference.rs)
+on all four backends. They exercise both canonical halves, guest addresses
+equal to runtime addresses, noncanonical aliases of warm entries, dirty
+bit updates, sparse pool exhaustion, PC collisions and arithmetic limits.
 
 The [ARM differential tests](src/arm/program/tests.rs) cover shadow and
 TLB256 with memory-backed registers and with r0–r7 pinned. They compare

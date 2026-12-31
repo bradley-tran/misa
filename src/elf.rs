@@ -1,4 +1,4 @@
-//! Static ELF32 validation and loading for RV32 and ARM guests.
+//! Static ELF validation and loading for RISC-V and ARM guests.
 use crate::{
     abi::*,
     sv32::{MODE, R, V, W, X},
@@ -14,30 +14,55 @@ const SP: u32 = 0x8000_0000;
 const STACK: u32 = 64 << 10;
 const MASK: u32 = PAGE as u32 - 1;
 
-fn header(bytes: &[u8]) -> Result<&FileHeader32<LE>, String> {
-    let header = FileHeader32::<LE>::parse(bytes).map_err(|e| e.to_string())?;
+fn header<H: FileHeader<Endian = LE>>(bytes: &[u8]) -> Result<&H, String> {
+    let header = H::parse(bytes).map_err(|e| e.to_string())?;
     if !header.is_little_endian()
         || header.e_type(LE) != ET_EXEC
         || header.e_version(LE) != EV_CURRENT as u32
-        || header.e_ehsize(LE) as usize != size_of::<FileHeader32<LE>>()
+        || header.e_ehsize(LE) as usize != size_of::<H>()
     {
-        return Err("expected a static little-endian ELF32 executable".into());
+        return Err("expected a static little-endian ELF executable".into());
     }
     Ok(header)
 }
 
-pub fn is_arm(bytes: &[u8]) -> Result<bool, String> {
-    Ok(header(bytes)?.e_machine(LE) == EM_ARM)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    Rv32,
+    Arm,
+    Rv64,
 }
 
-fn load_segments<'a>(
-    header: &FileHeader32<LE>,
+pub fn architecture(bytes: &[u8]) -> Result<Arch, String> {
+    if bytes.get(4) == Some(&ELFCLASS64) {
+        rv64_header(bytes)?;
+        return Ok(Arch::Rv64);
+    }
+    match header::<FileHeader32<LE>>(bytes)?.e_machine(LE) {
+        EM_ARM => Ok(Arch::Arm),
+        EM_RISCV => Ok(Arch::Rv32),
+        _ => Err("expected an ARM or RISC-V executable".into()),
+    }
+}
+
+pub(crate) fn rv64_header(bytes: &[u8]) -> Result<&FileHeader64<LE>, String> {
+    let h = header::<FileHeader64<LE>>(bytes)?;
+    if h.e_machine(LE) != EM_RISCV || h.e_flags(LE) != 0 {
+        return Err(
+            "expected a little-endian RV64IM static executable (ELF64, LP64, zero flags)".into(),
+        );
+    }
+    Ok(h)
+}
+
+pub(crate) fn load_segments<'a, H: FileHeader<Endian = LE>>(
+    header: &H,
     bytes: &'a [u8],
     physical_limit: Option<u32>,
-    mut install: impl FnMut(u32, u32, u32, &'a [u8]) -> Result<(), String>,
+    mut install: impl FnMut(H::Word, H::Word, u32, &'a [u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     let supervisor = physical_limit.is_some();
-    let entry = header.e_entry(LE);
+    let entry: u64 = header.e_entry(LE).into();
     let thumb = header.e_machine(LE) == EM_ARM && entry & 1 != 0;
     let pc = if thumb { entry & !1 } else { entry };
     let width = if thumb { 2 } else { 4 };
@@ -57,13 +82,13 @@ fn load_segments<'a>(
             PT_LOAD => {}
             _ => continue,
         }
-        let va = ph.p_vaddr(LE);
-        let size = ph.p_memsz(LE);
-        let align = ph.p_align(LE);
-        let offset = ph.p_offset(LE);
-        if ph.p_filesz(LE) > size
+        let va: u64 = ph.p_vaddr(LE).into();
+        let size: u64 = ph.p_memsz(LE).into();
+        let align: u64 = ph.p_align(LE).into();
+        let offset: u64 = ph.p_offset(LE).into();
+        if ph.p_filesz(LE).into() > size
             || (align > 1 && (!align.is_power_of_two() || va % align != offset % align))
-            || (!supervisor && va & MASK != offset & MASK)
+            || (!supervisor && (va ^ offset) & u64::from(MASK) != 0)
         {
             return Err(format!("invalid segment size or alignment at {va:#010x}"));
         }
@@ -80,8 +105,8 @@ fn load_segments<'a>(
             return Err(format!("unsupported segment permissions at {va:#010x}"));
         }
         if let Some(limit) = physical_limit {
-            let end = va as u64 + size as u64;
-            if ph.p_paddr(LE) != va || end > u64::from(limit) {
+            let end = va.checked_add(size).ok_or("physical segment overflow")?;
+            if ph.p_paddr(LE).into() != va || end > u64::from(limit) {
                 return Err(format!(
                     "expected identity-linked segment inside RAM at {va:#010x}"
                 ));
@@ -90,14 +115,19 @@ fn load_segments<'a>(
             if ranges
                 .range(..end)
                 .next_back()
-                .is_some_and(|(_, &limit)| limit > va as u64)
+                .is_some_and(|(_, &limit)| limit > va)
             {
                 return Err(format!("overlapping physical segment at {va:#010x}"));
             }
-            ranges.insert(va as u64, end);
+            ranges.insert(va, end);
         }
-        install(va, size, flags, data)?;
-        if flags & PF_X != 0 && pc >= va && (pc - va) as u64 + width <= data.len() as u64 {
+        install(ph.p_vaddr(LE), ph.p_memsz(LE), flags, data)?;
+        if flags & PF_X != 0
+            && pc >= va
+            && (pc - va)
+                .checked_add(width)
+                .is_some_and(|end| end <= data.len() as u64)
+        {
             executable_entry = true;
         }
     }
@@ -108,7 +138,7 @@ fn load_segments<'a>(
 }
 
 fn rv32_header(bytes: &[u8]) -> Result<&FileHeader32<LE>, String> {
-    let header = header(bytes)?;
+    let header = header::<FileHeader32<LE>>(bytes)?;
     if header.e_machine(LE) != EM_RISCV || header.e_flags(LE) != 0 {
         return Err("expected a little-endian RV32IMA static executable (ELF32, ILP32)".into());
     }
@@ -150,7 +180,7 @@ impl ArmImage {
     }
 
     fn parse(bytes: &[u8], supervisor: bool) -> Result<Self, String> {
-        let header = header(bytes)?;
+        let header = header::<FileHeader32<LE>>(bytes)?;
         let flags = header.e_flags(LE);
         if header.e_machine(LE) != EM_ARM || flags & !EF_ARM_ABI_FLOAT_SOFT != EF_ARM_EABI_VER5 {
             return Err("expected an ARM EABI5 soft-float executable".into());
@@ -375,8 +405,8 @@ mod tests {
 
     #[test]
     fn arm_pages_stack_and_detection() {
-        assert!(is_arm(ARM).unwrap());
-        assert!(!is_arm(ELF).unwrap());
+        assert_eq!(architecture(ARM).unwrap(), Arch::Arm);
+        assert_eq!(architecture(ELF).unwrap(), Arch::Rv32);
         assert!(Image::load(ARM).is_err());
         assert!(Image::load_supervisor(ARM).is_err());
         assert!(ArmImage::load(ELF).is_err());

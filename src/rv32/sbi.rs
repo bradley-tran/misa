@@ -9,6 +9,16 @@ pub const DBCN: u32 = 0x4442_434e;
 pub const SRST: u32 = 0x5352_5354;
 const NOT_SUPPORTED: i32 = -2;
 const INVALID_PARAM: i32 = -3;
+const IMPLEMENTATION_VERSION: u32 = {
+    let (Ok(major), Ok(minor), Ok(patch)) = (
+        u16::from_str_radix(env!("CARGO_PKG_VERSION_MAJOR"), 10),
+        u8::from_str_radix(env!("CARGO_PKG_VERSION_MINOR"), 10),
+        u8::from_str_radix(env!("CARGO_PKG_VERSION_PATCH"), 10),
+    ) else {
+        panic!("Misa version exceeds SBI implementation version fields")
+    };
+    (major as u32) << 16 | (minor as u32) << 8 | patch as u32
+};
 
 #[cfg(test)]
 pub fn call(cpu: &mut Cpu, ram: &mut [u8], console: &mut Console) -> Option<Event> {
@@ -29,7 +39,7 @@ pub fn call_tracking(
         _ if !supported(eid) => (NOT_SUPPORTED, 0),
         (BASE, 0) => (0, 2 << 24),
         (BASE, 1) => (0, 0x4d49_5341), // private implementation ID
-        (BASE, 2) => (0, 0x0000_0804),
+        (BASE, 2) => (0, IMPLEMENTATION_VERSION),
         (BASE, 3) => (0, u32::from(supported(a0))),
         (BASE, 4..=6) => (0, 0),
         (TIME, 0) => {

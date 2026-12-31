@@ -59,6 +59,8 @@ pub struct Vectors {
     pub arm_linux_dispatch: u64,
     pub arm_reuse_dispatch: u64,
     pub arm_disk_dispatch: u64,
+    pub rv64_fault: u64,
+    pub rv64_refill: u64,
 }
 
 // Common prefix of an execution context. Guest registers and flags follow

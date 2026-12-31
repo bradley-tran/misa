@@ -1,0 +1,220 @@
+//! Test oracle. Decode one instruction at a time and follow the image's
+//! physical tables independently of the production decoder and walker.
+use super::{Image, SP, Stop};
+use Stop::{Result as Done, Trap};
+
+pub(super) struct Reference {
+    pub x: [u64; 32],
+    pub pc: u64,
+    pub ram: Vec<u64>,
+    pub word: Option<u32>,
+}
+
+fn extend(v: u64, bits: u32) -> u64 {
+    ((v << (64 - bits)) as i64 >> (64 - bits)) as u64
+}
+
+fn multiply_divide(a: u64, b: u64, f: u32) -> u64 {
+    let (s, t) = (a as i64, b as i64);
+    match f {
+        0 => a.wrapping_mul(b),
+        1 => ((s as i128 * t as i128) >> 64) as u64,
+        2 => ((s as i128 * b as i128) >> 64) as u64,
+        3 => ((a as u128 * b as u128) >> 64) as u64,
+        4 if b != 0 => s.wrapping_div(t) as u64,
+        5 if b != 0 => a / b,
+        4 | 5 => u64::MAX,
+        6 if b != 0 => s.wrapping_rem(t) as u64,
+        7 if b != 0 => a % b,
+        6 | 7 => a,
+        _ => unreachable!(),
+    }
+}
+
+impl Reference {
+    pub fn new(image: &Image) -> Self {
+        let mut x = [0; 32];
+        x[2] = SP;
+        Self {
+            x,
+            pc: image.entry,
+            ram: image.ram.clone(),
+            word: None,
+        }
+    }
+
+    fn physical(&mut self, va: u64, width: usize, permission: u64) -> Result<usize, Stop> {
+        let kind = match permission {
+            8 => 0,
+            2 => 4,
+            4 => 6,
+            _ => unreachable!(),
+        };
+        if va & (width as u64 - 1) != 0 {
+            return Err(Trap(kind, va));
+        }
+        let denied = Trap(if permission == 8 { 12 } else { kind + 9 }, va);
+        let fault = Trap(kind + 1, va);
+        if (1 << 38..0xffff_ffc0_0000_0000).contains(&va) {
+            return Err(denied);
+        }
+        let mut ppn = 0;
+        let capacity = self.ram.len() as u64 * 8;
+        for level in (0..3).rev() {
+            let vpn = va >> (12 + 9 * level) & 0x1ff;
+            let slot = ppn * 512 + vpn;
+            let pte = self.ram.get_mut(slot as usize).ok_or(fault)?;
+            let flags = *pte & 0xff;
+            if *pte >= 1 << 54 || flags & 0x11 != 1 || flags & 6 == 4 {
+                return Err(denied);
+            }
+            ppn = *pte >> 10;
+            if level != 0 {
+                if flags & 0xce != 0 {
+                    return Err(denied);
+                }
+            } else {
+                if flags & permission == 0 {
+                    return Err(denied);
+                }
+                let pa = ppn * 4096 + (va & 4095);
+                if pa >= capacity {
+                    return Err(fault);
+                }
+                *pte |= if permission == 4 { 0xc0 } else { 0x40 };
+                return Ok(pa as usize);
+            }
+        }
+        unreachable!()
+    }
+
+    fn read(&mut self, va: u64, width: usize, permission: u64) -> Result<u64, Stop> {
+        let at = self.physical(va, width, permission)?;
+        let mut bytes = [0; 8];
+        bytes[..width].copy_from_slice(&object::pod::bytes_of_slice(&self.ram)[at..at + width]);
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    pub fn step(&mut self) -> Result<(), Stop> {
+        self.word = None;
+        let pc = self.pc;
+        let w = self.read(pc, 4, 8)?;
+        self.word = Some(w as u32);
+        let illegal = Trap(2, w);
+        let rd = ((w >> 7) & 31) as usize;
+        let a = self.x[(w >> 15 & 31) as usize];
+        let b = self.x[(w >> 20 & 31) as usize];
+        let f = (w >> 12 & 7) as u32;
+        let top = w >> 25;
+        let imm = extend(w >> 20, 12);
+        let mut next = pc.wrapping_add(4);
+        let op = w & 127;
+        let value = match op {
+            0x37 => Some(extend(w & !4095, 32)),
+            0x17 => Some(pc.wrapping_add(extend(w & !4095, 32))),
+            0x6f => {
+                let offset =
+                    (w >> 31 << 20) | (w & 0xff000) | ((w >> 20 & 1) << 11) | (w >> 20 & 0x7fe);
+                next = pc.wrapping_add(extend(offset, 21));
+                Some(pc.wrapping_add(4))
+            }
+            0x67 if f == 0 => {
+                next = a.wrapping_add(imm) & !1;
+                Some(pc.wrapping_add(4))
+            }
+            0x63 => {
+                let take = match f {
+                    0 => a == b,
+                    1 => a != b,
+                    4 => (a as i64) < b as i64,
+                    5 => (a as i64) >= b as i64,
+                    6 => a < b,
+                    7 => a >= b,
+                    _ => return Err(illegal),
+                };
+                if take {
+                    let offset = (w >> 31 << 12)
+                        | ((w >> 7 & 1) << 11)
+                        | ((w >> 25 & 63) << 5)
+                        | (w >> 7 & 30);
+                    next = pc.wrapping_add(extend(offset, 13));
+                }
+                None
+            }
+            0x03 if f < 7 => {
+                let width = 1 << (f % 4);
+                let n = self.read(a.wrapping_add(imm), width, 2)?;
+                Some(if f < 4 {
+                    extend(n, width as u32 * 8)
+                } else {
+                    n
+                })
+            }
+            0x23 if f < 4 => {
+                let width = 1 << f;
+                let offset = extend(top * 32 + rd as u64, 12);
+                let at = self.physical(a.wrapping_add(offset), width, 4)?;
+                object::pod::bytes_of_slice_mut(&mut self.ram)[at..at + width]
+                    .copy_from_slice(&b.to_le_bytes()[..width]);
+                None
+            }
+            0x13 => Some(match f {
+                0 => a.wrapping_add(imm),
+                1 if w >> 26 == 0 => a << (imm & 63),
+                2 => u64::from((a as i64) < imm as i64),
+                3 => u64::from(a < imm),
+                4 => a ^ imm,
+                5 if w >> 26 == 0 => a >> (imm & 63),
+                5 if w >> 26 == 16 => ((a as i64) >> (imm & 63)) as u64,
+                6 => a | imm,
+                7 => a & imm,
+                _ => return Err(illegal),
+            }),
+            0x33 => Some(match (top, f) {
+                (1, _) => multiply_divide(a, b, f),
+                (0, 0) => a.wrapping_add(b),
+                (32, 0) => a.wrapping_sub(b),
+                (0, 1) => a << (b & 63),
+                (0, 2) => u64::from((a as i64) < b as i64),
+                (0, 3) => u64::from(a < b),
+                (0, 4) => a ^ b,
+                (0, 5) => a >> (b & 63),
+                (32, 5) => ((a as i64) >> (b & 63)) as u64,
+                (0, 6) => a | b,
+                (0, 7) => a & b,
+                _ => return Err(illegal),
+            }),
+            0x1b | 0x3b => {
+                let low = a as u32;
+                let rhs = if op == 0x1b { imm as u32 } else { b as u32 };
+                let value = match (op, top, f) {
+                    (0x1b, _, 0) | (0x3b, 0, 0) => low.wrapping_add(rhs),
+                    (0x3b, 32, 0) => low.wrapping_sub(rhs),
+                    (_, 0, 1) => low.wrapping_shl(rhs),
+                    (_, 0, 5) => low.wrapping_shr(rhs),
+                    (_, 32, 5) => (low as i32).wrapping_shr(rhs) as u32,
+                    (0x3b, 1, 0) => low.wrapping_mul(rhs),
+                    (0x3b, 1, 4 | 6) => multiply_divide(extend(a, 32), extend(b, 32), f) as u32,
+                    (0x3b, 1, 5 | 7) => multiply_divide(low.into(), rhs.into(), f) as u32,
+                    _ => return Err(illegal),
+                };
+                Some(value as i32 as u64)
+            }
+            0x0f if f == 0 => None,
+            0x73 if w == 0x73 && self.x[17] == 0x4d49_5341 => return Err(Done(self.x[10])),
+            0x73 if w == 0x73 => return Err(Trap(9, 0)),
+            0x73 if w == 0x0010_0073 => return Err(Trap(3, pc)),
+            _ => return Err(illegal),
+        };
+        if next & 3 != 0 {
+            return Err(Trap(0, next));
+        }
+        if let Some(n) = value
+            && rd != 0
+        {
+            self.x[rd] = n;
+        }
+        self.pc = next;
+        Ok(())
+    }
+}

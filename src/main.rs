@@ -39,6 +39,7 @@ fn run() -> Result<(), String> {
        misa linux <Image> --arch arm [--shell|--timer|--smoke] [--ram-only] [--ram 128] [--backend shadow|tlb256|all]
        misa linux <Image> --arch arm --bench [--quick] [--compare-cache]
        misa linux <Image> --arch arm --bench --compare-reboot-cache [--quick]
+       misa linux <Image> --arch arm --bench --compare-shadow-roots [--quick]
        misa linux <Image> --bench --compare-whp-counters [--arch arm [--ram-only]] [--quick]
        misa linux <Image> [--arch rv32|arm] [--ram MiB] [--backend name] --save <new-file>
        misa linux --resume <file> [--save <new-file>]

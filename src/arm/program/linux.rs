@@ -162,6 +162,7 @@ fn machine(
     dtb: &[u8],
     cache: CacheMode,
     retained: Option<Retained>,
+    paging: Policy,
 ) -> Result<Machine<'static>, String> {
     let plan = Machine::services(plan, Some(cache));
     let warm = retained.is_some();
@@ -175,14 +176,16 @@ fn machine(
     ctx.cpu.r[2] = DTB;
     ctx.board.start();
     vm.prepare(ENTRY.into(), BLOCK_LIMIT)?;
-    Ok(Machine {
+    let mut m = Machine {
         vm,
         image: None,
         backend,
         plan,
         translations: 0,
         returns: 0,
-    })
+    };
+    m.paging(paging);
+    Ok(m)
 }
 
 #[derive(Default)]
@@ -412,6 +415,7 @@ pub(crate) fn checkpoint_guest<'d>(
         &dtb,
         CacheMode::ArmDisk,
         None,
+        shadow::DEFAULT,
     )?;
     Ok(Box::new((
         m,
@@ -510,6 +514,7 @@ impl Guest for (Machine<'_>, Output<'_>) {
 #[derive(Clone, Copy)]
 enum Trial {
     Standard(whp_bench::Trial),
+    Roots { policy: Policy, check_ram: bool },
     Cold,
     Warm,
 }
@@ -537,6 +542,8 @@ fn run_one(
     }
     let cache = match config {
         Trial::Standard(c) => c.cache,
+        Trial::Roots { .. } if !output.session.disk => CacheMode::Reuse,
+        Trial::Roots { .. } => CacheMode::ArmDisk,
         Trial::Cold | Trial::Warm => CacheMode::ArmDisk,
     };
     let retain = matches!(config, Trial::Warm);
@@ -550,6 +557,10 @@ fn run_one(
         dtb,
         cache,
         output.retained.take(),
+        match config {
+            Trial::Roots { policy, .. } => policy,
+            _ => shadow::DEFAULT,
+        },
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -650,7 +661,10 @@ fn run_one(
     );
     info.write_all(status.as_bytes())
         .map_err(|e| e.to_string())?;
-    if !matches!(config, Trial::Standard(_)) {
+    if matches!(config, Trial::Roots { .. }) {
+        writeln!(info, "paging={:?} {:?}", ctx.paging, ctx.mapping).map_err(|e| e.to_string())?;
+    }
+    if matches!(config, Trial::Cold | Trial::Warm) {
         let r = ctx.retained;
         writeln!(info, "retained={} retained_probes={} retained_hits={} retained_source_mismatches={} retained_fetch_rejections={}",
             ctx.has_retained, r.probes, r.hits, r.changed, r.denied).map_err(|e| e.to_string())?;
@@ -697,10 +711,10 @@ fn trial(
         Session::first(file.is_some())
     };
     let mut meter = measure::Meter::default();
-    if let Trial::Standard(c) = config {
-        meter.profile.sampling = c.sampling;
-    } else {
-        meter.compare_reboot = true;
+    match config {
+        Trial::Standard(c) => meter.profile.sampling = c.sampling,
+        Trial::Roots { check_ram, .. } => meter.check_ram = check_ram,
+        Trial::Cold | Trial::Warm => meter.compare_reboot = true,
     }
     let mut retained = None;
     for i in 1.. {

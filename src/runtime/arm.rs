@@ -2,7 +2,7 @@
 use super::{install_shadow, invalidate_mappings, stop};
 use crate::{
     abi::*,
-    arm_system::{Context, Effect, FETCH_FAULT, SWAP_ACCESS, USER_ACCESS, mmu},
+    arm_system::{Context, Effect, FETCH_FAULT, SWAP_ACCESS, USER_ACCESS, mmu, shadow},
 };
 
 // SAFETY: called only from the single VP with the host stopped. Each
@@ -169,23 +169,36 @@ extern "C" fn arm_trap() {
         let word = mmu::walk(ram, &ctx.sys, pc, false).map_or(0, |h| ram[h.pa / 4]);
         ctx.board.fault(pc, ctx.exec.fault_kind, word);
     }
-    if ctx.trap().is_none() {
-        stop::<BUG>()
+    let effect = ctx.trap().unwrap_or_else(|| stop::<BUG>());
+    apply(ctx, effect);
+}
+
+fn apply(ctx: &mut Context, effect: Effect) {
+    let data = matches!(effect, Effect::Switch | Effect::Flush);
+    let retained = ctx.paging != shadow::Policy::Single;
+    // L1 has no address-space tag. All policies retain exactly the
+    // original code invalidation and L2 validation rules.
+    invalidate_mappings(
+        data || effect == Effect::Code,
+        data && !retained,
+        ctx.exec.tlb_mask,
+        false,
+    );
+    if data {
+        if retained {
+            shadow::transition(ctx, effect == Effect::Flush);
+        } else {
+            ctx.mapping.invalidations += 1;
+            ctx.mapping.reloads += u64::from(ctx.exec.tlb_mask == 0);
+        }
     }
-    invalidate_mappings(true, true, ctx.exec.tlb_mask, false);
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn arm_instruction(word: u32) -> u32 {
     let (ctx, _) = unsafe { memory() };
     let effect = ctx.instruction(word);
-    let flush = effect == Effect::Flush;
-    invalidate_mappings(
-        flush || effect == Effect::Code,
-        flush,
-        ctx.exec.tlb_mask,
-        false,
-    );
+    apply(ctx, effect);
     u32::from(effect == Effect::Result)
 }
 
@@ -265,7 +278,12 @@ extern "C" fn arm_shadow(address: u64, error: u64, access: u64) -> u64 {
         None => 1,
         Some(Refill::Once(address)) => address,
         Some(Refill::Cached(hit)) => {
-            install_shadow(va, hit.pa, hit.writable, true);
+            let (ctx, ram) = unsafe { memory() };
+            if ctx.paging == shadow::Policy::Single {
+                install_shadow(va, hit.pa, hit.writable, true);
+            } else {
+                shadow::install(ctx, ram, va, hit);
+            }
             0
         }
     }

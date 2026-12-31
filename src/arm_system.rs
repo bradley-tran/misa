@@ -3,6 +3,7 @@
 use crate::abi::*;
 pub mod board;
 pub mod mmu;
+pub mod shadow;
 
 pub const TARGET_FAULT: u32 = 4;
 pub const INSTRUCTION_FAULT: u32 = 5;
@@ -72,6 +73,8 @@ pub struct Context {
     pub reuse: ReuseCounts,
     pub retained: ReuseCounts,
     pub has_retained: u32,
+    pub paging: shadow::Policy,
+    pub mapping: shadow::Stats,
 }
 
 const _: () = {
@@ -126,6 +129,7 @@ impl System {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
     Continue,
+    Switch,
     Flush,
     Code,
     Result,
@@ -174,7 +178,7 @@ impl Context {
             0xffff_0000
         };
         self.exec.key = u64::from(base | vector);
-        Effect::Flush
+        Effect::Switch
     }
 
     fn next(&self) -> u32 {
@@ -259,7 +263,7 @@ impl Context {
             } else {
                 target & !3
             });
-            return Some(Effect::Flush);
+            return Some(Effect::Switch);
         }
         if saved && index == 0 {
             return None;
@@ -298,7 +302,7 @@ impl Context {
                     return None;
                 }
                 if value & 31 != mode {
-                    effect = Effect::Flush;
+                    effect = Effect::Switch;
                 }
                 self.sys.switch(&mut self.cpu, value);
             }
@@ -356,7 +360,10 @@ impl Context {
             self.cpu.r[rd] = *reg;
         } else {
             *reg = (*reg & !mask) | (value & mask);
-            if w >> 16 & 15 <= 3 {
+            if op.0 == 2 {
+                return Some(Effect::Switch);
+            }
+            if op.0 <= 3 {
                 return Some(Effect::Flush);
             }
         }

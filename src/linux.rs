@@ -34,6 +34,7 @@ pub enum Comparison {
     Cache,
     Whp,
     Reboot,
+    Roots,
     Checkpoint,
 }
 
@@ -112,6 +113,10 @@ impl<'a> Options<'a> {
                     comparison = Some(Comparison::Reboot);
                     args = rest;
                 }
+                ["--compare-shadow-roots", rest @ ..] if comparison.is_none() => {
+                    comparison = Some(Comparison::Roots);
+                    args = rest;
+                }
                 [
                     flag @ ("--timer" | "--shell" | "--smoke" | "--bench"),
                     rest @ ..,
@@ -156,6 +161,12 @@ impl<'a> Options<'a> {
         }
         if comparison == Some(Comparison::Reboot) && (!arm || ram_only) {
             return Err("--compare-reboot-cache requires an ARM disk benchmark".into());
+        }
+        if comparison == Some(Comparison::Roots) && (!arm || ram_only) {
+            return Err(
+                "--compare-shadow-roots requires --arch arm and runs both RAM and disk benchmarks"
+                    .into(),
+            );
         }
         if quick && mode != Mode::Bench {
             return Err("--quick requires --bench".into());
@@ -480,6 +491,25 @@ mod tests {
         ] {
             assert!(Options::parse(args).is_err());
         }
+    }
+
+    #[test]
+    fn shadow_roots_run_the_whole_arm_suite() {
+        let flag = "--compare-shadow-roots";
+        let args = ["Image", "--bench", "--arch", "arm", flag, "--quick"];
+        let opts = Options::parse(&args).unwrap();
+        assert_eq!(opts.comparison, Some(Comparison::Roots));
+        assert!(opts.disk && opts.quick && opts.backends == Backend::ALL);
+        for extra in [
+            &["--ram-only"][..],
+            &[flag],
+            &["--compare-cache"],
+            &["--backend", "shadow"],
+        ] {
+            assert!(Options::parse(&[args.as_slice(), extra].concat()).is_err());
+        }
+        assert!(Options::parse(&["Image", "--bench", flag]).is_err());
+        assert!(Options::parse(&["Image", "--arch", "arm", flag]).is_err());
     }
 
     #[test]

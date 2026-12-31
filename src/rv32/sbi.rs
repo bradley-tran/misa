@@ -29,7 +29,7 @@ pub fn call_tracking(
         _ if !supported(eid) => (NOT_SUPPORTED, 0),
         (BASE, 0) => (0, 2 << 24),
         (BASE, 1) => (0, 0x4d49_5341), // private implementation ID
-        (BASE, 2) => (0, 0x0000_0803),
+        (BASE, 2) => (0, 0x0000_0804),
         (BASE, 3) => (0, u32::from(supported(a0))),
         (BASE, 4..=6) => (0, 0),
         (TIME, 0) => {

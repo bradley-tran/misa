@@ -87,6 +87,26 @@ pub fn translate_as(
     })
 }
 
+// Check both descriptor types before using one walk per section. These
+// speculative reads never set fault state, even if the other half is denied.
+pub fn section_pair(ram: &[u32], sys: &System, va: u32) -> Option<Mapping> {
+    if sys.cp.c1 & 1 == 0 {
+        return None;
+    }
+    let base = va & !0x1f_ffff;
+    let first = ((sys.cp.ttbr & 0xffff_c000) >> 2 | base >> 20) as usize;
+    if ram.get(first)? & 3 != 2 || ram.get(first + 1)? & 3 != 2 {
+        return None;
+    }
+    let low = walk(ram, sys, base, false).ok()?;
+    let high = walk(ram, sys, base + 0x10_0000, false).ok()?;
+    (low.pa.is_multiple_of(2 << 20)
+        && low.pa + (2 << 20) <= core::mem::size_of_val(ram)
+        && high.pa == low.pa + (1 << 20)
+        && high.writable == low.writable)
+        .then_some(low)
+}
+
 // A 4 KiB cache entry must describe all four 1 KiB translations, including
 // their physical offsets. Fine tables can map each quarter independently.
 pub fn whole_page(ram: &[u32], sys: &System, va: u32, hit: Mapping) -> bool {

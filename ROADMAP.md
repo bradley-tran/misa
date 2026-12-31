@@ -12,6 +12,8 @@ from separate writable ext2 disks. Both support guest reboot and a
 disposable RAM-only BusyBox shell.
 It runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
 and [ARM supervisors](README.md#arm-supervisor-guest-contract).
+The [v0.8.4 results](benchmarks/v0.8.4/report.md) compare retaining
+ARM shadow address spaces with and without 2 MiB pages.
 The [v0.8.3 comparison](benchmarks/v0.8.3/report.md) measures capture and
 restore at two points in each Linux disk workload. Both architectures
 support [saving and resuming a shell](README.md#save-and-resume-linux).
@@ -495,23 +497,39 @@ All 144 file round trips passed. Both Linux smoke suites, the
 [cross-process shell checks](linux/checkpoint.ps1), the quick benchmarks
 and all 232 release tests including WHP passed.
 
+## v0.8.4 — Retain multiple shadow address spaces (complete)
+
+Run the [ARM comparison](README.md#measure-arm-shadow-paging) with
+`--arch arm --bench --compare-shadow-roots`. The [shadow backend](src/arm_system/shadow.rs)
+keeps up to eight x64 page-table roots keyed by TTBR and privilege.
+Compatible 1 MiB section pairs use 2 MiB mappings. Guest TLB maintenance
+invalidates all roots. The 8 MiB leaf pool is shared across roots and
+each boot or restore starts empty. PCID remains disabled.
+
+The [comparison](benchmarks/v0.8.4/report.md) selected retained roots
+with 2 MiB pages for ARM supervisor and Linux guests. Across 11 rounds,
+4 KiB retention alone improved both Linux medians by less than 0.5%.
+With large pages, disk sessions used 110,734 local x64 faults instead
+of 409,898. The fragmented traversal took 6.94% longer than the
+single-root control. TLB256 won the SVC, IRQ and TTBR probes.
+
+| Workload | Single root, ms | Retained 2 MiB, ms | Reduction | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| RAM boot and shell | 557.29 | 517.18 | 7.20% | 10/11 |
+| Two-boot disk session | 1122.74 | 1014.55 | 9.64% | 11/11 |
+
+All 144 Linux boots and 240 controlled batches passed including warm-ups.
+The [shadow tests](src/arm/program/tests/supervisor/roots.rs) also forced
+root eviction and leaf pool exhaustion. All 243 release tests including
+WHP, both Linux smoke suites and the cross-process checkpoint checks passed.
+
 ## Planned milestones
 
-Use the existing RV32 and ARM Linux workloads as regression tests throughout
-v0.8. Pair each experiment with the current implementation on the same host.
+Keep the RV32 and ARM Linux workloads as regression tests.
+Pair each experiment with the current implementation on the same host.
 Compare guest state, serial output, virtual time and disk contents before
 interpreting timings. Publish the costs as well as the gains, including
 results that leave the defaults unchanged.
-
-### v0.8.4 — Retain multiple shadow address spaces
-
-The [ARM trap path](src/runtime/arm.rs) currently invalidates code and data
-mappings on every exception. Test separate x64 page-table roots for guest
-address spaces and privilege levels. Measure syscall, interrupt and context
-switch costs against the current invalidation path and the software TLB.
-Exercise permission revocation, executable aliases, remapping and guest TLB
-maintenance before trying PCID where available or promoting compatible
-mappings to 2 MiB pages.
 
 ### v0.9.x — RV64GC and sparse Sv39 shadow paging
 

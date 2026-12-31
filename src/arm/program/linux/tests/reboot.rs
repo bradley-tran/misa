@@ -57,6 +57,7 @@ fn restart(first: Machine<'_>, words: &[u32]) -> Machine<'static> {
         &[],
         DISK,
         Some(retained),
+        shadow::DEFAULT,
     )
     .unwrap()
 }

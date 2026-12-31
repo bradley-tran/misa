@@ -1,6 +1,6 @@
 [package]
 name = "misa"
-version = "0.8.3"
+version = "0.8.4"
 edition = "2024"
 license-file = "LICENSE"
 description = "Experimental RV32 and ARMv5TE dynamic translation on Windows Hypervisor Platform"

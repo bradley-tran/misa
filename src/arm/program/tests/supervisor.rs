@@ -8,6 +8,8 @@ const ELF: &[u8] = include_bytes!("../../../../tests/fixtures/arm-supervisor.elf
 const USER: u32 = 0x4000_0000;
 const RESULT: Stop = Stop::Result(43);
 
+mod roots;
+
 struct Case {
     image: ArmImage,
     cpu: State,
@@ -58,7 +60,11 @@ impl Case {
     }
 
     fn machine(&self, backend: Backend, variant: Variant) -> Machine<'_> {
-        let mut m = Machine::supervisor(&self.image, backend, variant.plan()).unwrap();
+        self.with_policy(backend, variant, shadow::DEFAULT)
+    }
+
+    fn with_policy(&self, backend: Backend, variant: Variant, paging: Policy) -> Machine<'_> {
+        let mut m = Machine::supervisor_with(&self.image, backend, variant.plan(), paging).unwrap();
         let ctx = context(&mut m.vm);
         ctx.cpu = self.cpu;
         ctx.sys = self.sys;
@@ -68,10 +74,15 @@ impl Case {
     fn check(&self, want: Stop) -> Expected {
         let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
         let mut last = None;
-        for backend in BACKENDS {
+        for (backend, paging) in [
+            (Backend::Shadow, Policy::Single),
+            (Backend::Shadow, Policy::Retained),
+            (Backend::Shadow, Policy::Large),
+            (Backend::Tlb256, Policy::Single),
+        ] {
             for variant in [VARIANTS[1], VARIANTS[4]] {
                 let mut e = self.oracle();
-                let mut stepper = self.machine(backend, variant);
+                let mut stepper = self.with_policy(backend, variant, paging);
                 let mut stop = None;
                 for _ in 0..512 {
                     let pc = e.pc;
@@ -90,7 +101,7 @@ impl Case {
                 }
                 assert_eq!(stop, Some(want), "last PC {:#x}", e.pc);
                 drop(stepper);
-                let mut cached = self.machine(backend, variant);
+                let mut cached = self.with_policy(backend, variant, paging);
                 assert_eq!(cached.execute(BLOCK_WORDS).unwrap(), want);
                 compare(&mut cached.vm, &e, e.pc);
                 assert_eq!(context(&mut cached.vm).sys, e.system.unwrap());

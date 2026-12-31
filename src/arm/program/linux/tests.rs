@@ -14,7 +14,7 @@ fn machine(
     dtb: &[u8],
     cache: CacheMode,
 ) -> Result<Machine<'static>, String> {
-    super::machine(backend, plan, kernel, dtb, cache, None)
+    super::machine(backend, plan, kernel, dtb, cache, None, shadow::DEFAULT)
 }
 
 #[test]
@@ -553,6 +553,53 @@ fn virtio_refills_resume_inside_one_block_with_live_registers() {
         );
         assert_eq!(ctx.exec.refills, 0);
     });
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn reboot_and_restore_start_with_empty_roots_and_bind_the_current_mode() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    for policy in [Policy::Retained, Policy::Large] {
+        let make = || {
+            let mut m = super::machine(
+                Backend::Shadow,
+                VARIANTS[1].plan(),
+                object::pod::bytes_of_slice(&[0xe5910000u32, 0xeafffffd]),
+                &[],
+                CacheMode::ArmDisk,
+                None,
+                policy,
+            )
+            .unwrap();
+            put(&mut m, 0x4000, &[0xc12]);
+            put(&mut m, 0x5000, &[0x200c12, 0x300c12]);
+            put(&mut m, 0x200000, &[42]);
+            m
+        };
+        let mut source = make();
+        let c = context(&mut source.vm);
+        c.cpu.r[1] = 0x4000_0000;
+        c.sys.control = USR;
+        c.sys.cp.c1 |= 1;
+        c.sys.cp.ttbr = 0x4000;
+        c.sys.cp.domains = 1;
+        c.exec.left = 2;
+        assert_eq!(run_until_event(&mut source), BUDGET);
+        assert_eq!(context(&mut source.vm).exec.refills, 1);
+        let saved = (source, Output::default()).state();
+        let mut fresh = (make(), Output::default());
+        let c = context(&mut fresh.0.vm);
+        assert_eq!((c.sys.mode(), c.mapping.misses), (SVC, 0));
+        fresh.restore(&saved);
+        let c = context(&mut fresh.0.vm);
+        assert_eq!((c.sys.mode(), c.mapping.misses), (USR, 0));
+        c.exec.left = 2;
+        fresh.0.vm.resume().unwrap();
+        assert_eq!(run_until_event(&mut fresh.0), BUDGET);
+        let c = context(&mut fresh.0.vm);
+        assert_eq!((c.cpu.r[0], c.mapping.misses, c.exec.refills), (42, 1, 1));
+        assert_eq!(c.mapping.large, u64::from(policy == Policy::Large));
+    }
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! ARM ELF execution with fixed mappings or a guest-controlled MMU.
 use super::*;
+use crate::arm_system::shadow::{self, Policy};
 use crate::elf::{ARM_SP, ArmImage};
 use std::fmt;
 
@@ -65,7 +66,29 @@ impl<'a> Machine<'a> {
     }
 
     fn supervisor(image: &'a ArmImage, backend: Backend, plan: Plan) -> Result<Self, String> {
-        Self::new(image, backend, Self::services(plan, None))
+        Self::supervisor_with(image, backend, plan, shadow::DEFAULT)
+    }
+
+    fn supervisor_with(
+        image: &'a ArmImage,
+        backend: Backend,
+        plan: Plan,
+        paging: Policy,
+    ) -> Result<Self, String> {
+        let mut m = Self::new(image, backend, Self::services(plan, None))?;
+        m.paging(paging);
+        Ok(m)
+    }
+
+    fn paging(&mut self, policy: Policy) {
+        if self.backend == Backend::Shadow {
+            context(&mut self.vm).paging = policy;
+            if policy != Policy::Single {
+                shadow::initialize(self.vm.partition_mut().memory());
+            } else {
+                context(&mut self.vm).mapping.peak_tables = SHADOW_TABLES as u64;
+            }
+        }
     }
 
     pub(super) fn new(image: &'a ArmImage, backend: Backend, plan: Plan) -> Result<Self, String> {

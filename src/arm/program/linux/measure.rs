@@ -6,6 +6,7 @@ use crate::{
     whp::Occupancy,
 };
 use devices::{Block, Counts};
+mod roots;
 
 const RAM_PHASES: [&str; 2] = ["boot", "shell"];
 const DISK_PHASES: [&str; 5] = ["boot", "write", "boot2", "read", "session"];
@@ -28,8 +29,28 @@ const RETAINED_PROBES: usize = WHP_COLUMNS;
 const RETAINED_HITS: usize = WHP_COLUMNS + 1;
 const REBOOT_COLUMNS: &str = "guest_prefetch_aborts,guest_data_aborts,retained_probes,retained_hits,retained_source_mismatches,retained_fetch_rejections";
 const STORAGE_COLUMNS: &str = "local_entries,local_source_bytes,local_code_bytes,retained_entries,retained_source_bytes,retained_code_bytes,allocated_l2_bytes";
-type Counters = [u64; WHP_COLUMNS + 4];
+const MAPPING: usize = WHP_COLUMNS + 4;
+const PEAK: usize = MAPPING + 8;
+type Counters = [u64; PEAK + 1];
 type Round<const P: usize> = [[f64; P]; BACKENDS.len()];
+
+// Peak simultaneously linked leaf pages is a high-water mark per partition.
+fn difference(now: Counters, before: Counters) -> Counters {
+    std::array::from_fn(|i| {
+        if i == PEAK {
+            now[i]
+        } else {
+            now[i] - before[i]
+        }
+    })
+}
+
+fn accumulate(total: &mut Counters, delta: Counters) {
+    for i in 0..PEAK {
+        total[i] += delta[i];
+    }
+    total[PEAK] = total[PEAK].max(delta[PEAK]);
+}
 
 fn check_io(phase: &str, before: Counts, after: Counts) -> Result<(), String> {
     if (phase == "write" && after.written_bytes - before.written_bytes < FILE_BYTES)
@@ -85,6 +106,15 @@ fn counters(m: &mut Machine<'_>, io: Counts) -> Counters {
         c.retained.hits,
         c.retained.changed,
         c.retained.denied,
+        c.mapping.hits,
+        c.mapping.misses,
+        c.mapping.switches,
+        c.mapping.evictions,
+        c.mapping.reloads,
+        c.mapping.invalidations,
+        c.mapping.exhausted,
+        c.mapping.large,
+        c.mapping.peak_tables,
     ]
 }
 
@@ -141,6 +171,8 @@ pub(super) struct Meter {
     reboot_ns: Option<u64>,
     pub frozen: Option<Occupancy>,
     pub disk: Vec<u8>,
+    pub check_ram: bool,
+    ram: Vec<Vec<u8>>,
 }
 
 impl Meter {
@@ -216,7 +248,7 @@ impl Meter {
             self.reboot_ns = Some(end.duration_since(request).as_nanos() as u64);
         }
         let now = counters(m, io);
-        let delta: Counters = std::array::from_fn(|i| now[i] - before[i]);
+        let delta = difference(now, before);
         self.profile
             .stop(m.vm.partition(), phase, ns, &delta[..WHP_COLUMNS]);
         check_io(phase, old_io, io)?;
@@ -255,14 +287,17 @@ impl Meter {
         self.profile.finish_boot(m.vm.partition());
         self.states.push((name, Snapshot::read(m, io, block)));
         // Per-boot counters restart from zero, including the translation cache.
-        let total = self.total.get_or_insert([0; WHP_COLUMNS + 4]);
-        for (total, n) in total.iter_mut().zip(counters(m, io)) {
-            *total += n;
+        accumulate(self.total.get_or_insert([0; PEAK + 1]), counters(m, io));
+        if self.check_ram {
+            self.ram.push(m.vm.ram().to_vec());
         }
         Ok(())
     }
 
     fn compare(&self, other: &Self) -> Result<(), String> {
+        if self.ram != other.ram {
+            return Err("guest RAM differs at reboot or shutdown".into());
+        }
         if self.disk != other.disk {
             return Err("private disks differ".into());
         }
@@ -298,14 +333,14 @@ impl Meter {
             .samples
             .iter()
             .chain(&self.samples[..2])
-            .any(|s| s.delta[RETAINED_PROBES..].iter().any(|&n| n != 0))
+            .any(|s| s.delta[RETAINED_PROBES..MAPPING].iter().any(|&n| n != 0))
         {
             return Err("unexpected retained probes during a cold boot".into());
         }
         for sample in &self.samples[2..4] {
             let d = sample.delta;
             if d[LOCAL_HITS] + d[RETAINED_PROBES] != d[LOCAL_PROBES]
-                || d[RETAINED_HITS..].iter().sum::<u64>() > d[RETAINED_PROBES]
+                || d[RETAINED_HITS..MAPPING].iter().sum::<u64>() > d[RETAINED_PROBES]
             {
                 return Err(format!(
                     "inconsistent retained counters during {}",
@@ -326,6 +361,14 @@ pub(super) fn run(
 ) -> Result<(), String> {
     if !quick && env!("MISA_PROFILE") != "release" {
         return Err("use a release build for ARM Linux measurements".into());
+    }
+    if comparison == Some(Comparison::Roots) {
+        return roots::run(
+            kernel,
+            dtb,
+            quick,
+            seed.ok_or("missing ARM benchmark seed")?,
+        );
     }
     if comparison == Some(Comparison::Reboot) {
         return paired(
@@ -627,7 +670,7 @@ mod tests {
                 .map(|phase| Timing {
                     phase,
                     ns: 1,
-                    delta: [0; WHP_COLUMNS + 4],
+                    delta: [0; PEAK + 1],
                     local: Occupancy::default(),
                 })
                 .to_vec(),

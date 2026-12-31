@@ -21,6 +21,13 @@ Misa translates guest instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
 whether the x64 MMU can accelerate RISC-V Sv32 and ARMv5TE data accesses.
 
+ARM supervisor and Linux guests now [retain shadow mappings](#arm-address-translation-and-maintenance)
+across exceptions and address-space switches. With 2 MiB mappings for
+compatible sections, the [v0.8.4 comparison](benchmarks/v0.8.4/report.md)
+measured 7.20% less time for ARM RAM boot and shell work and 9.64% less
+for the complete ARM disk session. [Run the comparison](#measure-arm-shadow-paging)
+to check the tradeoffs on your host.
+
 The [v0.8.3 comparison](benchmarks/v0.8.3/report.md) measures full copies
 and incremental [Linux checkpoints](#measure-linux-checkpoints) on all six
 guest and backend combinations. It reports the cost of tracking changes,
@@ -319,6 +326,8 @@ Use `--bench --compare-checkpoint` to [measure capture and restore](#measure-lin
 The timer check and `--bench --compare-cache` run without a disk.
 Use `--bench` alone for the paired disk benchmark.
 Use `--bench --compare-reboot-cache` to [compare cold and warm disk reboots](#measure-arm-linux-reboot-reuse).
+Use `--bench --compare-shadow-roots` to [measure ARM shadow paging](#measure-arm-shadow-paging)
+on both RAM and disk workloads.
 Use `--bench --compare-whp-counters` to [sample WHP counters](#measure-whp-execution-costs)
 on disk or add `--ram-only` to measure the RAM shell.
 Use `--backend all` with `--timer` or `--smoke`. Both backends use
@@ -482,6 +491,40 @@ Find `samples.csv`, `summary.csv`, `host.json` and per-run logs under
 `target/misa-bench/linux/arm/compare-cache/` or its `quick/` subdirectory.
 The [reference report](benchmarks/v0.6.3/report.md) covers the combined
 effect of block reuse and additional code capacity.
+
+### Measure ARM shadow paging
+
+```powershell
+cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --bench --compare-shadow-roots --quick
+cargo run --locked --release -- linux target/misa-linux/arm/Image --arch arm --bench --compare-shadow-roots
+```
+
+The [comparison](src/arm/program/linux/measure/roots.rs) runs all four
+configurations in rotating order. These labels identify trials in the
+report. The public ARM backend names remain `shadow` and `tlb256`.
+
+| Trial | Data mappings |
+| --- | --- |
+| `shadow` | v0.8.3 single root, cleared on every exception and context switch |
+| `retained-4k` | Eight reusable roots with 4 KiB pages |
+| `retained-2m` | Same roots with 2 MiB mappings for eligible ARM section pairs |
+| `tlb256` | 256-entry software TLB |
+
+Five [controlled loops](src/arm/program/linux/measure/roots/probes.rs)
+measure SVC round trips, periodic timer interrupts, TTBR switches and
+page traversals over contiguous and fragmented sections. The same command
+runs the [RAM shell](#measure-arm-linux-block-reuse) with an 8 MiB L2
+and the [two-boot disk session](#measure-arm-linux-disk-sessions) with
+a 32 MiB L2. Each disk trial uses a private copy of `benchmark.ext2`
+beside the kernel. Omit `--ram-only` and backend filters.
+
+One warm-up checks all RAM at the end of each boot. All rounds compare
+guest state, virtual time, serial output and final disk contents.
+`--quick` runs three measured rounds. The full run uses 11 and prints
+the result of the [release criteria](benchmarks/v0.8.4/report.md).
+Running a benchmark never changes local settings. Find samples, quartiles,
+host metadata and Linux logs under
+`target/misa-bench/linux/arm/compare-shadow-roots/` or its `quick/` subdirectory.
 
 ### ARM Linux platform
 
@@ -1032,11 +1075,27 @@ tiny pages. Client domains check AP bits, including 16 KiB and 1 KiB
 subpages. Manager domains bypass AP checks. Instruction fetch uses read
 permission. Out-of-RAM table walks and physical accesses raise external aborts.
 
-Invalidate the TLB after changing descriptors and the instruction cache
-after patching code. Address-specific operations conservatively invalidate
-all entries. The [partition runtime](src/runtime/arm.rs) also invalidates
-code and data mappings on translation-context or mode changes. Physical
-cache timing, write buffering and FCSE are unmodeled.
+Invalidate the TLB after changing descriptors, including when reusing
+the same TTBR for a new address space. Invalidate the instruction cache
+after patching code. Address-specific maintenance conservatively covers
+all entries. The [partition runtime](src/runtime/arm.rs) clears L1 code
+on exceptions, returns, mode changes and translation-context writes.
+Physical cache timing, write buffering and FCSE are unmodeled.
+
+For ARM supervisor and Linux guests, `--backend shadow` keeps up to eight
+[x64 page-table roots](src/arm_system/shadow.rs) keyed by TTBR and User
+versus privileged access. Exceptions, returns, mode changes and c2 writes
+select the matching root. Switching roots reloads CR3 without PCID.
+Writes to c1 or c3 and all c8 maintenance clear data mappings across
+every root. The software TLB also clears on every context switch.
+
+Roots share an 8 MiB pool of leaf tables. The least recently used root
+is recycled when all eight slots are occupied. If the pool fills, Misa
+clears all roots before allocating another table. Boots and restores
+always start empty. Two adjacent ARM 1 MiB sections can share a single
+non-executable 2 MiB x64 data mapping when the virtual and physical spans
+are aligned, contiguous, entirely in RAM and equally accessible in the
+current mode. A later TLB invalidation discards the whole mapping.
 
 Both backends cache a 4 KiB mapping only when its four quarters map
 consecutively into one aligned physical page with identical effective
@@ -1334,6 +1393,11 @@ They exercise permission revocation, discontiguous tiny pages, nested
 exceptions, Thumb retries, high vectors and failed handler fetches.
 Cached runs check that each WHP return corresponds to a translation
 request or the final result.
+The [shadow paging tests](src/arm/program/tests/supervisor/roots.rs)
+exercise permission changes in inactive roots, writable aliases,
+large-page boundaries, least-recently-used replacement and exhaustion of
+the shared leaf pool. The [Linux tests](src/arm/program/linux/tests.rs)
+also check that a restored CPU starts with empty roots in its saved mode.
 
 The [ARM integer cases](src/arm/program/tests/integer.rs) cover carry,
 register shift boundaries, multiplication, signed loads, scaled offsets

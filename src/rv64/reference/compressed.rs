@@ -36,10 +36,11 @@ fn every_halfword_matches_rv64c_expansion() {
                 assert_eq!(result, expected, "{half:#06x} -> {word:#010x}");
                 assert_eq!(expanded.pc, direct.pc, "{half:#06x}");
                 assert_eq!(expanded.x, direct.x, "{half:#06x}");
+                assert_eq!(expanded.f, direct.f, "{half:#06x}");
             }
         }
-        // Integer forms and hints per quadrant, excluding reserved and FP encodings.
-        assert_eq!(valid, [10_232, 16_160, 12_159]);
+        // Legal forms and hints per quadrant, including both FLD/FSD pairs.
+        assert_eq!(valid, [14_328, 16_160, 16_255]);
     }
 }
 
@@ -72,8 +73,9 @@ impl Reference {
                 dest = q;
                 Some(self.x[2].wrapping_add(n))
             }
-            (quadrant @ (0 | 2), op @ (2 | 3 | 6 | 7)) => {
+            (quadrant @ (0 | 2), op @ (1..=3 | 5..=7)) => {
                 let load = op < 4;
+                let fp = matches!(op, 1 | 5);
                 let width = if op & 1 == 0 { 4 } else { 8 };
                 let offset = match (quadrant, load, width) {
                     (0, _, 4) => bits(&[6, 10, 11, 12, 5]),
@@ -87,12 +89,17 @@ impl Reference {
                 let addr = base.wrapping_add(offset * width as u64);
                 if load {
                     dest = if quadrant == 0 { q } else { d };
-                    if dest == 0 {
+                    if fp {
+                        self.f[dest] = self.read(addr, width, 2)?;
+                        None
+                    } else if dest == 0 {
                         return Err(illegal);
+                    } else {
+                        Some(extend(self.read(addr, width, 2)?, width as u32 * 8))
                     }
-                    Some(extend(self.read(addr, width, 2)?, width as u32 * 8))
                 } else {
-                    let src = if quadrant == 0 { b } else { self.x[s] };
+                    let index = if quadrant == 0 { q } else { s };
+                    let src = if fp { self.f[index] } else { self.x[index] };
                     let at = self.physical(addr, width, 4)?;
                     object::pod::bytes_of_slice_mut(&mut self.ram)[at..at + width]
                         .copy_from_slice(&src.to_le_bytes()[..width]);

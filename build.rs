@@ -16,6 +16,8 @@ fn main() {
         "src/runtime/arm.rs",
         "src/runtime/rv64.rs",
         "src/rv64/atomic.rs",
+        "src/rv64/float.rs",
+        "vendor/softfloat-pure/src/softfloat",
         "src/sv39.rs",
         "src/arm_system.rs",
         "src/arm_system/mmu.rs",
@@ -100,6 +102,9 @@ fn main() {
     assert_eq!(dword(pe), 0x4550);
     assert_eq!(word(opt), 0x20b);
     let sections = opt + word(pe + 20);
+    // PE32+ import directory: the image runs without a Windows loader.
+    assert_eq!(dword(opt + 120), 0, "runtime imports");
+    assert_eq!(dword(opt + 124), 0, "runtime imports");
     for i in 0..word(pe + 6) {
         let s = sections + 40 * i;
         assert_eq!(dword(s + 12), dword(s + 20), "non-flat runtime section");

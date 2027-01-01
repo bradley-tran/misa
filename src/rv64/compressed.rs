@@ -1,4 +1,4 @@
-//! Expand the integer RV64C encodings into the existing RV64I decoder.
+//! Expand RV64C encodings into the integer and floating-point decoders.
 //! The caller retains the original length for fallthrough and C.JALR.
 
 const NOP: u32 = 0x13;
@@ -7,8 +7,17 @@ fn immediate(op: u32, rd: u32, f: u32, rs: u32, imm: u32) -> u32 {
     imm << 20 | rs << 15 | f << 12 | rd << 7 | op
 }
 
-fn store(base: u32, src: u32, f: u32, offset: u32) -> u32 {
-    (offset >> 5) << 25 | src << 20 | base << 15 | f << 12 | (offset & 31) << 7 | 0x23
+// FLD/FSD share the offset layouts of LD/SD.
+fn transfer(f: u32, base: u32, reg: u32, offset: u32) -> u32 {
+    let (op, width) = match f & 3 {
+        1 => (7, 3),
+        width => (3, width),
+    };
+    if f < 4 {
+        immediate(op, reg, width, base, offset)
+    } else {
+        (offset >> 5) << 25 | reg << 20 | base << 15 | width << 12 | (offset & 31) << 7 | 0x20 | op
+    }
 }
 
 pub(super) fn expand(half: u16) -> Option<u32> {
@@ -31,19 +40,14 @@ pub(super) fn expand(half: u16) -> Option<u32> {
             }
             immediate(0x13, reg, 0, 2, n)
         }
-        (0, 2 | 3 | 6 | 7) => {
-            // LW, LD, SW, SD
+        (0, 1..=3 | 5..=7) => {
             let offset = field(10, 3, 3)
                 | if f & 1 == 0 {
                     field(5, 1, 6) | field(6, 1, 2)
                 } else {
                     field(5, 2, 6)
                 };
-            if f < 4 {
-                immediate(3, reg, f, base, offset)
-            } else {
-                store(base, reg, f & 3, offset)
-            }
+            transfer(f, base, reg, offset)
         }
         (1, 0) if rd == 0 || imm == 0 => NOP,
         (1, 0) => immediate(0x13, rd, 0, rd, imm as u32), // ADDI
@@ -102,15 +106,15 @@ pub(super) fn expand(half: u16) -> Option<u32> {
         }
         (2, 0) if rd == 0 || shamt == 0 => NOP,
         (2, 0) => immediate(0x13, rd, 1, rd, shamt), // SLLI
-        (2, 2 | 3) if rd != 0 => {
-            // LWSP, LDSP
+        (2, 1..=3) if f == 1 || rd != 0 => {
+            // FLDSP may write f0. LWSP and LDSP reserve rd=x0.
             let offset = field(12, 1, 5)
                 | if f == 2 {
                     field(2, 2, 6) | field(4, 3, 2)
                 } else {
                     field(2, 3, 6) | field(5, 2, 3)
                 };
-            immediate(3, rd, f, 2, offset)
+            transfer(f, 2, rd, offset)
         }
         (2, 4) => match (h >> 12 & 1, rd, rs2) {
             (0, 0, 0) => return None,                        // reserved JR x0
@@ -119,15 +123,14 @@ pub(super) fn expand(half: u16) -> Option<u32> {
             (_, 0, _) => NOP,
             (add, _, _) => rs2 << 20 | (add * rd) << 15 | rd << 7 | 0x33, // MV, ADD
         },
-        (2, 6 | 7) => {
-            // SWSP, SDSP
+        (2, 5..=7) => {
             let offset = if f == 6 {
                 field(7, 2, 6) | field(9, 4, 2)
             } else {
                 field(7, 3, 6) | field(10, 3, 3)
             };
-            store(2, rs2, f & 3, offset)
+            transfer(f, 2, rs2, offset)
         }
-        _ => return None, // reserved, floating point, or a 32-bit prefix
+        _ => return None, // reserved or a 32-bit prefix
     })
 }

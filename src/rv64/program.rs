@@ -118,7 +118,7 @@ pub fn run(bytes: &[u8], backends: &[Backend]) -> Result<(), String> {
         let ctx = m.ctx();
         let pc = ctx.exec.key;
         let blocks = BLOCK_LIMIT - ctx.exec.left;
-        let state = (stop, pc, ctx.x, ctx.reservation);
+        let state = (stop, pc, ctx.x, ctx.reservation, ctx.f, ctx.fcsr);
         let ram = m.vm.ram();
         if let Some((expected, ref previous)) = first {
             if state != expected {

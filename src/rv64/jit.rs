@@ -1,4 +1,4 @@
-//! RV64IMAC to x64. RAX and RCX hold operands, RDX and R8 are scratch.
+//! RV64GC to x64. RAX and RCX hold operands, RDX and R8 are scratch.
 //! A faulting operation publishes its exact PC before any memory access.
 use super::*;
 use crate::execution::{
@@ -121,7 +121,7 @@ impl Block<'_> {
         }
     }
 
-    fn memory(&mut self, store: bool, f: u32, reg: u32) {
+    fn memory(&mut self, store: bool, f: u32, reg: u32, fp: bool) {
         let width = 1 << (f & 3);
         if width > 1 {
             self.code.emit(&[0xf6, 0xc1, width - 1]); // test cl, mask
@@ -144,9 +144,14 @@ impl Block<'_> {
                 .emit(&[0x48, 0x89, 0xca, 0x48, 0xc1, 0xe2, 25, 0x48, 0xc1, 0xea, 37]);
             self.plan.tlb_address(&mut self.code, self.backend, store);
         }
+        let slot = if fp {
+            field(offset_of!(Context, f) + reg as usize * 8)
+        } else {
+            x(reg)
+        };
         if store {
             // A refill clobbers volatile registers. Read the source last.
-            self.plan.read(&mut self.code, Ax, x(reg));
+            self.plan.read(&mut self.code, Ax, slot);
             self.code.emit(match f {
                 0 => &[0x88, 0x01],
                 1 => &[0x66, 0x89, 0x01],
@@ -154,10 +159,14 @@ impl Block<'_> {
                 3 => &[0x48, 0x89, 0x01],
                 _ => unreachable!(),
             });
+            self.code.put32(offset_of!(Context, reservation), 0);
         } else {
             self.code.emit(match f {
                 0 => &[0x48, 0x0f, 0xbe, 0x01],
                 1 => &[0x48, 0x0f, 0xbf, 0x01],
+                // FLW: mov eax,[rcx] / not eax / not rax. The 32-bit NOT
+                // clears the high half, the 64-bit NOT fills it with ones.
+                2 if fp => &[0x8b, 0x01, 0xf7, 0xd0, 0x48, 0xf7, 0xd0],
                 2 => &[0x48, 0x63, 0x01],
                 3 => &[0x48, 0x8b, 0x01],
                 4 => &[0x0f, 0xb6, 0x01],
@@ -165,7 +174,9 @@ impl Block<'_> {
                 6 => &[0x8b, 0x01],
                 _ => unreachable!(),
             });
-            self.write(reg);
+            if fp || reg != 0 {
+                self.plan.write(&mut self.code, slot, Ax);
+            }
         }
     }
 
@@ -246,14 +257,13 @@ impl Block<'_> {
                 self.jump(self.pc.wrapping_add_signed(delta.into()), 0, next);
                 return Some(true);
             }
-            0x03 if f <= 6 => {
+            0x03 | 0x07 if (op == 3 && f <= 6) || matches!(f, 2 | 3) => {
                 self.address(rs1, i);
-                self.memory(false, f, rd);
+                self.memory(false, f, rd, op == 7);
             }
-            0x23 if f <= 3 => {
+            0x23 | 0x27 if (op == 0x23 && f <= 3) || matches!(f, 2 | 3) => {
                 self.address(rs1, s);
-                self.memory(true, f, rs2);
-                self.code.put32(offset_of!(Context, reservation), 0);
+                self.memory(true, f, rs2, op == 0x27);
             }
             0x13 | 0x33 | 0x1b | 0x3b => {
                 let narrow = op & 8 != 0;
@@ -295,6 +305,15 @@ impl Block<'_> {
             0x73 if word == 0x0010_0073 => {
                 self.trap(3, self.pc);
                 return Some(true);
+            }
+            0x43 | 0x47 | 0x4b | 0x4f | 0x53 | 0x73 => {
+                self.key(self.pc);
+                self.plan.inline_instruction(
+                    &mut self.code,
+                    word,
+                    crate::whp::vectors().rv64_instruction,
+                    TRAP,
+                );
             }
             _ => return None,
         }

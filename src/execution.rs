@@ -126,6 +126,13 @@ impl Plan {
     // The helper commits the next key on success. A nonzero return asks
     // the leave stub to report the guest-specific terminal condition.
     pub fn instruction_at(&self, code: &mut Code, word: u32, address: u64, stop: u8) {
+        self.inline_instruction(code, word, address, stop);
+        code.dispatch();
+    }
+
+    // A successful helper with no control-flow or fetch effects may also
+    // resume directly at the next instruction in this translated block.
+    pub fn inline_instruction(&self, code: &mut Code, word: u32, address: u64, stop: u8) {
         code.emit(&[0xb9]); // mov ecx,word
         code.imm(word);
         self.helper(code, address);
@@ -133,7 +140,6 @@ impl Plan {
         let resume = code.jcc(4);
         code.stop(stop);
         code.patch(resume);
-        code.dispatch();
     }
 
     fn host(&self, field: Field) -> Option<u8> {

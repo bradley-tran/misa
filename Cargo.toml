@@ -1,6 +1,6 @@
 [package]
 name = "misa"
-version = "0.9.2"
+version = "0.9.3"
 edition = "2024"
 license-file = "LICENSE"
 description = "Experimental RV32, RV64 and ARMv5TE dynamic translation on Windows Hypervisor Platform"
@@ -11,6 +11,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(misa_host)'] }
 [dependencies]
 object = { version = "0.39", default-features = false, features = ["read_core", "elf", "unaligned"] }
 vm-fdt = "0.3.0"
+
+[dev-dependencies]
+era2m_softfloat = "=0.2.1"
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 crc32fast = "1.5"

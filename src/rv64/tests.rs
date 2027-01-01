@@ -5,6 +5,8 @@ use sv39::{Access::*, WINDOW, walk};
 const ELF: &[u8] = include_bytes!("../../tests/fixtures/rv64-checksum.elf");
 const ATOMICS: &[u8] = include_bytes!("../../tests/fixtures/rv64-atomics.elf");
 const COMPRESSED: &[u8] = include_bytes!("../../tests/fixtures/rv64-atomics-c.elf");
+const FLOAT: &[u8] = include_bytes!("../../tests/fixtures/rv64-float.elf");
+const FLOAT_RESULT: u64 = 0x4045_2000_0000_0000;
 const ATOMIC_RESULT: u64 = 0x0000_0001_8000_002a;
 const ENTRY: u64 = 0x1_0001_0000;
 const HIGH_HALF: u64 = 0xffff_ffc0_0000_0000;
@@ -166,8 +168,8 @@ fn reject_malformed_elf64_before_install() {
         (16, vec![3]),
         (18, vec![40]),
         (20, vec![2]),
-        (48, vec![2]),
-        (48, vec![4]),
+        (48, vec![6]),
+        (48, vec![7]),
         (52, vec![0]),
         (54, vec![0]),
         (DATA, vec![2]),
@@ -223,7 +225,7 @@ fn rvc_entry_must_be_aligned_and_fully_file_backed() {
     bytes[0x202a] = 0x13;
     bytes[64 + 40] = 0x30; // zero-fill cannot supply the missing half
     assert!(Image::load(&bytes).is_err());
-    for flags in [3, 5, 8, 17, 32, 0x8000_0001u32] {
+    for flags in [7, 8, 17, 32, 0x8000_0001u32] {
         let mut bad = COMPRESSED.to_vec();
         bad[48..52].copy_from_slice(&flags.to_le_bytes());
         assert!(elf::architecture(&bad).is_err());
@@ -344,5 +346,6 @@ fn sparse_pool_reuses_tables_and_bounds_exhaustion() {
     assert_eq!(used, 4);
 }
 
+mod float;
 #[cfg(misa_host)]
 mod whp;

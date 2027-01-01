@@ -1,4 +1,4 @@
-//! RV64 data refills, atomics and instruction fences run on the VP.
+//! RV64 data refills, atomics, instruction fences and FP run on the VP.
 use crate::{
     abi::*,
     stop,
@@ -8,6 +8,8 @@ use core::arch::asm;
 
 #[path = "../rv64/atomic.rs"]
 mod atomic;
+#[path = "../rv64/float.rs"]
+mod float;
 
 #[unsafe(no_mangle)]
 extern "C" fn rv64_instruction(word: u32) -> u32 {
@@ -21,9 +23,13 @@ extern "C" fn rv64_instruction(word: u32) -> u32 {
             ctx.stval = value;
             return 1;
         }
-    } else {
+    } else if word & 0x7f == 0x0f {
         // FENCE.I ends the block. Only instruction entry points are stale.
         crate::invalidate_mappings(true, false, ctx.exec.tlb_mask, false);
+    } else if float::execute(ctx, word).is_none() {
+        ctx.exec.fault_kind = 2;
+        ctx.stval = word.into();
+        return 1;
     }
     ctx.exec.key = ctx.exec.key.wrapping_add(4);
     0

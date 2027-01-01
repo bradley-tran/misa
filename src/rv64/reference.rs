@@ -4,10 +4,13 @@ use super::{Image, SP, Stop};
 use Stop::{Result as Done, Trap};
 
 mod compressed;
+mod float;
 
 pub(super) struct Reference {
     rvc: bool,
     pub x: [u64; 32],
+    pub f: [u64; 32],
+    pub fcsr: u32,
     pub pc: u64,
     pub ram: Vec<u64>,
     pub word: Option<u32>,
@@ -42,6 +45,8 @@ impl Reference {
         Self {
             rvc: image.rvc,
             x,
+            f: [0; 32],
+            fcsr: 0,
             pc: image.entry,
             ram: image.ram.clone(),
             word: None,
@@ -164,7 +169,7 @@ impl Reference {
         self.standard(w, pc.wrapping_add(4))
     }
 
-    fn standard(&mut self, w: u64, fallthrough: u64) -> Result<(), Stop> {
+    pub(super) fn standard(&mut self, w: u64, fallthrough: u64) -> Result<(), Stop> {
         let pc = self.pc;
         let illegal = Trap(2, w);
         let rd = ((w >> 7) & 31) as usize;
@@ -216,10 +221,24 @@ impl Reference {
                     n
                 })
             }
-            0x23 if f < 4 => {
+            0x07 if matches!(f, 2 | 3) => {
+                let raw = self.read(a.wrapping_add(imm), 1 << f, 2)?;
+                self.f[rd] = if f == 2 {
+                    raw | 0xffff_ffff_0000_0000
+                } else {
+                    raw
+                };
+                None
+            }
+            0x23 | 0x27 if f < 4 && (op == 0x23 || f >= 2) => {
                 let width = 1 << f;
                 let offset = extend(top * 32 + rd as u64, 12);
                 let at = self.physical(a.wrapping_add(offset), width, 4)?;
+                let b = if op == 0x27 {
+                    self.f[(w >> 20 & 31) as usize]
+                } else {
+                    b
+                };
                 object::pod::bytes_of_slice_mut(&mut self.ram)[at..at + width]
                     .copy_from_slice(&b.to_le_bytes()[..width]);
                 self.reservation = None;
@@ -272,6 +291,25 @@ impl Reference {
             0x73 if w == 0x73 && self.x[17] == 0x4d49_5341 => return Err(Done(self.x[10])),
             0x73 if w == 0x73 => return Err(Trap(9, 0)),
             0x73 if w == 0x0010_0073 => return Err(Trap(3, pc)),
+            0x73 => {
+                let (mask, shift) = match w >> 20 {
+                    1 => (0x1f, 0),
+                    2 => (0xe0, 5),
+                    3 => (0xff, 0),
+                    _ => return Err(illegal),
+                };
+                let old = self.fcsr & mask;
+                let source = if f & 4 == 0 { a } else { w >> 15 & 31 };
+                let bits = (source as u32) << shift & mask;
+                self.fcsr = match f & 3 {
+                    1 => (self.fcsr & !mask) | bits,
+                    2 => self.fcsr | bits,
+                    3 => self.fcsr & !bits,
+                    _ => return Err(illegal),
+                };
+                Some(u64::from(old >> shift))
+            }
+            0x43 | 0x47 | 0x4b | 0x4f | 0x53 => self.floating(w)?,
             _ => return Err(illegal),
         };
         if !self.rvc && next & 3 != 0 {

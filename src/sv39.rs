@@ -22,6 +22,8 @@ pub struct Context {
     pub shadow_pages: usize,
     // Aligned PA with the LR width (funct3 = 2 or 3) in bits 1:0. Zero is invalid.
     pub reservation: u32,
+    pub fcsr: u32,
+    pub f: [u64; 32],
 }
 
 const _: () = assert!(size_of::<Context>() <= PAGE);

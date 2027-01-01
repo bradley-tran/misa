@@ -1,4 +1,4 @@
-//! Freestanding RV64IMAC programs with loader-owned Sv39 tables.
+//! Freestanding RV64GC programs with loader-owned Sv39 tables.
 use crate::{
     abi::*,
     elf,
@@ -21,6 +21,8 @@ pub use program::run;
 mod atomic;
 #[cfg(any(misa_host, test))]
 mod compressed;
+#[cfg(test)]
+mod float;
 #[cfg(test)]
 mod reference;
 #[cfg(test)]

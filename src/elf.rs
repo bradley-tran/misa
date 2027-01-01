@@ -47,9 +47,13 @@ pub fn architecture(bytes: &[u8]) -> Result<Arch, String> {
 
 pub(crate) fn rv64_header(bytes: &[u8]) -> Result<&FileHeader64<LE>, String> {
     let h = header::<FileHeader64<LE>>(bytes)?;
-    if h.e_machine(LE) != EM_RISCV || h.e_flags(LE) & !EF_RISCV_RVC != 0 {
+    let flags = h.e_flags(LE);
+    if h.e_machine(LE) != EM_RISCV
+        || flags & !(EF_RISCV_RVC | EF_RISCV_FLOAT_ABI) != 0
+        || flags & EF_RISCV_FLOAT_ABI == EF_RISCV_FLOAT_ABI_QUAD
+    {
         return Err(
-            "expected a little-endian RV64IMAC static executable (ELF64, LP64, flags 0 or RVC)"
+            "expected a little-endian RV64GC static executable (ELF64, LP64/LP64F/LP64D, optional RVC)"
                 .into(),
         );
     }

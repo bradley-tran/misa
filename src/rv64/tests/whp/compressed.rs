@@ -33,9 +33,7 @@ fn arithmetic_hints_and_illegal_encodings() {
         &[(8, 0x8000_0000), (9, 0x7fff_ffff)],
         Trap(3, pc + 2 * (code.len() - 1) as u64),
     );
-    for h in [
-        0, 0x2000, 0xa000, 0x2001, 0x6101, 0x9c41, 0x4002, 0x6002, 0x8002, 0xa002,
-    ] {
+    for h in [0, 0x2001, 0x6101, 0x9c41, 0x4002, 0x6002, 0x8002] {
         let r = check(
             &mixed(pc, &[0x0505, h, 0xffff], &[]),
             &[],
@@ -157,7 +155,13 @@ fn split_fetch_permissions_and_precise_faults() {
 #[ignore = "requires an active WHP hypervisor"]
 fn compressed_store_consumes_reservation() {
     let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
-    for (h, result) in [(0xe00c, 1), (0x6008, 0), (0x0001, 0)] {
+    for (h, result) in [
+        (0xe00c, 1),
+        (0x6008, 0),
+        (0xa000, 1),
+        (0x2000, 0),
+        (0x0001, 0),
+    ] {
         // LR.D, compressed store/load/NOP, SC.D, ECALL
         let code = [0x302f, 0x1004, h, 0x352f, 0x18b4, 0x0073, 0];
         let p = mixed(ENTRY, &code, &[(HIGH_HALF, R | W, &[])]);

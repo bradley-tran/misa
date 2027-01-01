@@ -5,6 +5,7 @@ use Stop::{Result as Done, Trap};
 
 mod atomics;
 mod compressed;
+mod float;
 
 const END: u32 = 0x0010_0073; // EBREAK
 const DATA_VA: u64 = (HIGH + STATE) as u64;
@@ -44,6 +45,16 @@ fn compare(m: &mut Machine, r: &Reference, backend: Backend) {
     assert_eq!(
         ctx.x, r.x,
         "{backend:?} registers at PC {:#x}, word {:x?}",
+        r.pc, r.word
+    );
+    assert_eq!(
+        ctx.f, r.f,
+        "{backend:?} FP registers at PC {:#x}, word {:x?}",
+        r.pc, r.word
+    );
+    assert_eq!(
+        ctx.fcsr, r.fcsr,
+        "{backend:?} fcsr at PC {:#x}, word {:x?}",
         r.pc, r.word
     );
     let actual = m.vm.ram();
@@ -296,7 +307,7 @@ fn terminal_exceptions_and_unsupported_encodings() {
     for word in [
         0x200f,
         0x2f,
-        0x13_0053,
+        0x0400_0053, // FADD.H
         0x3000_1073,
         0x0200_101b,
         0x0200_103b,

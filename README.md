@@ -8,7 +8,7 @@ Misa boots [RV32 Linux](#boot-linux) and [ARM Linux](#boot-arm-linux)
 into persistent BusyBox shells with separate writable disks.
 You can [save a running shell](#save-and-resume-linux) and resume it in
 another process, including its open files, pending input and virtual clock.
-It also runs freestanding RV32IMA, [RV64IMAC](#run-an-rv64-program) and
+It also runs freestanding RV32IMA, [RV64GC](#run-an-rv64-program) and
 [ARMv5TE](#run-an-arm-program) programs.
 ARM programs can mix ARM and Thumb functions and use ARMv5TE DSP arithmetic.
 `misa run` and [`misa run-s`](#run-a-supervisor-program) detect the architecture
@@ -27,6 +27,8 @@ fixed Sv39 mappings. The checksum and [Rust atomics example](tests/fixtures/rv64
 run above 4 GiB on shadow paging and all three software TLB sizes.
 The [compressed build](#run-an-rv64-program) of the atomics example mixes
 16-bit and 32-bit instructions in 114 bytes of guest code.
+The [floating-point example](tests/fixtures/rv64-float.rs) uses both
+precisions and checks dynamic rounding and the inexact flag inside WHP.
 Both canonical halves of the address space are available within a
 4 MiB physical memory budget.
 
@@ -812,18 +814,34 @@ cargo run --locked --release -- run tests/fixtures/rv64-atomics-c.elf --backend 
 Both builds return `0x000000018000002a`. The [v0.9.2 comparison](ROADMAP.md#v092--run-freestanding-rv64imac-programs-complete)
 measures guest code size and generated x64 bytes separately.
 
+To try single and double precision with the LP64D calling convention, run
+
+```powershell
+cargo run --locked --release -- run tests/fixtures/rv64-float.elf --backend all
+```
+
+Expect `result = 0x4045200000000000` on each backend. The
+[Rust program](tests/fixtures/rv64-float.rs) computes `1.5 × 4 + 0.5` in
+single precision, widens 6.5 to double precision and squares it. It sets
+`frm` to round upward, converts 42.25 to the integer 43 and checks that
+only the inexact flag is set. It returns the original 64 bits of 42.25.
+The [v0.9.3 results](ROADMAP.md#v093--run-freestanding-rv64gc-programs-complete)
+include the translated code size and WHP return count.
+
 Use `misa run program.elf` for shadow paging or select `--backend tlb64`,
 `tlb256`, `tlb1024` or `all`. The last option compares the outcome,
-full PC, integer registers, reservation and all guest RAM including
-page tables across independent partitions.
+full PC, integer and floating-point registers, `fcsr`, reservation and
+all guest RAM including page tables across independent partitions.
 
 ### RV64 guest contract
 
-- Supply a static little-endian RISC-V ELF64 executable (`ET_EXEC`, LP64).
-  With zero ELF flags Misa runs RV64IMA with four-byte instructions and
-  word-aligned PCs. Set [`EF_RISCV_RVC`](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/)
-  (`0x1`) for RV64IMAC. In this mode both 16-bit and 32-bit instructions
-  can start at any even address. All other flags are rejected. The complete
+- Supply a static little-endian RISC-V ELF64 executable (`ET_EXEC`).
+  The [ELF flags](https://docs.riscv.org/reference/abi/v1.0/riscv-elf-object-files.html)
+  select LP64 (`0x0`), LP64F (`0x2`) or LP64D (`0x4`). All three can use
+  F and D. Without `EF_RISCV_RVC`, instructions occupy four bytes and PCs
+  must be word-aligned. Add `EF_RISCV_RVC` (`0x1`) to allow both 16-bit and
+  32-bit instructions at any even address. Misa rejects all other flag
+  combinations, including the quad-precision calling convention. The complete
   entry instruction must be in executable file data. Dynamic loading,
   TLS, runtime relocation and Linux system calls are unsupported.
 - The [loader](src/rv64.rs) maps each `PT_LOAD` at its virtual address
@@ -840,11 +858,36 @@ page tables across independent partitions.
   calls, breakpoints and faults report PC, `scause` and `stval` and fail
   the command. Execution is limited to 100,000 blocks.
 - The [translator](src/rv64/jit.rs) supports `FENCE.I` in both modes.
-  The [RV64C decoder](src/rv64/compressed.rs) expands the integer forms
-  of the [C extension](https://docs.riscv.org/reference/isa/v20260120/unpriv/c-st-ext.html).
+  The [RV64C decoder](src/rv64/compressed.rs) expands the integer instructions
+  and double-precision transfers in the
+  [C extension](https://docs.riscv.org/reference/isa/v20260120/unpriv/c-st-ext.html).
   Hints act as no-ops. Illegal compressed instructions report their
-  original 16 bits in `stval`. Misaligned data accesses trap. Floating-point,
-  CSR and privileged instructions are unsupported. RV64 accepts only `run`.
+  original 16 bits in `stval`. Misaligned data accesses trap.
+  Privileged instructions are unsupported. RV64 accepts only `run`.
+
+### RV64 floating point
+
+All 32 floating-point registers start with 64 zero bits. `f0` is writable.
+Single-precision results have all ones in the upper 32 bits (NaN boxing).
+Single-precision computations treat an incorrectly boxed operand as a
+canonical quiet NaN. Stores and register moves preserve the raw payload,
+including the low word of a malformed box.
+
+All six Zicsr instructions can access `fflags` (CSR 1), `frm` (CSR 2) and
+`fcsr` (CSR 3). They share one initially zero value. Bits 4–0 hold the
+accrued flags and bits 7–5 select the dynamic rounding mode. Higher bits
+read as zero and ignore writes. Access to any other CSR traps.
+The [floating-point helper](src/rv64/float.rs) supports all five rounding
+modes and starts with round to nearest, ties to even. A reserved rounding
+mode traps as an illegal instruction when selected by an operation.
+Arithmetic exceptions set sticky flags without trapping.
+
+The [partition runtime](src/runtime/rv64.rs) executes register operations
+using the [vendored SoftFloat core](vendor/softfloat-pure/README.md).
+Successful operations continue in the same translated block. Generated
+loads and stores use the same shadow and TLB paths as integer accesses,
+including `C.FLD`, `C.FSD`, `C.FLDSP` and `C.FSDSP`. A committed
+floating-point store clears an LR reservation.
 
 ### RV64 atomics and instruction fences
 
@@ -1223,7 +1266,7 @@ suffix. CP15 operations, refills and exception delivery run inside WHP.
 
 ## Rebuild the examples
 
-All thirteen ELFs are included for normal builds and tests.
+All fifteen ELFs are included for normal builds and tests.
 The [RV32 build script](tests/fixtures/build.ps1) uses Rust's bundled
 assembler and linker. It enables M, A, Zicsr and Zifencei for both supervisor
 examples. To regenerate the three RV32 binaries with Rust 1.100.1, run
@@ -1234,14 +1277,14 @@ rustup target add riscv32i-unknown-none-elf
 .\tests\fixtures\build.ps1
 ```
 
-To regenerate all three RV64 ELFs with Rust 1.100.1, use the distributed
-IMAC target. The [build script](tests/fixtures/build-rv64.ps1) disables
-linker relaxation for all three and disables atomics for the checksum.
-It builds the atomics example twice with Zifencei, enabling compressed
-instructions only for `rv64-atomics-c.elf`.
+To regenerate all four RV64 ELFs with Rust 1.100.1, install the IMAC and
+GC targets. The [build script](tests/fixtures/build-rv64.ps1) disables
+linker relaxation for all four. It uses IMAC for the checksum with
+atomics disabled and for the atomics example with and without compressed
+instructions. The floating-point example uses the GC target's LP64D ABI.
 
 ```powershell
-rustup target add riscv64imac-unknown-none-elf
+rustup target add riscv64imac-unknown-none-elf riscv64gc-unknown-none-elf
 .\tests\fixtures\build-rv64.ps1
 ```
 
@@ -1487,7 +1530,7 @@ Windows console with a fresh working directory under `target/misa-linux/`.
 
 `cargo test` runs host-side tests, including all three RV32 ELFs in an
 [independent Rust interpreter](src/reference.rs) with its own Sv32 walker,
-all three RV64 ELFs in the [RV64 interpreter](src/rv64/reference.rs)
+all four RV64 ELFs in the [RV64 interpreter](src/rv64/reference.rs)
 and all eight ARM ELFs in the [ARM interpreter](src/arm/reference.rs).
 The release run with ignored tests also creates WHP partitions.
 [Differential tests](src/reference/whp.rs) compare the JIT with the
@@ -1517,6 +1560,12 @@ The [compressed interpreter](src/rv64/reference/compressed.rs) independently
 checks all 65,536 halfword patterns against the decoder. The [RV64C WHP
 tests](src/rv64/tests/whp/compressed.rs) cover halfword targets, split
 fetches and reservation clearing.
+The [floating-point interpreter](src/rv64/reference/float.rs) uses a
+separate arithmetic implementation, `era2m_softfloat`, with its RISC-V
+policy. [Host tests](src/rv64/tests/float.rs) compare raw results and
+flags across all rounding modes. [WHP tests](src/rv64/tests/whp/float.rs)
+also cover changes to `frm` on a cache hit, precise faults, NaN boxing
+and reservation clearing on compressed and full-width stores.
 
 The [ARM differential tests](src/arm/program/tests.rs) cover shadow and
 TLB256 with memory-backed registers and with r0–r7 pinned. They compare

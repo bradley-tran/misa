@@ -8,8 +8,33 @@ pub(super) struct Machine {
     pub vm: FlatVm,
     plan: Plan,
     backend: Backend,
+    rvc: bool,
     pub translations: usize,
     pub returns: usize,
+}
+
+// A normal block can use the rest of this physical page. Only a block
+// starting on a split instruction may touch another page's accessed bit.
+fn fetch<'a>(
+    ram: &'a mut [u64],
+    pc: u64,
+    rvc: bool,
+    split: &'a mut [u8; 4],
+) -> Result<&'a [u8], Stop> {
+    let at = sv39::walk(ram, pc, Access::Fetch)
+        .map_err(|cause| Stop::Trap(cause, pc))?
+        .pa;
+    let remaining = PAGE - at % PAGE;
+    if rvc && remaining == 2 && object::pod::bytes_of_slice(ram)[at] & 3 == 3 {
+        split[..2].copy_from_slice(&object::pod::bytes_of_slice(ram)[at..at + 2]);
+        let next = pc.wrapping_add(2);
+        let second =
+            sv39::walk(ram, next, Access::Fetch).map_err(|cause| Stop::Trap(cause, next))?;
+        split[2..].copy_from_slice(&object::pod::bytes_of_slice(ram)[second.pa..second.pa + 2]);
+        Ok(split)
+    } else {
+        Ok(&object::pod::bytes_of_slice(ram)[at..at + remaining])
+    }
 }
 
 impl Machine {
@@ -23,6 +48,7 @@ impl Machine {
             vm,
             plan,
             backend,
+            rvc: image.rvc,
             translations: 0,
             returns: 0,
         };
@@ -41,16 +67,15 @@ impl Machine {
         let ram = self.vm.ram();
         // SAFETY: the VM reserves a page-aligned, whole number of pages.
         let (_, frames, _) = unsafe { ram.align_to_mut::<u64>() };
-        let at = match sv39::walk(frames, pc, Access::Fetch) {
-            Ok(hit) => hit.pa,
-            Err(cause) => {
+        let mut split = [0; 4];
+        let bytes = match fetch(frames, pc, self.rvc, &mut split) {
+            Ok(bytes) => bytes,
+            Err(stop) => {
                 self.vm.context().left -= 1;
-                return Ok(Some(Stop::Trap(cause, pc)));
+                return Ok(Some(stop));
             }
         };
-        let n = limit.min((PAGE - at % PAGE) / 4);
-        let words = ram[at..at + 4 * n].as_chunks::<4>().0;
-        let code = jit::block(words, pc, &self.plan, self.backend);
+        let code = jit::block(bytes, pc, self.rvc, limit, &self.plan, self.backend);
         self.vm.install(pc, &code, 0..0)?;
         self.translations += 1;
         Ok(None)

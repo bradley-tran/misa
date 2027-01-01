@@ -47,9 +47,10 @@ pub fn architecture(bytes: &[u8]) -> Result<Arch, String> {
 
 pub(crate) fn rv64_header(bytes: &[u8]) -> Result<&FileHeader64<LE>, String> {
     let h = header::<FileHeader64<LE>>(bytes)?;
-    if h.e_machine(LE) != EM_RISCV || h.e_flags(LE) != 0 {
+    if h.e_machine(LE) != EM_RISCV || h.e_flags(LE) & !EF_RISCV_RVC != 0 {
         return Err(
-            "expected a little-endian RV64IMA static executable (ELF64, LP64, zero flags)".into(),
+            "expected a little-endian RV64IMAC static executable (ELF64, LP64, flags 0 or RVC)"
+                .into(),
         );
     }
     Ok(h)
@@ -65,9 +66,12 @@ pub(crate) fn load_segments<'a, H: FileHeader<Endian = LE>>(
     let entry: u64 = header.e_entry(LE).into();
     let thumb = header.e_machine(LE) == EM_ARM && entry & 1 != 0;
     let pc = if thumb { entry & !1 } else { entry };
-    let width = if thumb { 2 } else { 4 };
+    let rvc = header.is_type_64() && header.e_flags(LE) & EF_RISCV_RVC != 0;
+    let width = if thumb || rvc { 2 } else { 4 };
     let mut ranges = BTreeMap::new();
     let mut executable_entry = false;
+    let mut needs_second = false;
+    let mut executable_second = false;
     for ph in header
         .program_headers(LE, bytes)
         .map_err(|e| e.to_string())?
@@ -122,16 +126,22 @@ pub(crate) fn load_segments<'a, H: FileHeader<Endian = LE>>(
             ranges.insert(va, end);
         }
         install(ph.p_vaddr(LE), ph.p_memsz(LE), flags, data)?;
-        if flags & PF_X != 0
-            && pc >= va
-            && (pc - va)
-                .checked_add(width)
-                .is_some_and(|end| end <= data.len() as u64)
-        {
-            executable_entry = true;
+        if flags & PF_X != 0 {
+            let contains = |addr: u64| {
+                addr.checked_sub(va)
+                    .and_then(|offset| offset.checked_add(width))
+                    .is_some_and(|end| end <= data.len() as u64)
+            };
+            if contains(pc) {
+                executable_entry = true;
+                needs_second = rvc && data[(pc - va) as usize] & 3 == 3;
+            }
+            // The second halfword can live in a different executable segment,
+            // even one that precedes the entry segment in the header table.
+            executable_second |= rvc && contains(pc.wrapping_add(2));
         }
     }
-    if !executable_entry || (!thumb && entry & 3 != 0) {
+    if !executable_entry || (needs_second && !executable_second) || pc & (width - 1) != 0 {
         return Err(format!("invalid executable entry point {:#010x}", entry));
     }
     Ok(())

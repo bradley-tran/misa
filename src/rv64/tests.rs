@@ -4,6 +4,7 @@ use sv39::{Access::*, WINDOW, walk};
 
 const ELF: &[u8] = include_bytes!("../../tests/fixtures/rv64-checksum.elf");
 const ATOMICS: &[u8] = include_bytes!("../../tests/fixtures/rv64-atomics.elf");
+const COMPRESSED: &[u8] = include_bytes!("../../tests/fixtures/rv64-atomics-c.elf");
 const ATOMIC_RESULT: u64 = 0x0000_0001_8000_002a;
 const ENTRY: u64 = 0x1_0001_0000;
 const HIGH_HALF: u64 = 0xffff_ffc0_0000_0000;
@@ -24,14 +25,23 @@ fn leaf(ram: &[u64], va: u64) -> usize {
 
 #[test]
 fn atomic_image_and_interpreter() {
-    let image = Image::load(ATOMICS).unwrap();
+    for (bytes, rvc) in [(ATOMICS, false), (COMPRESSED, true)] {
+        check_atomics(bytes, rvc);
+    }
+}
+
+fn check_atomics(bytes: &[u8], rvc: bool) {
+    let image = Image::load(bytes).unwrap();
+    assert_eq!(image.rvc, rvc);
     assert_eq!(image.entry, ENTRY);
     let mut r = Reference::new(&image);
     let mut operations = BTreeSet::new();
     let mut fences = 0;
+    let mut saw_short = false;
     for _ in 0..128 {
         let stop = r.step().err();
         let w = r.word.unwrap();
+        saw_short |= w & 3 != 3;
         if w & 127 == 0x2f {
             operations.insert((w >> 27, w >> 12 & 7));
         } else if w == 0x100f {
@@ -42,6 +52,7 @@ fn atomic_image_and_interpreter() {
             // AMOADD.W, LR.D and SC.D must actually execute.
             assert_eq!(operations, BTreeSet::from([(0, 2), (2, 3), (3, 3)]));
             assert_eq!(fences, 1);
+            assert_eq!(saw_short, rvc);
             return;
         }
     }
@@ -53,7 +64,7 @@ fn atomic_permissions_and_dirty_bits() {
     let mut b = Builder::default();
     b.segment(HIGH_HALF, 8, R | W, &[42]).unwrap();
     b.segment(ENTRY, 8, R, &[]).unwrap();
-    let mut ram = b.finish(ENTRY).ram;
+    let mut ram = b.finish(ENTRY, false).ram;
     let mut c = sv39::Context::default();
     let slot = leaf(&ram, HIGH_HALF);
     let at = (ram[slot] >> 10) as usize * 512;
@@ -91,7 +102,7 @@ fn atomic_permissions_and_dirty_bits() {
 fn amo_results_with_signed_and_unsigned_operands() {
     let mut b = Builder::default();
     b.segment(0, 8, R | W, &[]).unwrap();
-    let mut ram = b.finish(0).ram;
+    let mut ram = b.finish(0, false).ram;
     let at = walk(&mut ram, 0, Load).unwrap().pa / 8;
     let mut c = sv39::Context::default();
     // In either width, the old value has its sign bit set and the
@@ -155,7 +166,7 @@ fn reject_malformed_elf64_before_install() {
         (16, vec![3]),
         (18, vec![40]),
         (20, vec![2]),
-        (48, vec![1]),
+        (48, vec![2]),
         (48, vec![4]),
         (52, vec![0]),
         (54, vec![0]),
@@ -197,6 +208,48 @@ fn reject_malformed_elf64_before_install() {
 }
 
 #[test]
+fn rvc_entry_must_be_aligned_and_fully_file_backed() {
+    let mut bytes = ELF.to_vec();
+    let entry = ENTRY + 0x102a; // last halfword of the executable segment
+    bytes[24..32].copy_from_slice(&entry.to_le_bytes());
+    bytes[0x202a..0x202c].copy_from_slice(&0x9002u16.to_le_bytes());
+    assert!(Image::load(&bytes).is_err());
+    bytes[48] = 1;
+    let image = Image::load(&bytes).unwrap();
+    assert_eq!(Reference::new(&image).step(), Err(Stop::Trap(3, entry)));
+    bytes[24..32].copy_from_slice(&(ENTRY + 1).to_le_bytes());
+    assert!(Image::load(&bytes).is_err());
+    bytes[24..32].copy_from_slice(&entry.to_le_bytes());
+    bytes[0x202a] = 0x13;
+    bytes[64 + 40] = 0x30; // zero-fill cannot supply the missing half
+    assert!(Image::load(&bytes).is_err());
+    for flags in [3, 5, 8, 17, 32, 0x8000_0001u32] {
+        let mut bad = COMPRESSED.to_vec();
+        bad[48..52].copy_from_slice(&flags.to_le_bytes());
+        assert!(elf::architecture(&bad).is_err());
+    }
+}
+
+#[test]
+fn rvc_entry_spans_distinct_executable_segments() {
+    let mut bytes = ELF.to_vec();
+    let entry = ENTRY + 4094;
+    bytes[48] = 1;
+    bytes[24..32].copy_from_slice(&entry.to_le_bytes());
+    for offset in [64 + 32, 64 + 40] {
+        bytes[offset..offset + 8].copy_from_slice(&4096u64.to_le_bytes());
+    }
+    bytes[DATA + 16..DATA + 24].copy_from_slice(&(ENTRY + 4096).to_le_bytes());
+    bytes[0x1ffe..0x2000].copy_from_slice(&0x0073u16.to_le_bytes());
+    bytes[0x3000..0x3002].copy_from_slice(&0x0010u16.to_le_bytes());
+    assert!(Image::load(&bytes).is_err()); // second segment lacks X
+    bytes[DATA + 4] = 1;
+    bytes[64..DATA + 56].rotate_left(56);
+    let image = Image::load(&bytes).unwrap();
+    assert_eq!(Reference::new(&image).step(), Err(Stop::Trap(3, entry)));
+}
+
+#[test]
 fn fixed_permissions_ad_bits_and_canonical_boundaries() {
     let mut ram = Image::load(ELF).unwrap().ram;
     assert_eq!(walk(&mut ram, ENTRY, Store), Err(15));
@@ -220,7 +273,7 @@ fn fixed_permissions_ad_bits_and_canonical_boundaries() {
     b.segment((1 << 38) - 1, 1, R, &[1]).unwrap();
     b.segment(HIGH_HALF, 1, X, &[2]).unwrap();
     b.segment(u64::MAX, 1, R, &[3]).unwrap();
-    let mut ram = b.finish(HIGH_HALF).ram;
+    let mut ram = b.finish(HIGH_HALF, false).ram;
     for (addr, access, value) in [
         ((1 << 38) - 1, Load, 1),
         (HIGH_HALF, Fetch, 2),
@@ -236,7 +289,7 @@ fn fixed_permissions_ad_bits_and_canonical_boundaries() {
 fn malformed_tables_and_out_of_range_ppns_never_set_ad() {
     let mut b = Builder::default();
     b.segment(0, 4, R | W, &[]).unwrap();
-    let good = b.finish(0).ram;
+    let good = b.finish(0, false).ram;
     let mid = (good[0] >> 10) as usize * 512;
     let leaf = (good[mid] >> 10) as usize * 512;
     for (slot, bits, cause) in [

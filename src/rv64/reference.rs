@@ -3,7 +3,10 @@
 use super::{Image, SP, Stop};
 use Stop::{Result as Done, Trap};
 
+mod compressed;
+
 pub(super) struct Reference {
+    rvc: bool,
     pub x: [u64; 32],
     pub pc: u64,
     pub ram: Vec<u64>,
@@ -37,6 +40,7 @@ impl Reference {
         let mut x = [0; 32];
         x[2] = SP;
         Self {
+            rvc: image.rvc,
             x,
             pc: image.entry,
             ram: image.ram.clone(),
@@ -146,8 +150,22 @@ impl Reference {
     fn execute(&mut self) -> Result<(), Stop> {
         self.word = None;
         let pc = self.pc;
-        let w = self.read(pc, 4, 8)?;
+        let w = if self.rvc {
+            let low = self.read(pc, 2, 8)?;
+            if low & 3 != 3 {
+                self.word = Some(low as u32);
+                return self.compressed(low);
+            }
+            low | self.read(pc.wrapping_add(2), 2, 8)? << 16
+        } else {
+            self.read(pc, 4, 8)?
+        };
         self.word = Some(w as u32);
+        self.standard(w, pc.wrapping_add(4))
+    }
+
+    fn standard(&mut self, w: u64, fallthrough: u64) -> Result<(), Stop> {
+        let pc = self.pc;
         let illegal = Trap(2, w);
         let rd = ((w >> 7) & 31) as usize;
         let a = self.x[(w >> 15 & 31) as usize];
@@ -155,7 +173,7 @@ impl Reference {
         let f = (w >> 12 & 7) as u32;
         let top = w >> 25;
         let imm = extend(w >> 20, 12);
-        let mut next = pc.wrapping_add(4);
+        let mut next = fallthrough;
         let op = w & 127;
         let value = match op {
             0x37 => Some(extend(w & !4095, 32)),
@@ -164,11 +182,11 @@ impl Reference {
                 let offset =
                     (w >> 31 << 20) | (w & 0xff000) | ((w >> 20 & 1) << 11) | (w >> 20 & 0x7fe);
                 next = pc.wrapping_add(extend(offset, 21));
-                Some(pc.wrapping_add(4))
+                Some(fallthrough)
             }
             0x67 if f == 0 => {
                 next = a.wrapping_add(imm) & !1;
-                Some(pc.wrapping_add(4))
+                Some(fallthrough)
             }
             0x63 => {
                 let take = match f {
@@ -256,7 +274,7 @@ impl Reference {
             0x73 if w == 0x0010_0073 => return Err(Trap(3, pc)),
             _ => return Err(illegal),
         };
-        if next & 3 != 0 {
+        if !self.rvc && next & 3 != 0 {
             return Err(Trap(0, next));
         }
         if let Some(n) = value

@@ -34,7 +34,7 @@ fn run() -> Result<(), String> {
         "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa run <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa run-s <program.elf> [--machine rv32-sbi] [--backend shadow|tlb64|tlb256|tlb1024|all]
-           RV64IMA + FENCE.I ELF64 supports run only, with all four backends
+           RV64IMAC + FENCE.I ELF64 supports run only, with all four backends
            ARM ELF supports shadow, tlb256 or all for both commands
            --machine rv32-sbi requires an RV32 supervisor ELF
        misa linux <Image> [--shell|--timer|--smoke] [--ram-only] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
@@ -145,7 +145,7 @@ fn run_elf(path: &str, backends: &[abi::Backend], mode: ElfMode) -> Result<(), S
     if arch == elf::Arch::Rv64 {
         if mode != ElfMode::Program {
             return Err(format!(
-                "{path}: RV64 supervisor execution is unsupported, use run for freestanding RV64IMA programs"
+                "{path}: RV64 supervisor execution is unsupported, use run for freestanding RV64IMAC programs"
             ));
         }
         return rv64::run(&bytes, backends).map_err(|e| format!("{path}: {e}"));

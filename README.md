@@ -8,7 +8,7 @@ Misa boots [RV32 Linux](#boot-linux) and [ARM Linux](#boot-arm-linux)
 into persistent BusyBox shells with separate writable disks.
 You can [save a running shell](#save-and-resume-linux) and resume it in
 another process, including its open files, pending input and virtual clock.
-It also runs freestanding RV32IMA, [RV64IMA](#run-an-rv64-program) and
+It also runs freestanding RV32IMA, [RV64IMAC](#run-an-rv64-program) and
 [ARMv5TE](#run-an-arm-program) programs.
 ARM programs can mix ARM and Thumb functions and use ARMv5TE DSP arithmetic.
 `misa run` and [`misa run-s`](#run-a-supervisor-program) detect the architecture
@@ -25,6 +25,8 @@ whether the x64 MMU can accelerate RISC-V Sv32, Sv39 and ARMv5TE data accesses.
 The [RV64 runner](src/rv64/program.rs) loads static ELF64 programs into
 fixed Sv39 mappings. The checksum and [Rust atomics example](tests/fixtures/rv64-atomics.rs)
 run above 4 GiB on shadow paging and all three software TLB sizes.
+The [compressed build](#run-an-rv64-program) of the atomics example mixes
+16-bit and 32-bit instructions in 114 bytes of guest code.
 Both canonical halves of the address space are available within a
 4 MiB physical memory budget.
 
@@ -801,6 +803,15 @@ Expect `result = 0x000000018000002a` on each backend. The
 half of an `AtomicU64`, checks that a second compare-exchange with the
 old expected value fails, executes `FENCE.I` and returns the stored value.
 
+To run the same Rust source with compressed instructions enabled, use
+
+```powershell
+cargo run --locked --release -- run tests/fixtures/rv64-atomics-c.elf --backend all
+```
+
+Both builds return `0x000000018000002a`. The [v0.9.2 comparison](ROADMAP.md#v092--run-freestanding-rv64imac-programs-complete)
+measures guest code size and generated x64 bytes separately.
+
 Use `misa run program.elf` for shadow paging or select `--backend tlb64`,
 `tlb256`, `tlb1024` or `all`. The last option compares the outcome,
 full PC, integer registers, reservation and all guest RAM including
@@ -808,10 +819,13 @@ page tables across independent partitions.
 
 ### RV64 guest contract
 
-- Supply a static little-endian RISC-V ELF64 executable for RV64IMA and
-  LP64 (`ET_EXEC`, zero ELF flags). Use four-byte instructions and a
-  word-aligned entry in executable file data. Dynamic loading, TLS,
-  runtime relocation and Linux system calls are unsupported.
+- Supply a static little-endian RISC-V ELF64 executable (`ET_EXEC`, LP64).
+  With zero ELF flags Misa runs RV64IMA with four-byte instructions and
+  word-aligned PCs. Set [`EF_RISCV_RVC`](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/)
+  (`0x1`) for RV64IMAC. In this mode both 16-bit and 32-bit instructions
+  can start at any even address. All other flags are rejected. The complete
+  entry instruction must be in executable file data. Dynamic loading,
+  TLS, runtime relocation and Linux system calls are unsupported.
 - The [loader](src/rv64.rs) maps each `PT_LOAD` at its virtual address
   and zero-fills the bytes beyond the file data. Segments must occupy
   disjoint 4 KiB pages with matching file and virtual page offsets.
@@ -825,9 +839,12 @@ page tables across independent partitions.
   `a7 = 0x000000004d495341` and execute `ECALL`. Other environment
   calls, breakpoints and faults report PC, `scause` and `stval` and fail
   the command. Execution is limited to 100,000 blocks.
-- The [translator](src/rv64/jit.rs) supports RV64IMA and `FENCE.I`.
-  Misaligned accesses trap. Compressed, floating-point, CSR and
-  privileged instructions are unsupported. RV64 accepts only `run`.
+- The [translator](src/rv64/jit.rs) supports `FENCE.I` in both modes.
+  The [RV64C decoder](src/rv64/compressed.rs) expands the integer forms
+  of the [C extension](https://docs.riscv.org/reference/isa/v20260120/unpriv/c-st-ext.html).
+  Hints act as no-ops. Illegal compressed instructions report their
+  original 16 bits in `stval`. Misaligned data accesses trap. Floating-point,
+  CSR and privileged instructions are unsupported. RV64 accepts only `run`.
 
 ### RV64 atomics and instruction fences
 
@@ -850,11 +867,17 @@ storage and the reservation survive. Executable ELF pages remain immutable.
 ### RV64 address translation
 
 The host checks instruction fetches with the [Sv39 walker](src/sv39.rs)
-and translates up to 64 instructions within one page. The dispatcher
-compares the entire 64-bit PC on a cache hit. The partition uses the same
-walker for [data refills](src/runtime/rv64.rs). Only 4 KiB leaves are
-supported. The first permitted access sets the accessed bit. A store
-also sets the dirty bit before a writable translation can be cached.
+and translates up to 64 instructions within one page. A 32-bit instruction
+starting at page offset 4094 gets its own block. Misa checks execute
+permission on both pages when execution reaches that instruction. If the
+second fetch faults, the PC stays at the first halfword and `stval` points
+to the second. A 16-bit instruction at that offset needs only the first
+page. The dispatcher compares the entire 64-bit PC on a cache hit.
+
+The partition uses the same walker for [data refills](src/runtime/rv64.rs).
+It supports only 4 KiB leaves. The first permitted access sets the
+accessed bit. A store also sets the dirty bit before a writable
+translation can be cached.
 
 Generated code checks alignment and canonicality before using a data
 address. Shadow paging maps the low 39 bits into a separate 512 GiB
@@ -1211,10 +1234,11 @@ rustup target add riscv32i-unknown-none-elf
 .\tests\fixtures\build.ps1
 ```
 
-To regenerate both RV64 examples with Rust 1.100.1, use the distributed
+To regenerate all three RV64 ELFs with Rust 1.100.1, use the distributed
 IMAC target. The [build script](tests/fixtures/build-rv64.ps1) disables
-compressed instructions and linker relaxation for both. It disables
-atomics for the checksum and enables Zifencei for the atomic example.
+linker relaxation for all three and disables atomics for the checksum.
+It builds the atomics example twice with Zifencei, enabling compressed
+instructions only for `rv64-atomics-c.elf`.
 
 ```powershell
 rustup target add riscv64imac-unknown-none-elf
@@ -1443,9 +1467,9 @@ also consumes one block, bounding faults in the handler itself. Benchmarks
 derive a checked block budget from their loop counts.
 
 The RV32 SBI machine provides the supervisor clock, timer and SBI services.
-RV32 Linux disk boots also attach the PLIC and virtio disk. Compressed
-instructions, M-mode, networking, multiple disks and multiple harts remain
-outside this release.
+RV32 Linux disk boots also attach the PLIC and virtio disk. RV32 guests
+do not support compressed instructions, M-mode, networking, multiple
+disks or multiple harts.
 
 ## Tests
 
@@ -1463,7 +1487,7 @@ Windows console with a fresh working directory under `target/misa-linux/`.
 
 `cargo test` runs host-side tests, including all three RV32 ELFs in an
 [independent Rust interpreter](src/reference.rs) with its own Sv32 walker,
-both RV64 ELFs in the [RV64 interpreter](src/rv64/reference.rs)
+all three RV64 ELFs in the [RV64 interpreter](src/rv64/reference.rs)
 and all eight ARM ELFs in the [ARM interpreter](src/arm/reference.rs).
 The release run with ignored tests also creates WHP partitions.
 [Differential tests](src/reference/whp.rs) compare the JIT with the
@@ -1486,8 +1510,13 @@ equal to runtime addresses, noncanonical aliases of warm entries, dirty
 bit updates, sparse pool exhaustion, PC collisions and arithmetic limits.
 The [atomic tests](src/rv64/tests/whp/atomics.rs) also check reservation
 state, physical aliases, failed SC permissions and each AMO at both widths.
-A synthetic writable alias patches a cached instruction before `FENCE.I`
-to verify that the new instruction executes without a second data refill.
+A synthetic writable alias patches a cached instruction before `FENCE.I`.
+The tests replace one word with another word or two compressed instructions
+and check that the new code executes without a second data refill.
+The [compressed interpreter](src/rv64/reference/compressed.rs) independently
+checks all 65,536 halfword patterns against the decoder. The [RV64C WHP
+tests](src/rv64/tests/whp/compressed.rs) cover halfword targets, split
+fetches and reservation clearing.
 
 The [ARM differential tests](src/arm/program/tests.rs) cover shadow and
 TLB256 with memory-backed registers and with r0–r7 pinned. They compare

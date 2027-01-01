@@ -1,4 +1,4 @@
-//! Freestanding RV64IMA programs with loader-owned Sv39 tables.
+//! Freestanding RV64IMAC programs with loader-owned Sv39 tables.
 use crate::{
     abi::*,
     elf,
@@ -6,7 +6,7 @@ use crate::{
 };
 use object::{
     LittleEndian,
-    elf::{PF_R, PF_W, PF_X},
+    elf::{EF_RISCV_RVC, PF_R, PF_W, PF_X},
     read::elf::FileHeader,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,6 +19,8 @@ mod program;
 pub use program::run;
 #[cfg(test)]
 mod atomic;
+#[cfg(any(misa_host, test))]
+mod compressed;
 #[cfg(test)]
 mod reference;
 #[cfg(test)]
@@ -30,6 +32,7 @@ const GUARD: u64 = SP - STACK - PAGE as u64;
 
 struct Image {
     entry: u64,
+    rvc: bool,
     ram: Vec<u64>,
 }
 
@@ -89,7 +92,7 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn finish(self, entry: u64) -> Image {
+    fn finish(self, entry: u64, rvc: bool) -> Image {
         let mut ram = vec![0u64; RAM_SIZE / 8];
         // PA 0 is the root. Only packed image and stack frames are mapped.
         let mut next = self.pages.len() + 1;
@@ -109,7 +112,7 @@ impl<'a> Builder<'a> {
             object::pod::bytes_of_slice_mut(&mut ram)[at..at + page.bytes.len()]
                 .copy_from_slice(page.bytes);
         }
-        Image { entry, ram }
+        Image { entry, rvc, ram }
     }
 }
 
@@ -127,7 +130,10 @@ impl Image {
             }
             builder.segment(va, size, bits, data)
         })?;
-        Ok(builder.finish(h.e_entry(LittleEndian)))
+        Ok(builder.finish(
+            h.e_entry(LittleEndian),
+            h.e_flags(LittleEndian) & EF_RISCV_RVC != 0,
+        ))
     }
 }
 

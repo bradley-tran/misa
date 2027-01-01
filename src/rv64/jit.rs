@@ -1,4 +1,4 @@
-//! RV64IMA to x64. RAX and RCX hold operands, RDX and R8 are scratch.
+//! RV64IMAC to x64. RAX and RCX hold operands, RDX and R8 are scratch.
 //! A faulting operation publishes its exact PC before any memory access.
 use super::*;
 use crate::execution::{
@@ -25,22 +25,47 @@ struct Block<'a> {
     plan: &'a Plan,
     backend: Backend,
     pc: u64,
+    rvc: bool,
 }
 
-pub(super) fn block(words: &[[u8; 4]], pc: u64, plan: &Plan, backend: Backend) -> Code {
+pub(super) fn block(
+    mut bytes: &[u8],
+    pc: u64,
+    rvc: bool,
+    limit: usize,
+    plan: &Plan,
+    backend: Backend,
+) -> Code {
     let mut b = Block {
         code: Code::default(),
         plan,
         backend,
         pc,
+        rvc,
     };
-    for &bytes in words {
-        let word = u32::from_le_bytes(bytes);
-        match b.instruction(word) {
+    for _ in 0..limit {
+        let Some((half, rest)) = bytes.split_first_chunk::<2>() else {
+            break;
+        };
+        let (raw, word, len) = if rvc && half[0] & 3 != 3 {
+            let h = u16::from_le_bytes(*half);
+            bytes = rest;
+            (u32::from(h), compressed::expand(h), 2)
+        } else {
+            // Dispatch to the split instruction before walking the next page.
+            let Some((full, rest)) = bytes.split_first_chunk::<4>() else {
+                break;
+            };
+            let word = u32::from_le_bytes(*full);
+            bytes = rest;
+            (word, Some(word), 4)
+        };
+        let next = b.pc.wrapping_add(len);
+        match word.and_then(|w| b.instruction(w, next)) {
             Some(true) => return b.code,
-            Some(false) => b.pc = b.pc.wrapping_add(4),
+            Some(false) => b.pc = next,
             None => {
-                b.trap(2, u64::from(word));
+                b.trap(2, u64::from(raw));
                 return b.code;
             }
         }
@@ -144,18 +169,18 @@ impl Block<'_> {
         }
     }
 
-    fn link(&mut self, rd: u32) {
+    fn link(&mut self, rd: u32, next: u64) {
         if rd != 0 {
-            self.constant(self.pc.wrapping_add(4));
+            self.constant(next);
             self.write(rd);
         }
     }
 
-    fn jump(&mut self, target: u64, rd: u32) {
-        if target & 3 != 0 {
+    fn jump(&mut self, target: u64, rd: u32, next: u64) {
+        if !self.rvc && target & 3 != 0 {
             self.trap(0, target);
         } else {
-            self.link(rd);
+            self.link(rd, next);
             self.key(target);
             self.code.dispatch();
         }
@@ -163,7 +188,7 @@ impl Block<'_> {
 
     // Some(true) ends the block. None emits an illegal-instruction trap
     // after any preceding instructions have executed.
-    fn instruction(&mut self, word: u32) -> Option<bool> {
+    fn instruction(&mut self, word: u32, next: u64) -> Option<bool> {
         let op = word & 127;
         let f = word >> 12 & 7;
         let rd = word >> 7 & 31;
@@ -184,14 +209,17 @@ impl Block<'_> {
             0x6f => {
                 let delta =
                     (i & !0xfffff) | (word as i32 & 0xff000) | ((i & 1) << 11) | (i & 0x7fe);
-                self.jump(self.pc.wrapping_add_signed(delta.into()), rd);
+                self.jump(self.pc.wrapping_add_signed(delta.into()), rd, next);
                 return Some(true);
             }
             0x67 if f == 0 => {
                 self.address(rs1, i);
-                self.code.emit(&[0x48, 0x83, 0xe1, 0xfe, 0xf6, 0xc1, 2]); // clear bit 0, test bit 1
-                self.check(0);
-                self.link(rd);
+                self.code.emit(&[0x48, 0x83, 0xe1, 0xfe]); // clear bit 0
+                if !self.rvc {
+                    self.code.emit(&[0xf6, 0xc1, 2]); // test bit 1
+                    self.check(0);
+                }
+                self.link(rd, next);
                 self.code.emit(&[0x48, 0x89, 0xc8]); // mov rax,rcx
                 self.code.key_from_ax();
                 self.code.dispatch();
@@ -212,10 +240,10 @@ impl Block<'_> {
                 self.plan.read(&mut self.code, Cx, x(rs2));
                 self.code.emit(&[0x48, 0x39, 0xc8]);
                 let taken = self.code.jcc(cc);
-                self.key(self.pc.wrapping_add(4));
+                self.key(next);
                 self.code.dispatch();
                 self.code.patch(taken);
-                self.jump(self.pc.wrapping_add_signed(delta.into()), 0);
+                self.jump(self.pc.wrapping_add_signed(delta.into()), 0, next);
                 return Some(true);
             }
             0x03 if f <= 6 => {

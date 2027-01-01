@@ -1,6 +1,6 @@
 # Misa roadmap
 
-The [next milestones](#planned-milestones) extend RV64IMA to RV64GC,
+The [next milestones](#planned-milestones) extend RV64IMAC to RV64GC,
 measure sparse Sv39 paging on Windows Hypervisor Platform (WHP) and
 bring up non-Linux guests on a shared RISC-V machine.
 The [RV32 SBI machine](README.md#rv32-sbi-machine) runs Linux and a
@@ -12,9 +12,9 @@ from separate writable ext2 disks. Both support guest reboot and a
 disposable RAM-only BusyBox shell.
 It runs [freestanding ARM and Thumb programs](README.md#run-an-arm-program)
 and [ARM supervisors](README.md#arm-supervisor-guest-contract).
-The [RV64IMA runner](README.md#run-an-rv64-program) runs static ELF64
-programs with fixed Sv39 mappings, word and doubleword atomics and
-`FENCE.I` on all four RISC-V backends.
+The [RV64IMAC runner](README.md#run-an-rv64-program) runs static ELF64
+programs with fixed Sv39 mappings, mixed 16-bit and 32-bit instructions,
+word and doubleword atomics and `FENCE.I` on all four RISC-V backends.
 The [v0.8.4 results](benchmarks/v0.8.4/report.md) compare retaining
 ARM shadow address spaces with and without 2 MiB pages.
 The [v0.8.3 comparison](benchmarks/v0.8.3/report.md) measures capture and
@@ -575,6 +575,42 @@ the three demos, both Linux smoke suites and both cross-process checkpoint
 checks passed. The quick benchmarks verified 450 RV32 trials, 300 ARM
 register trials and 564 profile-guided trials.
 
+## v0.9.2 — Run freestanding RV64IMAC programs (complete)
+
+Run `cargo run --locked --release -- run tests/fixtures/rv64-atomics-c.elf --backend all`.
+The [RV64 runner](README.md#rv64-guest-contract) enables halfword-aligned
+instructions for ELFs with `EF_RISCV_RVC`. Zero flags retain the v0.9.1
+word alignment and instruction set.
+
+Both builds of the [Rust atomics example](tests/fixtures/rv64-atomics.rs)
+returned `0x000000018000002a` on all four backends. Each executed 12 blocks
+with 12 translations, 13 WHP returns and no code cache flushes. Enabling
+compression reduced the executable `.entry` section by 18 bytes (13.6%).
+The [decoder](src/rv64/compressed.rs) expands compressed instructions
+before x64 emission. Generated code size stayed the same in this example.
+
+| Build | Guest code, bytes | Shadow x64, bytes | Each software TLB x64, bytes |
+| --- | ---: | ---: | ---: |
+| RV64IMA | 132 | 1,169 | 1,297 |
+| RV64IMAC | 114 | 1,169 | 1,297 |
+
+The [interpreter](src/rv64/reference/compressed.rs) checked the decoder
+across all 65,536 halfword patterns. The [WHP tests](src/rv64/tests/whp/compressed.rs)
+verified halfword calls, instruction fetches across discontiguous frames,
+second-half faults and reservation clearing. A test replaced one cached
+word with two compressed instructions through a writable alias. After
+[`FENCE.I`](src/rv64/tests/whp/atomics.rs) both instructions ran and
+the data mapping stayed warm.
+
+Two rebuilds with Rust 1.100.1 reproduced all three RV64 ELFs byte for
+byte. The original checksum returned `0x7bdef7bdef7bdeef` in 259 blocks
+with five translations and six WHP returns on each backend.
+
+All 276 release tests including WHP passed. All fourteen ELF examples,
+the three demos, both Linux smoke suites and both cross-process checkpoint
+checks passed. The quick benchmarks verified 450 RV32 trials, 300 ARM
+register trials and 564 profile-guided trials.
+
 ## Planned milestones
 
 Keep the RV32 and ARM Linux workloads as regression tests.
@@ -585,7 +621,7 @@ results that leave the defaults unchanged.
 
 ### v0.9.x — RV64GC and sparse Sv39 shadow paging
 
-Extend RV64IMA with compressed instructions, floating point and CSRs.
+Extend RV64IMAC with floating point and CSRs.
 Add supervisor execution with guest-managed page tables, traps, user
 mode and address-space switches.
 Compare sparse shadow paging with software TLBs on user and kernel

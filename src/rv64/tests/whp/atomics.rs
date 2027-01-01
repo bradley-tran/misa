@@ -146,6 +146,17 @@ fn atomic_faults_and_illegal_encodings() {
 #[ignore = "requires an active WHP hypervisor"]
 fn fence_i_refetches_the_next_block_and_retains_data() {
     let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    check_fence_i(false, i(0x13, 0, 10, 0, 2).into());
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn fence_i_refetches_two_compressed_instructions_in_place_of_one_word() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    check_fence_i(true, 0x0505_4505); // c.li a0,1 / c.addi a0,1
+}
+
+fn check_fence_i(rvc: bool, patch: u64) {
     // First warm the block at +12, then patch its first instruction
     // through a synthetic RW alias. ELF code remains immutable.
     let code = [
@@ -157,10 +168,14 @@ fn fence_i_refetches_the_next_block_and_retains_data() {
         i(3, 2, 6, 3, 0), // same data translation as the store
         0x73,
     ];
-    let mut p = image(ENTRY, &code, &[(HIGH_HALF, R | W, &[])]);
+    let mut p = program(
+        ENTRY,
+        object::pod::bytes_of_slice(&code),
+        rvc,
+        &[(HIGH_HALF, R | W, &[])],
+    );
     let alias = leaf(&p.ram, HIGH_HALF);
     p.ram[alias] = (p.ram[leaf(&p.ram, ENTRY)] & !X) | R | W;
-    let patch = u64::from(i(0x13, 0, 10, 0, 2));
     let regs = [
         (3, HIGH_HALF + 12),
         (4, patch),

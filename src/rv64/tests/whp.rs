@@ -4,6 +4,7 @@ use crate::machine::WHP;
 use Stop::{Result as Done, Trap};
 
 mod atomics;
+mod compressed;
 
 const END: u32 = 0x0010_0073; // EBREAK
 const DATA_VA: u64 = (HIGH + STATE) as u64;
@@ -17,13 +18,16 @@ fn store(f: u32, base: u32, reg: u32) -> u32 {
 }
 
 fn image(pc: u64, code: &[u32], pages: &[(u64, u64, &[u8])]) -> Image {
+    program(pc, object::pod::bytes_of_slice(code), false, pages)
+}
+
+fn program(pc: u64, bytes: &[u8], rvc: bool, pages: &[(u64, u64, &[u8])]) -> Image {
     let mut b = Builder::default();
-    let bytes = object::pod::bytes_of_slice(code);
     b.segment(pc, bytes.len() as u64, X, bytes).unwrap();
     for &(va, perm, data) in pages {
         b.segment(va, PAGE as u64, perm, data).unwrap();
     }
-    b.finish(pc)
+    b.finish(pc, rvc)
 }
 
 fn compare(m: &mut Machine, r: &Reference, backend: Backend) {

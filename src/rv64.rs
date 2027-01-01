@@ -17,6 +17,8 @@ pub mod board;
 #[cfg(misa_host)]
 mod jit;
 #[cfg(misa_host)]
+pub mod netbsd;
+#[cfg(misa_host)]
 mod program;
 #[cfg(misa_host)]
 pub use program::run;

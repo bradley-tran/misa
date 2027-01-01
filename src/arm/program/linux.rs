@@ -8,7 +8,6 @@ use crate::linux::{
     checkpoint::{Guest, MachineState, State as Saved, Stop as GuestStop, Target},
     disk,
     session::{Sample, Session, Stage},
-    terminal::Terminal,
     whp_bench,
 };
 use std::{
@@ -213,7 +212,7 @@ impl Output<'_> {
         let value = self.block.access(
             reg,
             write,
-            ram,
+            (0, ram),
             self.disk
                 .as_deref_mut()
                 .ok_or("virtio MMIO without ARM disk")?,
@@ -306,7 +305,9 @@ fn boot(
     mode: Mode,
 ) -> Result<(), String> {
     let mut save = false;
-    let mut terminal = (mode == Mode::Shell).then(Terminal::open).transpose()?;
+    let mut terminal = (mode == Mode::Shell)
+        .then(|| crate::terminal::Terminal::open("exit"))
+        .transpose()?;
     let timeout = if mode == Mode::Timer {
         TIMEOUT
     } else {

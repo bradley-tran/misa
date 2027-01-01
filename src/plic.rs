@@ -1,5 +1,5 @@
-//! One wired interrupt source in one supervisor context. Other lines
-//! are hardwired to zero. Keep the RV32 checkpoint representation stable.
+//! Each PLIC gateway tracks one wired source in a supervisor context.
+//! Pair the RV64 gateways without changing the RV32 checkpoint format.
 use crate::abi::SEIE;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -22,6 +22,34 @@ impl<const SOURCE: u32, const CONTEXT: u32> Plic<SOURCE, CONTEXT> {
         self.priority <= 7 && self.threshold <= 7
     }
 
+    fn claim_priority(&self) -> u32 {
+        if self.pending && self.enable {
+            self.priority
+        } else {
+            0
+        }
+    }
+
+    // Each gateway holds its own source state. Enable and threshold writes
+    // reach both. A claim consumes only the winner, even at equal priority.
+    pub fn access_pair<const OTHER: u32>(
+        &mut self,
+        other: &mut Plic<OTHER, CONTEXT>,
+        offset: u32,
+        write: Option<u32>,
+    ) -> u32 {
+        if offset == Self::CLAIM && write.is_none() {
+            let left = self.claim_priority();
+            let right = other.claim_priority();
+            return if left > right || (left == right && SOURCE < OTHER) {
+                self.access(offset, None)
+            } else {
+                other.access(offset, None)
+            };
+        }
+        self.access(offset, write) | other.access(offset, write)
+    }
+
     pub fn access(&mut self, offset: u32, write: Option<u32>) -> u32 {
         match (offset, write) {
             (_, None) if offset == Self::PRIORITY => return self.priority,
@@ -32,9 +60,7 @@ impl<const SOURCE: u32, const CONTEXT: u32> Plic<SOURCE, CONTEXT> {
             (_, None) if offset == Self::THRESHOLD => return self.threshold,
             (_, Some(v)) if offset == Self::THRESHOLD => self.threshold = v & 7,
             // Claim ignores the notification threshold.
-            (_, None)
-                if offset == Self::CLAIM && self.pending && self.enable && self.priority > 0 =>
-            {
+            (_, None) if offset == Self::CLAIM && self.claim_priority() > 0 => {
                 self.pending = false;
                 self.claimed = true;
                 return SOURCE;

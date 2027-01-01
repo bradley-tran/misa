@@ -344,7 +344,7 @@ fn uart_and_compressed_plic_transfers_match_independent_steps() {
             assert_eq!(r.mmio, Some((addr, size, store)));
             assert_eq!(b.machine.execute(1).unwrap(), Stop::Mmio);
             assert_eq!(u64::from(b.machine.ctx().mmio_pa), addr);
-            b.devices.complete(b.machine.ctx(), &mut b.console.output);
+            b.complete_mmio().unwrap();
             match step {
                 1 => r.x[5] = u64::MAX,
                 2 => r.x[6] = 255,
@@ -419,6 +419,41 @@ fn sv39_remaps_uart_to_ram_after_remote_fence() {
         assert_eq!((c.x[6], c.x[8], c.x[9]), (0x21, 0x60, 0x21));
         assert_eq!(b.devices.uart_accesses, 1);
         assert_eq!(b.devices.plic_accesses, 0);
+    }
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn disk_mmio_matches_interpreter_and_rejects_byte_loads() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    let boot = Boot::prepare(ELF_SBI, Some("root=dk0 -s")).unwrap();
+    assert!(Board::reset(&boot, Backend::Shadow).is_err());
+    let words = [i(3, 2, 5, 3, 0), i(3, 6, 6, 3, 0x100), i(3, 4, 7, 3, 0)];
+    for backend in Backend::ALL {
+        let mut b = Board::with_disk(&boot, backend, Some(crate::devices::scratch())).unwrap();
+        let mut r = Reference::sbi(&boot);
+        let at = (START - Config::SBI.base) as usize;
+        let code = object::pod::bytes_of_slice(&words);
+        object::pod::bytes_of_slice_mut(&mut r.ram)[at..at + code.len()].copy_from_slice(code);
+        b.machine.vm.ram()[at..at + code.len()].copy_from_slice(code);
+        r.x[3] = sv39::BLOCK_BASE;
+        b.machine.ctx().x = r.x;
+        for (rd, offset, value) in [(5, 0, 0x74726976), (6, 0x100, 65536)] {
+            b.machine.ctx().exec.left = 1;
+            b.machine.vm.resume().unwrap();
+            assert_eq!(r.step(), Err(Stop::Mmio));
+            assert_eq!(r.mmio, Some((sv39::BLOCK_BASE + offset, 4, false)));
+            assert_eq!(b.machine.execute(1).unwrap(), Stop::Mmio);
+            b.complete_mmio().unwrap();
+            r.pc += 4;
+            r.x[rd] = value;
+            compare(&mut b.machine, &r, backend);
+        }
+        b.machine.ctx().exec.left = 1;
+        b.machine.vm.resume().unwrap();
+        assert_eq!(r.step(), Err(Trap(5, sv39::BLOCK_BASE)));
+        assert_eq!(b.machine.execute(1).unwrap(), Trap(5, sv39::BLOCK_BASE));
+        compare(&mut b.machine, &r, backend);
     }
 }
 

@@ -8,7 +8,7 @@ use sv39::{Config, System};
 use vm_fdt::{FdtWriter, FdtWriterResult};
 
 #[cfg(misa_host)]
-mod devices;
+pub(super) mod devices;
 #[cfg(misa_host)]
 pub(super) mod runner;
 #[cfg(misa_host)]
@@ -34,6 +34,11 @@ pub(super) struct Boot<'a> {
 
 impl<'a> Boot<'a> {
     pub fn supervisor(bytes: &'a [u8]) -> Result<Self, String> {
+        Self::prepare(bytes, None)
+    }
+
+    // Disk boots pass the guest's own root selection through /chosen.
+    pub fn prepare(bytes: &'a [u8], bootargs: Option<&str>) -> Result<Self, String> {
         let h = elf::rv64_header(bytes)?;
         let mut segments = Vec::new();
         let entry = elf::physical_rv64(h, bytes, DTB as u32, |pa, _, _, data| {
@@ -46,7 +51,7 @@ impl<'a> Boot<'a> {
             Ok(())
         })?;
         let rvc = h.e_flags(LittleEndian) & EF_RISCV_RVC != 0;
-        let dtb = device_tree(rvc).map_err(|e| format!("device tree: {e}"))?;
+        let dtb = device_tree(rvc, bootargs).map_err(|e| format!("device tree: {e}"))?;
         if dtb.len() as u64 > RESERVED {
             return Err("device tree exceeds reserved space".into());
         }
@@ -56,7 +61,10 @@ impl<'a> Boot<'a> {
             entry,
             rvc,
             sys: System {
-                config: CONFIG,
+                config: Config {
+                    disk: bootargs.is_some().into(),
+                    ..CONFIG
+                },
                 deadline: u64::MAX,
                 ..Default::default()
             },
@@ -76,7 +84,7 @@ impl<'a> Boot<'a> {
     }
 }
 
-fn device_tree(rvc: bool) -> FdtWriterResult<Vec<u8>> {
+fn device_tree(rvc: bool, bootargs: Option<&str>) -> FdtWriterResult<Vec<u8>> {
     let mut f = FdtWriter::new()?;
     let root = f.begin_node("")?;
     f.property_string("compatible", "misa,rv64")?;
@@ -131,6 +139,9 @@ fn device_tree(rvc: bool) -> FdtWriterResult<Vec<u8>> {
     f.end_node(cpus)?;
     let chosen = f.begin_node("chosen")?;
     f.property_string("stdout-path", "/soc/serial@10000000")?;
+    if let Some(args) = bootargs {
+        f.property_string("bootargs", args)?;
+    }
     f.end_node(chosen)?;
     let soc = f.begin_node("soc")?;
     f.property_string("compatible", "simple-bus")?;
@@ -158,6 +169,14 @@ fn device_tree(rvc: bool) -> FdtWriterResult<Vec<u8>> {
     f.property_u32("interrupt-parent", 2)?;
     f.property_u32("interrupts", sv39::UART_IRQ)?;
     f.end_node(uart)?;
+    if bootargs.is_some() {
+        let block = f.begin_node(&format!("virtio@{:x}", sv39::BLOCK_BASE))?;
+        f.property_string("compatible", "virtio,mmio")?;
+        f.property_array_u64("reg", &[sv39::BLOCK_BASE, PAGE as u64])?;
+        f.property_u32("interrupt-parent", 2)?;
+        f.property_u32("interrupts", sv39::BLOCK_IRQ)?;
+        f.end_node(block)?;
+    }
     f.end_node(soc)?;
     f.end_node(root)?;
     f.finish()

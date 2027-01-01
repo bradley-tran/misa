@@ -28,6 +28,8 @@ mod execution;
 mod machine;
 #[cfg(misa_host)]
 mod plic;
+#[cfg(misa_host)]
+mod terminal;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod whp;
 
@@ -41,6 +43,8 @@ fn run() -> Result<(), String> {
            ARM ELF supports shadow, tlb256 or all for both commands
            SBI machines require a supervisor ELF of the matching RISC-V width
            --stop-after-timer requires rv64-sbi and stops on return from a serviced timer interrupt
+       misa netbsd <kernel> --disk <seed.img> (--shell|--smoke) [--backend shadow|tlb64|tlb256|tlb1024|all]
+           Boots a private copy of a 32 MiB NetBSD disk. --shell requires one backend.
        misa linux <Image> [--shell|--timer|--smoke] [--ram-only] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa linux <Image> --bench [--quick] [--compare-cache]
        misa linux <Image> --arch arm [--shell|--timer|--smoke] [--ram-only] [--ram 128] [--backend shadow|tlb256|all]
@@ -63,6 +67,7 @@ fn run() -> Result<(), String> {
             let (path, mode, backends) = supervisor_options(options)?;
             return run_elf(path, backends, mode);
         }
+        ["netbsd", options @ ..] => return rv64::netbsd::run(options),
         ["linux", options @ ..] => return linux::run(linux::Options::parse(options)?),
         ["bench"] => return bench::run(false),
         ["bench", "--quick"] => return bench::run(true),

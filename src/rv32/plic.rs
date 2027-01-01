@@ -39,7 +39,7 @@ impl Devices {
             Some(Rv32Mmio::Plic(reg)) => self.plic.access(reg, write),
             Some(Rv32Mmio::Block(reg)) => {
                 self.block
-                    .access(reg, write, ram, disk, &mut self.counts, writes)?
+                    .access(reg, write, (0, ram), disk, &mut self.counts, writes)?
             }
             None => return Err(format!("invalid MMIO address {pa:#x}")),
         };

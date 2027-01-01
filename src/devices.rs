@@ -1,4 +1,4 @@
-//! Byte queues and synchronous block I/O shared by the RV32 and ARM boards.
+//! Byte queues and synchronous block I/O shared by the RISC-V and ARM boards.
 use std::collections::VecDeque;
 
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -31,6 +31,8 @@ impl Console {
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod block;
+#[cfg(misa_host)]
+pub(crate) mod disk;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 pub use block::{Block, DISK_BYTES};
 

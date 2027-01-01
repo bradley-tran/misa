@@ -1,36 +1,14 @@
-# Boot the same unmodified, diskless kernel on QEMU virt and all Misa backends.
+# Boot the same stock ELF on QEMU and Misa, diskless by default.
+param([switch]$Shell)
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $output = 'target/misa-netbsd'
     $kernel = "$output/netbsd-GENERIC64"
-    $url = 'https://cdn.netbsd.org/pub/NetBSD/NetBSD-11.1/riscv-riscv64/binary/kernel/netbsd-GENERIC64.gz'
-    $archiveHash = '6bdf1bd553071b26dd8dc6259e6b80c8e7c940d9d1ede69375a8a616df2c9b7ad14f72c906f13e40ee5f77e817611e81120f33ad8b337632d63079d283d227d5'
+    & "$PSScriptRoot/build.ps1" -KernelOnly:(!$Shell)
     $hash = '5eaf8e79972b830e740a4de1e22f09a3e8ccfa5d2a941edc5e9570dfe2319d9a'
     $run = "$output/smoke/$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')"
     New-Item -ItemType Directory -Path $run -Force | Out-Null
-    if (!(Test-Path -LiteralPath "$kernel.gz")) {
-        curl.exe --fail --location --retry 4 --output "$kernel.gz.part" $url
-        if ($LASTEXITCODE -ne 0) { throw 'Kernel download failed' }
-        if ((Get-FileHash -Algorithm SHA512 -LiteralPath "$kernel.gz.part").Hash -ne $archiveHash) {
-            throw 'Downloaded kernel failed SHA-512 verification'
-        }
-        Move-Item -LiteralPath "$kernel.gz.part" -Destination "$kernel.gz"
-    }
-    if ((Get-FileHash -Algorithm SHA512 -LiteralPath "$kernel.gz").Hash -ne $archiveHash) {
-        throw "Unexpected $kernel.gz. Remove the invalid archive before retrying."
-    }
-    $archive = [IO.File]::OpenRead((Resolve-Path "$kernel.gz").Path)
-    try {
-        $gzip = [IO.Compression.GZipStream]::new($archive, [IO.Compression.CompressionMode]::Decompress)
-        try {
-            $elf = [IO.File]::Create((Join-Path $PWD $kernel))
-            try { $gzip.CopyTo($elf) } finally { $elf.Dispose() }
-        } finally { $gzip.Dispose() }
-    } finally { $archive.Dispose() }
-    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $kernel).Hash -ne $hash) {
-        throw 'Unexpected uncompressed kernel'
-    }
 
     function Assert-MisaNetBsdConsole([string]$Text, [string]$Label) {
         if ($Text -match 'panic:|fatal (trap|exception)|Stopped in |db>') { throw "$Label kernel failure" }
@@ -43,9 +21,24 @@ try {
         }
     }
 
-    $image = 'misa-rv64-sbi:0.10.1'
+    function Assert-MisaNetBsdShell([string]$Text, [string]$Label) {
+        $markers = '(?s)VirtIO-MMIO-v2.*?block device.*?dk0 at ld\d+.*?root on dk0.*?root file system type: ffs' +
+            '.*?Enter pathname of shell.*?\n# .*?\nshell=(\d+)\r?\nchild=(\d+)\r?\nchild-ok\r?\n# /rescue/halt -pq.*?power off'
+        if ($Text -cnotmatch $markers -or [int]$Matches[1] -le 1 -or [int]$Matches[2] -le 1 -or
+            [int]$Matches[1] -eq [int]$Matches[2]) {
+            throw "$Label missing root, prompt, distinct PIDs or poweroff"
+        }
+    }
+
+    $image = 'misa-rv64-sbi:0.10.2'
     $build = @('buildx','build','--platform','linux/amd64','--load','-t',$image,
                '-f','tests/rv64-sbi/Dockerfile','tests')
+    if ($Shell) {
+        $seed = "$output/rootfs.img"
+        $before = (Get-FileHash -LiteralPath $seed).Hash.ToLowerInvariant()
+        $image = 'misa-netbsd:0.10.2'
+        $build = @('buildx','build','--platform','linux/amd64','--load','-t',$image,'--target','reference','netbsd')
+    }
     $native = Get-Command docker -ErrorAction SilentlyContinue
     if ($native) { docker @build } else { wsl.exe --exec docker @build }
     if ($LASTEXITCODE -ne 0) { throw 'QEMU reference image build failed' }
@@ -66,6 +59,13 @@ try {
         '-D /dev/shm/trace || test $? = 124; echo; grep -m 6 ^Trace /dev/shm/trace'
     $qemu = @('run','--rm','--read-only','--network','none','--mount',
               "type=bind,source=$path,target=/kernel,readonly",$image,'sh','-ec',$script)
+    if ($Shell) {
+        if ($native) { $disk = (Resolve-Path $seed).Path }
+        else { $disk = wsl.exe --exec realpath $seed }
+        $qemu = @('run','--rm','--read-only','--network','none','--tmpfs','/var/tmp','--mount',
+                  "type=bind,source=$path,target=/kernel,readonly",'--mount',
+                  "type=bind,source=$disk,target=/rootfs.img,readonly",$image)
+    }
     if ($native) { $lines = docker @qemu } else { $lines = wsl.exe --exec docker @qemu }
     $code = $LASTEXITCODE
     $lines | Set-Content -Encoding utf8 -LiteralPath "$run/qemu.log"
@@ -75,27 +75,53 @@ try {
         $text -notmatch 'Domain0 Boot HART\s+: 0\b' -or $text -notmatch 'Domain0 Next Mode\s+: S-mode' -or
         $text -notmatch 'Domain0 Next Address\s+: 0x0000000080200000' -or
         $text -notmatch 'Domain0 Next Arg1\s+: 0x0000000087e00000' -or
-        $text -notmatch '(?s)/ffffffc00000e2cc/[^\r\n]* riscv_timer_intr.*?/ffffffc00000e312/[^\r\n]* riscv_timer_intr.*?/ffffffc000266edc/[^\r\n]* hardclock') {
-        throw "QEMU handoff or timer trace failed. See $run/qemu.log"
+        (!$Shell -and $text -notmatch '(?s)/ffffffc00000e2cc/[^\r\n]* riscv_timer_intr.*?/ffffffc00000e312/[^\r\n]* riscv_timer_intr.*?/ffffffc000266edc/[^\r\n]* hardclock')) {
+        throw "QEMU reference failed. See $run/qemu.log"
     }
     Assert-MisaNetBsdConsole $text 'QEMU'
-    Write-Output 'QEMU handoff, console and timer passed'
+    if ($Shell) {
+        if ($lines -cnotcontains "$before  /rootfs.img") { throw 'QEMU used the wrong disk' }
+        Assert-MisaNetBsdShell $text 'QEMU'
+        Write-Output 'QEMU shell, child and shutdown passed'
+        $command = @('netbsd',$kernel,'--disk',$seed,'--smoke')
+        $diagnostics = $output
+    } else {
+        Write-Output 'QEMU handoff, console and timer passed'
+        $command = @('run-s',$kernel,'--machine','rv64-sbi','--stop-after-timer')
+        $diagnostics = 'target/misa-rv64-sbi'
+    }
 
     cargo build --locked --release
     if ($LASTEXITCODE -ne 0) { throw 'Misa build failed' }
-    # riscv_timer_intr is [0xffffffc00000e2cc, 0xffffffc00000e33e)
-    # in the verified, unstripped ELF. Check the saved caller, since the
-    # ECALL itself is in the shared sbi_set_timer wrapper.
+    function Assert-MisaNetBsdTimer([string]$state, [string]$backend, [string]$label) {
+        # riscv_timer_intr is [0xffffffc00000e2cc, 0xffffffc00000e33e)
+        # in the verified, unstripped ELF. Check the saved caller, since the
+        # ECALL itself is in the shared sbi_set_timer wrapper.
+        if ($state -notmatch "^$backend\s+Timer handled .*sv39_fetch=true ticks=\d+ idle_ticks=\d+ timer_interrupts=1\b" -or
+            !$state.Contains('entry=0x0000000080200000 hart=0 dtb=0x0000000087e00000') -or
+            $state -notmatch 'uart_bytes=[1-9]\d* uart_accesses=[1-9]\d* plic_accesses=[1-9]\d*' -or
+            $state -notmatch 'interrupted=(0x[0-9a-f]+) fired=(\d+) rearm_ra=0x([0-9a-f]+) rearmed_at=(\d+) deadline=(\d+) return_pc=(0x[0-9a-f]+)') {
+            throw "$label incomplete timer or device evidence"
+        }
+        $caller = [Convert]::ToUInt64($Matches[3],16)
+        if ($Matches[1] -ne $Matches[6] -or [uint64]$Matches[2] -gt [uint64]$Matches[4] -or
+            [uint64]$Matches[4] -ge [uint64]$Matches[5] -or [uint64]$Matches[5] -eq [uint64]::MaxValue -or
+            $caller -lt [Convert]::ToUInt64('ffffffc00000e2cc',16) -or
+            $caller -ge [Convert]::ToUInt64('ffffffc00000e33e',16)) {
+            throw "$label wrong handler, deadline or return PC"
+        }
+    }
+
     $digest = $null
     $states = @{}
     foreach ($round in 1,2) {
         $dir = "$run/$round"
         New-Item -ItemType Directory -Path $dir | Out-Null
         $started = [DateTime]::UtcNow
-        & target/release/misa.exe run-s $kernel --machine rv64-sbi --stop-after-timer --backend all > "$dir/misa.log"
+        & target/release/misa.exe @command --backend all > "$dir/misa.log"
         $code = $LASTEXITCODE
         foreach ($backend in 'shadow','tlb64','tlb256','tlb1024') {
-            $source = "target/misa-rv64-sbi/$backend"
+            $source = "$diagnostics/$backend"
             # Keep fresh diagnostics even when a later backend fails.
             $status = Get-Item -LiteralPath "$source/status.txt" -ErrorAction SilentlyContinue
             if ($status -and $status.LastWriteTimeUtc -ge $started) {
@@ -104,24 +130,19 @@ try {
                 Copy-Item -LiteralPath "$source/status.txt","$source/serial.log" -Destination $dest
             }
         }
+        if ($Shell -and (Get-FileHash -LiteralPath $seed).Hash -ne $before) { throw 'Modified the NetBSD seed' }
         if ($code -ne 0) { throw "Misa failed. See $dir/misa.log" }
         foreach ($backend in 'shadow','tlb64','tlb256','tlb1024') {
             $label = "$dir/$backend"
             $serial = Get-Content -Raw -LiteralPath "$label/serial.log"
             $state = Get-Content -Raw -LiteralPath "$label/status.txt"
             Assert-MisaNetBsdConsole $serial $label
-            if ($state -notmatch "^$backend\s+Timer handled .*sv39_fetch=true ticks=\d+ idle_ticks=\d+ timer_interrupts=1\b" -or
-                !$state.Contains('entry=0x0000000080200000 hart=0 dtb=0x0000000087e00000') -or
-                $state -notmatch 'uart_bytes=[1-9]\d* uart_accesses=[1-9]\d* plic_accesses=[1-9]\d*' -or
-                $state -notmatch 'interrupted=(0x[0-9a-f]+) fired=(\d+) rearm_ra=0x([0-9a-f]+) rearmed_at=(\d+) deadline=(\d+) return_pc=(0x[0-9a-f]+)') {
-                throw "$label incomplete timer or device evidence"
-            }
-            $caller = [Convert]::ToUInt64($Matches[3],16)
-            if ($Matches[1] -ne $Matches[6] -or [uint64]$Matches[2] -gt [uint64]$Matches[4] -or
-                [uint64]$Matches[4] -ge [uint64]$Matches[5] -or [uint64]$Matches[5] -eq [uint64]::MaxValue -or
-                $caller -lt [Convert]::ToUInt64('ffffffc00000e2cc',16) -or
-                $caller -ge [Convert]::ToUInt64('ffffffc00000e33e',16)) {
-                throw "$label wrong handler, deadline or return PC"
+            if ($Shell) {
+                Assert-MisaNetBsdShell $serial $label
+                if ($state -notmatch "^$backend Shutdown .*timer_interrupts=[1-9]\d* external_interrupts=[1-9]\d* .*rx_bytes=[1-9]\d* reads=[1-9]\d* errors=0\b" -or
+                    !$serial.Contains('virtio0: interrupting on plic0 irq 1')) { throw "$label missing device evidence" }
+            } else {
+                Assert-MisaNetBsdTimer $state $backend $label
             }
             $actual = (Get-FileHash -LiteralPath "$label/serial.log").Hash
             if ($digest -and $actual -ne $digest) { throw "$label serial mismatch" }

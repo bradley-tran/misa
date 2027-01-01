@@ -40,7 +40,7 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    pub fn open() -> Result<Self, String> {
+    pub fn open(poweroff: &str) -> Result<Self, String> {
         let input = ModeGuard::set(STD_INPUT_HANDLE, |m| {
             (m | ENABLE_EXTENDED_FLAGS)
                 & !(ENABLE_ECHO_INPUT
@@ -53,7 +53,7 @@ impl Terminal {
         let output = ModeGuard::set(STD_OUTPUT_HANDLE, |m| {
             m | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
         })?;
-        eprintln!("Use exit to power off, Ctrl+] to cancel.");
+        eprintln!("Use {poweroff} to power off, Ctrl+] to cancel.");
         Ok(Self {
             input,
             _output: output,

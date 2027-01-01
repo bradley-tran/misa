@@ -115,10 +115,12 @@ impl Reference {
                 Ok((pa - base) as usize)
             } else if devices
                 && self.sys.config.sbi == 1
-                && matches!(
+                && (matches!(
                     (pa, width),
                     (0x1000_0000..=0x1000_0007, 1) | (0xc00_0000..=0xc3f_ffff, 4)
-                )
+                ) || (self.sys.config.disk != 0
+                    && width == 4
+                    && (0x1000_1000..0x1000_2000).contains(&pa)))
             {
                 self.mmio = Some((pa, width, permission == 4));
                 Err(Stop::Mmio)

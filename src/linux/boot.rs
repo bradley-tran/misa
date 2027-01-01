@@ -1,10 +1,8 @@
 //! Keep serial output separate from diagnostics across all Linux run modes.
+use super::session::{Session, Stage};
 use super::*;
-use super::{
-    session::{Session, Stage},
-    terminal::Terminal,
-};
 use crate::rv32::{Event, system::System};
+use crate::terminal::Terminal;
 use checkpoint::{Guest, MachineState, State, Target};
 use std::{
     fs::{self, File},
@@ -57,7 +55,7 @@ fn boot(
     timeout: Duration,
 ) -> Result<(), String> {
     let mut terminal = if mode == Mode::Shell {
-        Some(Terminal::open()?)
+        Some(Terminal::open("exit")?)
     } else {
         None
     };

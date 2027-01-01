@@ -12,8 +12,6 @@ pub(crate) mod disk;
 pub(crate) mod measure;
 pub(crate) mod session;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
-pub(crate) mod terminal;
-#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 pub(crate) mod whp_bench;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 pub use boot::run;

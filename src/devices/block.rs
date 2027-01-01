@@ -18,7 +18,7 @@ const FEATURES_OK: u32 = 8;
 const IOERR: u8 = 1;
 const UNSUPP: u8 = 2;
 
-#[derive(Default, Clone, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 pub struct Block {
     device_sel: u32,
@@ -42,7 +42,7 @@ impl Block {
             return false;
         }
         let Some(q) = &self.queue else { return true };
-        let Ok(mut expected) = Queue::new(self.size, self.addresses, bytes) else {
+        let Ok(mut expected) = Queue::new(self.size, self.addresses, q.base, bytes) else {
             return false;
         };
         expected.index = q.index;
@@ -53,7 +53,7 @@ impl Block {
         &mut self,
         reg: u32,
         write: Option<u32>,
-        ram: &mut [u8],
+        (base, ram): (u64, &mut [u8]),
         disk: &mut File,
         counts: &mut Counts,
         writes: &mut Writes,
@@ -88,7 +88,7 @@ impl Block {
                 if v == 0 {
                     self.queue = None;
                 } else if v == 1 && self.queue.is_none() && self.status & FEATURES_OK != 0 {
-                    self.queue = Some(Queue::new(self.size, self.addresses, ram.len())?);
+                    self.queue = Some(Queue::new(self.size, self.addresses, base, ram.len())?);
                 }
             }
             0x50 if v == 0
@@ -119,9 +119,12 @@ impl Block {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(misa_host, derive(serde::Serialize, serde::Deserialize))]
 struct Queue {
+    // Only zero-based machines support serialized checkpoints.
+    #[cfg_attr(misa_host, serde(skip))]
+    base: u64,
     size: usize,
     desc: Range<usize>,
     avail: Range<usize>,
@@ -156,12 +159,13 @@ struct Buffer {
 }
 
 impl Queue {
-    fn new(size: u32, addresses: [u32; 6], bytes: usize) -> Result<Self, String> {
+    fn new(size: u32, addresses: [u32; 6], base: u64, bytes: usize) -> Result<Self, String> {
         if !size.is_power_of_two() || size > QUEUE_MAX {
             return Err(format!("invalid virtqueue size {size}"));
         }
         let size = size as usize;
-        let addr = |i: usize| addresses[i] as u64 | (addresses[i + 1] as u64) << 32;
+        let addr =
+            |i: usize| (addresses[i] as u64 | (addresses[i + 1] as u64) << 32).wrapping_sub(base);
         let desc = dma(addr(0), 16 * size, bytes, 16)?;
         let avail = dma(addr(2), 4 + 2 * size, bytes, 2)?;
         let used = dma(addr(4), 4 + 8 * size, bytes, 4)?;
@@ -169,6 +173,7 @@ impl Queue {
             return Err("overlapping virtqueue regions".into());
         }
         Ok(Self {
+            base,
             size,
             desc,
             avail,
@@ -184,7 +189,12 @@ impl Queue {
                 return Err("invalid or cyclic descriptor chain".into());
             }
             let d = &ram[self.desc.start + 16 * id..][..16];
-            let range = dma(long(d), word(&d[8..]) as usize, ram.len(), 1)?;
+            let range = dma(
+                long(d).wrapping_sub(self.base),
+                word(&d[8..]) as usize,
+                ram.len(),
+                1,
+            )?;
             let flags = half(&d[12..]);
             if flags & !3 != 0
                 || range.is_empty()
@@ -276,6 +286,24 @@ fn transfer(
         counts.flushes += 1;
         return Ok(0);
     }
+    if op == 8 {
+        // VIRTIO_BLK_T_GET_ID, including a split writable buffer.
+        let id = b"Misa virtio disk\0\0\0\0";
+        if sector != 0
+            || data.iter().any(|b| !b.writable)
+            || data.iter().map(|b| b.range.len()).sum::<usize>() != id.len()
+        {
+            return Err(IOERR);
+        }
+        let mut pos = 0;
+        for d in data {
+            let end = pos + d.range.len();
+            writes.ram.mark(d.range.clone());
+            ram[d.range.clone()].copy_from_slice(&id[pos..end]);
+            pos = end;
+        }
+        return Ok(pos as u32);
+    }
     if op > 1 {
         return Err(UNSUPP);
     }
@@ -360,7 +388,7 @@ mod tests {
                 ram: Bitmap::new(ram.len()),
                 disk: Bitmap::new(DISK_BYTES as usize),
             };
-            let mut q = Queue::new(8, rings, ram.len()).unwrap();
+            let mut q = Queue::new(8, rings, 0, ram.len()).unwrap();
             q.drain(
                 &mut ram,
                 &mut disk,
@@ -387,7 +415,7 @@ mod tests {
             ram: Bitmap::new(ram.len()),
             disk: Bitmap::new(DISK_BYTES as usize),
         };
-        let mut q = Queue::new(8, RINGS, ram.len()).unwrap();
+        let mut q = Queue::new(8, RINGS, 0, ram.len()).unwrap();
         q.drain(
             &mut ram,
             &mut super::super::scratch(),
@@ -419,7 +447,7 @@ mod tests {
             b.access(
                 offset,
                 v,
-                &mut ram,
+                (0, &mut ram),
                 &mut disk,
                 &mut counts,
                 &mut Writes::default(),
@@ -463,7 +491,7 @@ mod tests {
     fn wrapping_queue_flush_and_scattered_read() {
         let mut disk = super::super::scratch();
         let mut ram = request();
-        let mut q = Queue::new(8, RINGS, ram.len()).unwrap();
+        let mut q = Queue::new(8, RINGS, 0, ram.len()).unwrap();
         let mut counts = Counts::default();
         q.index = u16::MAX;
         ram[130] = 0;
@@ -519,14 +547,14 @@ mod tests {
     #[test]
     fn malformed_rings_and_descriptors_cannot_escape_ram() {
         for size in [0, 3, 256, u32::MAX] {
-            assert!(Queue::new(size, RINGS, 4096).is_err());
+            assert!(Queue::new(size, RINGS, 0, 4096).is_err());
         }
         for (i, v) in [(0, 1), (1, 1), (2, 0), (4, 4096), (5, u32::MAX)] {
             let mut a = RINGS;
             a[i] = v;
-            assert!(Queue::new(8, a, 4096).is_err());
+            assert!(Queue::new(8, a, 0, 4096).is_err());
         }
-        let mut q = Queue::new(8, RINGS, 4096).unwrap();
+        let mut q = Queue::new(8, RINGS, 0, 4096).unwrap();
         for (addr, flags, next) in [
             (u64::MAX, 1, 2),
             (4000, 1, 2),
@@ -554,6 +582,47 @@ mod tests {
     }
 
     #[test]
+    fn nonzero_ram_base_applies_to_rings_and_each_descriptor() {
+        let base = 0x8000_0000u64;
+        let mut rings = RINGS;
+        for i in [0, 2, 4] {
+            rings[i] += base as u32;
+        }
+        let mut ram = request();
+        let mut q = Queue::new(8, rings, base, ram.len()).unwrap();
+        assert!(Queue::new(8, RINGS, base, ram.len()).is_err());
+        assert!(q.chain(&ram, 0).is_err());
+        descriptor(&mut ram, 0, base + 256, 16, 1, 1);
+        descriptor(&mut ram, 1, base + 512, 9, 3, 3);
+        descriptor(&mut ram, 3, base + 700, 11, 3, 2);
+        descriptor(&mut ram, 2, base + 272, 1, 2, 0);
+        ram[256..272].fill(0);
+        ram[256] = 8;
+        q.drain(
+            &mut ram,
+            &mut super::super::scratch(),
+            FEATURES,
+            &mut Counts::default(),
+            &mut Writes::default(),
+        )
+        .unwrap();
+        assert_eq!(ram[272], 0);
+        assert_eq!(word(&ram[168..]), 21);
+        assert_eq!(
+            [&ram[512..521], &ram[700..711]].concat(),
+            b"Misa virtio disk\0\0\0\0"
+        );
+        for bad in [
+            base - 1,
+            base + ram.len() as u64 - 8,
+            base + 512 + (1 << 32),
+        ] {
+            descriptor(&mut ram, 1, bad, 9, 3, 3);
+            assert!(q.chain(&ram, 0).is_err());
+        }
+    }
+
+    #[test]
     fn invalid_io_returns_status_without_touching_disk() {
         let mut disk = super::super::scratch();
         for (op, sector, code) in [
@@ -563,7 +632,7 @@ mod tests {
             (4, 0, IOERR),
             (99, 0, UNSUPP),
         ] {
-            let mut q = Queue::new(8, RINGS, 4096).unwrap();
+            let mut q = Queue::new(8, RINGS, 0, 4096).unwrap();
             let mut ram = request();
             ram[256] = op;
             ram[264..272].copy_from_slice(&sector.to_le_bytes());

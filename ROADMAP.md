@@ -4,7 +4,7 @@ The [next milestones](#planned-milestones) bring up non-Linux guests
 on a shared RISC-V machine running inside Windows Hypervisor Platform (WHP).
 The [RV32 SBI machine](README.md#rv32-sbi-machine) runs Linux and a
 standalone supervisor. The [RV64 SBI machine](README.md#rv64-sbi-machine)
-boots [NetBSD 11.1](README.md#boot-netbsd) through its first timer interrupt
+boots [NetBSD 11.1](README.md#boot-netbsd) into a disposable single-user shell
 and runs a standalone supervisor. Both ELFs also boot on QEMU with OpenSBI.
 
 Misa boots [RV32 Linux](README.md#boot-linux) and [ARM Linux](README.md#boot-arm-linux)
@@ -803,6 +803,41 @@ The quick benchmarks verified 390 RV64 trials, 450 RV32 trials, 300 ARM
 register trials and 564 profile-guided trials. Both default Linux quick
 comparisons passed. The managed disks and three seed images retained
 their SHA-256 digests.
+
+## v0.10.2 — Reach an interactive NetBSD shell (complete)
+
+Run `.\netbsd\build.ps1` to prepare the [single-user shell](README.md#boot-netbsd).
+Two uncached [disk builds](netbsd/image.sh) produced the same 32 MiB image
+with SHA-256 `ebcacb347561685b99200de15c0462bb1dca74d9ab5d0bc2dce8a095b41cc133`.
+The stock 11.1 GENERIC64 kernel mounted a 30 MiB FFS partition on `dk0`.
+The [RV64 board](src/rv64/board.rs) routes virtio-blk on PLIC IRQ 1 and
+the two-way serial console on IRQ 10. Each boot discards its disk copy.
+
+Run `.\netbsd\smoke.ps1 -Shell` to repeat the comparison. QEMU 10.0.13
+with OpenSBI 1.6 and all eight Misa boots reached `/rescue/sh`, printed
+shell PID 100 and child PID 101, returned to the prompt and powered off.
+The [Windows console test](netbsd/console.ps1) verified live input and
+console mode restoration after both poweroff and host cancellation.
+
+Each Misa boot executed 28,795,520 blocks and skipped 114,037 idle ticks.
+SBI shutdown at PC `0xffffffc000014554` followed 38 timer interrupts and
+207 external interrupts. The UART received 79 bytes and transmitted
+4,456. The disk served 192 reads totaling 1,496,064 bytes and four flushes
+with no errors. The [session](src/rv64/netbsd.rs) compared architectural
+and device state, serial bytes, virtual time, 128 MiB of RAM and the
+complete disk across all four backends.
+
+| Backend | Translations | Generated x64 bytes | Cache flushes | WHP returns |
+| --- | ---: | ---: | ---: | ---: |
+| Shadow | 1,823,519 | 683,745,981 | 652 | 1,844,783 |
+| TLB64, TLB256, TLB1024 | 1,839,822 each | 944,554,461 each | 901 each | 1,861,086 each |
+
+The diskless timer check and standalone QEMU supervisor still passed.
+All 349 release tests including WHP, seventeen ELF examples, three demos,
+both Linux smoke suites and both checkpoint checks passed. The quick
+comparisons covered 390 RV64, 450 RV32, 300 ARM register and 564
+profile-guided trials, plus both default Linux workloads. The Linux
+managed disks, Linux seeds and NetBSD seed retained their SHA-256 digests.
 
 ## Planned milestones
 

@@ -19,7 +19,7 @@ A [standalone RV32 supervisor](#rv32-sbi-machine)
 can also use the same SBI machine as Linux, including its console,
 virtual timer and reset services.
 The [RV64 SBI machine](#rv64-sbi-machine) boots [NetBSD/riscv64](#boot-netbsd)
-through its first timer interrupt. It also runs a standalone supervisor
+into a disposable single-user shell. It also runs a standalone supervisor
 that switches to a high Sv39 address, writes to the debug console and
 handles a timer interrupt before shutdown. Both ELFs boot on QEMU with OpenSBI.
 
@@ -93,7 +93,69 @@ and embeds the runtime using `rustc` and the toolchain's `rust-lld`.
 
 ## Boot NetBSD
 
-Run the diskless console and timer check from the repository root.
+Build the disk from the repository root, then start a single-user shell
+in a Windows console. The [build](netbsd/build.ps1) needs Docker Buildx
+directly or in the default WSL2 distribution and network access on first use.
+
+```powershell
+.\netbsd\build.ps1
+cargo run --locked --release -- netbsd target/misa-netbsd/netbsd-GENERIC64 --disk target/misa-netbsd/rootfs.img --shell
+```
+
+Press Enter at `Enter pathname of shell or RETURN for /rescue/sh:`.
+At the `#` prompt, try these commands.
+
+```sh
+/rescue/ls /
+echo shell=$$ && /bin/sh -c 'echo child=$$' && echo child-ok
+/rescue/halt -pq
+```
+
+Use Ctrl+] to cancel from the host. Each boot uses a private copy of the
+32 MiB disk that Windows deletes on close. The seed stays unchanged.
+The shell runs as root on a read-only FFS mount with static [rescue tools](https://man.netbsd.org/rescue.8).
+Expect warnings about entropy, the missing time-of-day clock and
+`/etc/pwd.db`. The image omits the account database, multi-user startup
+and networking. Persistent changes and reboot sessions are unsupported.
+
+The [image builder](netbsd/image.sh) uses the stock NetBSD 11.1 GENERIC64
+kernel and the [riscv64 rescue set](https://cdn.netbsd.org/pub/NetBSD/NetBSD-11.1/riscv-riscv64/binary/sets/).
+The build checks both archive digests, the ELF and the resulting disk.
+Use `.\netbsd\build.ps1 -Rebuild` to recreate the disk without reusing
+its build stage. The only GPT partition is a 30 MiB FFS filesystem.
+The device tree passes `root=dk0 -s` to the kernel.
+
+### Check the NetBSD shell
+
+```powershell
+.\netbsd\smoke.ps1 -Shell
+.\netbsd\console.ps1
+```
+
+The first command builds the inputs and [boots them on QEMU](netbsd/reference.py)
+with OpenSBI, one hart, 128 MiB, modern virtio-mmio and a temporary disk
+overlay. It then runs the [serial session](src/rv64/netbsd.rs) twice on
+each Misa backend. Both machines must mount FFS, reach the shell, print
+distinct shell and child PIDs, return to the prompt and power off.
+The second command uses a hidden Windows console to test real key events,
+shutdown, cancellation and console mode restoration.
+
+With the images prepared, run the automated session offline on Misa alone.
+
+```powershell
+cargo run --locked --release -- netbsd target/misa-netbsd/netbsd-GENERIC64 --disk target/misa-netbsd/rootfs.img --smoke --backend all
+```
+
+Both modes default to shadow paging. `--shell` accepts one backend.
+`--smoke` allows 300 seconds and 16 MiB of output per boot. With
+`--backend all` it checks the serial stream, registers, CSRs, devices,
+virtual time, all RAM and final disk bytes across backends. Find
+`serial.log` and `status.txt` under `target/misa-netbsd/<backend>/`.
+The release script preserves both rounds under `target/misa-netbsd/smoke/`.
+
+### Check the diskless console and timer
+
+Run the original kernel-only check without preparing the FFS image.
 
 ```powershell
 .\netbsd\smoke.ps1
@@ -122,8 +184,7 @@ Once the kernel is available, run Misa alone without Docker or a network connect
 cargo run --locked --release -- run-s target/misa-netbsd/netbsd-GENERIC64 --machine rv64-sbi --stop-after-timer --backend all
 ```
 
-This check ends before userspace. The [RV64 board](#rv64-sbi-machine)
-has no disk or interactive serial input.
+This check ends before userspace. The `run-s` command keeps the board diskless.
 
 ## Boot Linux
 
@@ -1301,7 +1362,7 @@ global interrupts masked until the timer is pending, then enables
 delivery and checks the saved PC and interrupt cause. The handler
 disarms the timer and returns with `SRET`.
 
-The [diskless board](src/rv64/board.rs) changes the default RV64
+The [SBI board](src/rv64/board.rs) changes the default RV64
 supervisor contract as follows.
 
 - RAM spans `0x80000000..0x88000000` (end exclusive). The loader reserves
@@ -1322,11 +1383,18 @@ supervisor contract as follows.
   fence forms, conservatively invalidating the whole hart when selected.
   Unsupported calls return −2 in `a0`. U-mode calls trap.
 - The [NS16550A](src/rv64/board/devices.rs) uses byte registers at
-  `0x10000000..0x10000008`. Output completes immediately. A transmit-empty
-  interrupt routes through [PLIC](src/plic.rs) source 10 to supervisor
-  context 1. The PLIC accepts aligned word accesses at `0x0c000000..0x0c400000`.
-  Only source 10 is wired. Bare and Sv39 integer transfers to devices
-  bypass data caches. Fetches, page tables, FP accesses and atomics require RAM.
+  `0x10000000..0x10000008`. Transmission completes immediately. The receiver
+  holds one byte or 16 with FIFOs enabled, with a fixed one-byte trigger.
+  Further input stays queued on the host. Receive and transmit-empty
+  interrupts share [PLIC](src/plic.rs) source 10 in supervisor context 1.
+- The NetBSD command adds a [virtio-mmio v2 disk](src/devices/block.rs)
+  at `0x10001000..0x10002000` on source 1. One split queue supports direct
+  descriptors, reads, writes, flush and device identification. DMA uses
+  physical addresses relative to the RAM base of `0x80000000`.
+- The PLIC accepts aligned words at `0x0c000000..0x0c400000`. The highest
+  enabled pending priority wins a claim, with lower source IDs winning
+  ties. Bare and Sv39 integer device transfers bypass data caches.
+  Fetches, page tables, FP accesses and atomics require RAM.
 - TIME accepts an absolute 64-bit deadline in `a0`. All ones disarms it.
   The clock starts at zero and advances one tick per block, including
   failed fetches. Translation requests and host service time add no ticks.
@@ -1337,7 +1405,7 @@ supervisor contract as follows.
 - The [dispatcher](src/runtime.rs) checks interrupt delivery between
   blocks inside WHP. External, software and timer interrupts have priority
   in that order. A timer interrupt sets `scause` to `0x8000000000000005`.
-- By default, normal shutdown or reboot succeeds within 100,000 blocks.
+- With `run-s`, normal shutdown or reboot must occur within 100,000 blocks by default.
   `--stop-after-timer` instead permits 100 million blocks and 16 MiB of
   console output. The timer handler must set a future deadline or disarm
   the timer via SBI TIME and execute its matching `SRET`. Early reset,
@@ -1825,8 +1893,10 @@ partitions. They also cover rearming from a U-mode loop, high physical
 addresses, inaccessible vectors, reset outcomes and budget exhaustion.
 Device tests exercise signed and unsigned UART loads, compressed PLIC
 transfers, RAM-to-MMIO remapping, self-IPIs, interrupt priority and
-timer stops with missing service or return. The [NetBSD check](#boot-netbsd)
-runs separately from Cargo tests.
+timer stops with missing service or return. Tests also cover simultaneous
+disk and UART interrupts, input waking `WFI`, DMA bounds above the RAM
+base and shell responses split across serial writes. The [NetBSD checks](#boot-netbsd)
+run separately from Cargo tests.
 
 The [ARM differential tests](src/arm/program/tests.rs) cover shadow and
 TLB256 with memory-backed registers and with r0–r7 pinned. They compare

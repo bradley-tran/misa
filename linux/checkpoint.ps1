@@ -28,59 +28,12 @@ if (!$Worker) {
 $run = $env:MISA_CONSOLE_TEST
 if (!$run -or !(Test-Path -LiteralPath $run -PathType Container)) { throw 'Missing test directory' }
 try {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class MisaKeys {
-    [StructLayout(LayoutKind.Explicit, Size=20)]
-    struct Record {
-        [FieldOffset(0)] public ushort type;
-        [FieldOffset(4)] public int down;
-        [FieldOffset(8)] public ushort repeat;
-        [FieldOffset(10)] public ushort vk;
-        [FieldOffset(14)] public ushort code;
-    }
-    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int n);
-    [DllImport("kernel32.dll")] static extern uint GetConsoleProcessList([Out] uint[] ids, uint count);
-    [DllImport("kernel32.dll")] static extern bool WriteConsoleInputW(IntPtr h, Record[] keys, uint count, out uint written);
-    public static void CheckConsole() {
-        if (GetConsoleProcessList(new uint[2], 2) != 1)
-            throw new Exception("The checkpoint test requires its own private Windows console");
-    }
-    public static void Send(string text) {
-        var keys = new Record[text.Length];
-        for (int i=0; i<keys.Length; ++i) {
-            keys[i].type=1; keys[i].down=1; keys[i].repeat=1;
-            if (text[i]==0) keys[i].vk=0x7b;
-            else keys[i].code=text[i];
-        }
-        uint n;
-        if (!WriteConsoleInputW(GetStdHandle(-10),keys,(uint)keys.Length,out n) || n!=keys.Length)
-            throw new Exception("Could not write console input");
-    }
-}
-'@
-    [MisaKeys]::CheckConsole()
+    . "$root/tests/console.ps1"
     $image = Join-Path $root 'target\misa-linux\Image'
     if ($Arch -eq 'arm') { $image = Join-Path $root 'target\misa-linux\arm\Image' }
     $one = Join-Path $run 'one.misa'
     $two = Join-Path $run 'two.misa'
     $f12 = [string][char]0
-
-    function Wait-MisaText([string]$pattern) {
-        $limit = [DateTime]::UtcNow.AddSeconds(90)
-        while (!$guest.HasExited -and [DateTime]::UtcNow -lt $limit) {
-            $stream = [IO.File]::Open($script:serial, 'Open', 'Read', 'ReadWrite')
-            $reader = [IO.StreamReader]::new($stream)
-            try {
-                if ($reader.ReadToEnd() -match $pattern) { return }
-            } finally {
-                $reader.Dispose()
-            }
-            Start-Sleep -Milliseconds 50
-        }
-        throw "Guest failed to print $pattern"
-    }
 
     function Invoke-MisaSession([string]$arguments, [scriptblock]$actions) {
         $start = [Diagnostics.ProcessStartInfo]::new("$root\target\release\misa.exe","linux $arguments")

@@ -15,6 +15,8 @@ pub const PPN: u64 = (1 << 44) - 1;
 pub const FS: u64 = 3 << 13;
 pub const UART_BASE: u64 = 0x1000_0000;
 pub const UART_IRQ: u32 = 10;
+pub const BLOCK_BASE: u64 = 0x1000_1000;
+pub const BLOCK_IRQ: u32 = 1;
 pub const PLIC_BASE: u64 = 0x0c00_0000;
 pub const PLIC_BYTES: u64 = 0x400000;
 pub const SSIP: u64 = 1 << 1;
@@ -38,6 +40,7 @@ pub struct Config {
     pub base: u64,
     pub bytes: u32,
     pub sbi: u32,
+    pub disk: u32,
 }
 
 impl Default for Config {
@@ -46,6 +49,7 @@ impl Default for Config {
             base: 0,
             bytes: RAM_SIZE as u32,
             sbi: 0,
+            disk: 0,
         }
     }
 }
@@ -55,6 +59,7 @@ impl Config {
         base: 0x8000_0000,
         bytes: 128 << 20,
         sbi: 1,
+        disk: 0,
     };
 }
 
@@ -177,11 +182,14 @@ pub struct Transfer {
 }
 
 impl Transfer {
-    pub fn accepts(self, pa: u64) -> bool {
+    pub fn accepts(self, pa: u64, disk: bool) -> bool {
         self.len != 0
             && match self.funct & 3 {
                 0 => pa.wrapping_sub(UART_BASE) < 8,
-                2 => pa.wrapping_sub(PLIC_BASE) < PLIC_BYTES,
+                2 if pa & 3 == 0 => {
+                    pa.wrapping_sub(PLIC_BASE) < PLIC_BYTES
+                        || (disk && pa.wrapping_sub(BLOCK_BASE) < PAGE as u64)
+                }
                 _ => false,
             }
     }
@@ -249,7 +257,10 @@ pub fn translate(
         (at < bytes).then_some(at as usize).ok_or(fault)
     };
     let target = |pa: u64, writable, leaf_shift| {
-        if sys.config.sbi != 0 && !matches!(access, Access::Fetch) && transfer.accepts(pa) {
+        if sys.config.sbi != 0
+            && !matches!(access, Access::Fetch)
+            && transfer.accepts(pa, sys.config.disk != 0)
+        {
             return Ok(Target::Mmio(pa as u32));
         }
         Ok(Target::Ram(Mapping {

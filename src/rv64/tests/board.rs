@@ -412,6 +412,53 @@ fn interrupt_priority_masking_and_nested_timer_returns() {
 }
 
 #[test]
+fn optional_disk_tree_and_sv39_window() {
+    use sv39::{BLOCK_BASE, Target, Transfer, translate};
+    let boot = Boot::prepare(ELF_SBI, Some("root=dk0 -s")).unwrap();
+    for b in [
+        b"bootargs\0".as_slice(),
+        b"root=dk0 -s\0",
+        b"virtio,mmio\0",
+        b"virtio@10001000\0",
+        &[BLOCK_BASE.to_be_bytes(), 4096u64.to_be_bytes()].concat(),
+    ] {
+        assert!(boot.dtb.windows(b.len()).any(|v| v == b));
+    }
+    let mut sys = boot.sys;
+    let mut ram = [0u64; 512 * 3];
+    let word = Transfer {
+        funct: 2,
+        len: 4,
+        ..Default::default()
+    };
+    assert_eq!(translate(&mut ram, &sys, BLOCK_BASE, Fetch, word), Err(1));
+    assert_eq!(
+        translate(&mut ram, &sys, BLOCK_BASE + 4095, Load, word),
+        Err(5)
+    );
+    assert_eq!(
+        translate(&mut ram, &sys, BLOCK_BASE + 4096, Load, word),
+        Err(5)
+    );
+    assert_eq!(
+        translate(&mut ram, &sys, BLOCK_BASE + (1 << 32), Load, word),
+        Err(5)
+    );
+    sys.config.disk = 0;
+    assert_eq!(translate(&mut ram, &sys, BLOCK_BASE, Load, word), Err(5));
+    sys.config.disk = 1;
+    sys.satp = MODE | (BASE_PA >> 12);
+    ram[0] = ((BASE_PA + 4096) >> 2) | V;
+    ram[512] = ((BASE_PA + 8192) >> 2) | V;
+    ram[1024] = (BLOCK_BASE >> 2) | V | R | W;
+    assert_eq!(
+        translate(&mut ram, &sys, 4092, Store, word),
+        Ok(Target::Mmio(BLOCK_BASE as u32 + 4092))
+    );
+    assert_eq!(sv39::walk(&mut ram, &sys, 0, Store), Err(7));
+}
+
+#[test]
 fn mmio_is_data_only_and_checked_before_setting_accessed_dirty() {
     use sv39::{Target, Transfer, translate};
     let mut sys = Boot::supervisor(ELF_SBI).unwrap().sys;

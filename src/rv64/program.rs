@@ -68,6 +68,17 @@ impl Machine {
         unsafe { &mut *self.vm.context_page().as_mut_ptr().cast() }
     }
 
+    // The benchmark primes known loop entries while the VP is stopped.
+    // Perform the same checked fetch that supplies a supervisor miss.
+    pub(super) fn prime(&mut self, pc: u64) -> Result<(), String> {
+        let sys = self.ctx().sys;
+        // SAFETY: RAM consists of whole page-aligned frames.
+        let (_, frames, _) = unsafe { self.vm.ram().align_to_mut::<u64>() };
+        self.ctx().fetch = sv39::fetch(frames, &sys, pc, self.rvc)
+            .map_err(|e| format!("cannot prime {pc:#x}: {e:?}"))?;
+        self.translate(pc, BLOCK_WORDS).map(|_| ())
+    }
+
     fn translate(&mut self, pc: u64, limit: usize) -> Result<Option<Stop>, String> {
         let sys = self.ctx().sys;
         let fetch = if self.plan.managed() {

@@ -48,6 +48,7 @@ fn apply(ctx: &mut Context, effect: Effect) {
     }
     let data = matches!(effect, Effect::All | Effect::Data);
     let shadow = ctx.exec.tlb_mask == 0;
+    ctx.paging.invalidations += u32::from(data);
     crate::invalidate_mappings(
         matches!(effect, Effect::All | Effect::Code),
         data && !shadow,
@@ -63,6 +64,7 @@ fn apply(ctx: &mut Context, effect: Effect) {
             asm!("mov rax, cr3", "mov cr3, rax", out("rax") _, options(nostack, preserves_flags));
         }
         ctx.shadow_pages = 1;
+        ctx.paging.reloads += 1;
     }
 }
 
@@ -147,9 +149,11 @@ extern "C" fn rv64_shadow(address: u64, error: u64) -> u64 {
     // the runtime tables, context and guest RAM. No translations are global.
     unsafe {
         let pool = core::slice::from_raw_parts_mut((HIGH + SHADOW) as *mut u64, SHADOW_SIZE / 8);
-        if !sv39::shadow(pool, &mut ctx.shadow_pages, address, hit) {
+        if !sv39::shadow(pool, ctx, address, hit) {
+            ctx.paging.fallbacks += 1;
             return direct;
         }
+        ctx.paging.upgrades += u32::from(error == 3);
         asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
     }
     0
@@ -176,6 +180,12 @@ extern "C" fn rv64_refill(va: u64, store: u32) -> u64 {
         bias: direct.wrapping_sub(va),
     };
     // SAFETY: the index is within the VP's dedicated TLB range.
-    unsafe { ((HIGH + TLB) as *mut Entry).add(index).write(entry) };
+    unsafe {
+        let slot = ((HIGH + TLB) as *mut Entry).add(index);
+        if store != 0 && (*slot).read == entry.read && (*slot).write == 0 {
+            ctx.paging.upgrades += 1;
+        }
+        slot.write(entry);
+    }
     direct
 }

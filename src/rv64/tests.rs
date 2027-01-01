@@ -329,32 +329,31 @@ fn malformed_tables_and_out_of_range_ppns_never_set_ad() {
 #[test]
 fn sparse_pool_reuses_tables_and_bounds_exhaustion() {
     let mut pool = vec![0; 4 * 512];
-    let mut used = 1;
+    let mut ctx = sv39::Context {
+        shadow_pages: 1,
+        ..Default::default()
+    };
     let hit = || sv39::Mapping {
         pa: PAGE,
         writable: false,
+        leaf_shift: 12,
     };
-    assert!(sv39::shadow(&mut pool, &mut used, WINDOW, hit()));
-    assert_eq!(used, 3);
+    assert!(sv39::shadow(&mut pool, &mut ctx, WINDOW, hit()));
+    assert_eq!(ctx.shadow_pages, 3);
     assert_eq!(pool[1024], (1 << 63) | (RAM + PAGE) as u64 | 1);
     pool[0] |= 32;
-    assert!(sv39::shadow(&mut pool, &mut used, WINDOW + 4096, hit()));
-    assert_eq!(used, 3);
-    assert!(sv39::shadow(
-        &mut pool,
-        &mut used,
-        WINDOW + (1 << 21),
-        hit()
-    ));
-    assert_eq!(used, 4);
+    assert!(sv39::shadow(&mut pool, &mut ctx, WINDOW + 4096, hit()));
+    assert_eq!(ctx.shadow_pages, 3);
+    assert!(sv39::shadow(&mut pool, &mut ctx, WINDOW + (1 << 21), hit()));
+    assert_eq!(ctx.shadow_pages, 4);
     assert!(!sv39::shadow(
         &mut pool,
-        &mut used,
+        &mut ctx,
         WINDOW + (1 << 30),
         hit()
     ));
     assert_eq!(pool[1], 0);
-    assert_eq!(used, 4);
+    assert_eq!(ctx.shadow_pages, 4);
 }
 
 mod float;

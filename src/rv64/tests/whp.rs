@@ -80,12 +80,18 @@ fn compare(m: &mut Machine, r: &Reference, backend: Backend) {
 
 fn check(image: &Image, regs: &[(usize, u64)], expected: Stop) -> Reference {
     let mut last = None;
-    for backend in Backend::ALL {
+    // Also run supervisor programs with the benchmark-only shadow policy.
+    for (backend, large) in Backend::ALL
+        .into_iter()
+        .map(|b| (b, 0))
+        .chain(image.supervisor.then_some((Backend::Shadow, 1)))
+    {
         let mut r = Reference::new(image);
         for &(reg, n) in regs {
             r.x[reg] = n;
         }
         let mut m = Machine::new(image, backend).unwrap();
+        m.ctx().large_pages = large;
         m.ctx().x = r.x;
         let initial = r.x;
         for step in 0..10_000 {
@@ -109,6 +115,7 @@ fn check(image: &Image, regs: &[(usize, u64)], expected: Stop) -> Reference {
         }
         drop(m);
         let mut cached = Machine::new(image, backend).unwrap();
+        cached.ctx().large_pages = large;
         cached.ctx().x = initial;
         assert_eq!(cached.execute(BLOCK_WORDS).unwrap(), expected);
         compare(&mut cached, &r, backend);

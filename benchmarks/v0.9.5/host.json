@@ -1,0 +1,25 @@
+{
+    "misa":  "0.9.5",
+    "started_utc":  "2027-01-01T10:38:12.7649055Z",
+    "cpu":  "AMD Ryzen 7 4800H with Radeon Graphics",
+    "windows_build":  "26300.10251",
+    "rustc":  "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "profile":  "release",
+    "arch":  "rv64",
+    "ram_bytes":  4194304,
+    "shadow_pool_bytes":  8388608,
+    "seed":  "0x4D495341",
+    "cases":  51,
+    "variants":  [
+                     "shadow",
+                     "shadow-2m",
+                     "tlb64",
+                     "tlb256",
+                     "tlb1024"
+                 ],
+    "warm_min_visits":  65536,
+    "switches":  64,
+    "warmup_rounds":  1,
+    "measured_rounds":  11,
+    "quick":  false
+}

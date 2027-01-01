@@ -7,8 +7,8 @@ pub const R: u64 = 2;
 pub const W: u64 = 4;
 pub const X: u64 = 8;
 pub const U: u64 = 16;
-const A: u64 = 64;
-const D: u64 = 128;
+pub const A: u64 = 64;
+pub const D: u64 = 128;
 pub const SP: u64 = 0x003f_ffff_f000;
 pub const MODE: u64 = 8 << 60;
 pub const PPN: u64 = (1 << 44) - 1;
@@ -49,6 +49,17 @@ pub struct Fetch {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PagingStats {
+    pub large: u32,
+    pub upgrades: u32,
+    pub peak_pages: u32,
+    pub fallbacks: u32,
+    pub invalidations: u32,
+    pub reloads: u32,
+}
+
+#[repr(C)]
 #[derive(Default)]
 pub struct Context {
     pub exec: Execution,
@@ -63,6 +74,9 @@ pub struct Context {
     pub sys: System,
     pub rvc: u32,
     pub fetch: Fetch,
+    // Only the RV64 benchmark opts into 2 MiB shadow leaves.
+    pub large_pages: u32,
+    pub paging: PagingStats,
 }
 
 const _: () = assert!(size_of::<Context>() <= PAGE);
@@ -86,6 +100,7 @@ pub enum Access {
 pub struct Mapping {
     pub pa: usize,
     pub writable: bool,
+    pub leaf_shift: u8, // zero for Bare
 }
 
 // Return scause. A malformed PTE faults on the guest VA, an out-of-RAM
@@ -103,6 +118,7 @@ pub fn walk(ram: &mut [u64], sys: &System, va: u64, access: Access) -> Result<Ma
             Ok(Mapping {
                 pa: va as usize,
                 writable: true,
+                leaf_shift: 0,
             })
         } else {
             Err(fault)
@@ -146,6 +162,7 @@ pub fn walk(ram: &mut [u64], sys: &System, va: u64, access: Access) -> Result<Ma
         return Ok(Mapping {
             pa: pa as usize,
             writable: *pte & (W | D) == W | D,
+            leaf_shift: shift,
         });
     }
     Err(denied)
@@ -175,25 +192,48 @@ pub fn fetch(ram: &mut [u64], sys: &System, pc: u64, rvc: bool) -> Result<Fetch,
 // pool and grows the tree monotonically. On exhaustion the caller can
 // complete just this checked access through the direct mapping.
 #[cfg(any(not(misa_host), test))]
-pub fn shadow(pool: &mut [u64], used: &mut usize, address: u64, mapping: Mapping) -> bool {
+pub fn shadow(pool: &mut [u64], ctx: &mut Context, address: u64, mapping: Mapping) -> bool {
+    const LARGE: u64 = 1 << 7;
+    const _: () = assert!(RAM.is_multiple_of(SHADOW_SPAN));
+    let flags = (1 << 63) | if mapping.writable { 3 } else { 1 };
     let mut base = 0;
     let capacity = pool.len() / 512;
     for shift in [30, 21] {
         let Some(slot) = pool.get_mut(base + (address as usize >> shift & 511)) else {
             return false;
         };
+        // One Sv39 PTE governs the entire span, including its A/D bits.
+        // A clean writable leaf takes a second walk on the first store.
+        // Keep an existing 4 KiB table until the next global invalidation.
+        if shift == 21 && ctx.large_pages != 0 && (*slot == 0 || *slot & LARGE != 0) {
+            let mask = SHADOW_SPAN - 1;
+            let pa = mapping.pa & !mask;
+            if mapping.leaf_shift >= 21
+                && (mapping.pa ^ address as usize) & mask == 0
+                && pa + SHADOW_SPAN <= RAM_SIZE
+            {
+                ctx.paging.large += u32::from(*slot == 0);
+                *slot = (RAM + pa) as u64 | flags | LARGE;
+                return true;
+            }
+        }
+        // A guest could replace a superpage without fencing. Never follow
+        // its data GPA as a child table. Retry this checked access directly.
+        if *slot & LARGE != 0 {
+            return false;
+        }
         if *slot == 0 {
-            if *used >= capacity {
+            if ctx.shadow_pages >= capacity {
                 return false;
             }
-            *slot = (SHADOW + *used * PAGE) as u64 | 3;
-            *used += 1;
+            *slot = (SHADOW + ctx.shadow_pages * PAGE) as u64 | 3;
+            ctx.shadow_pages += 1;
+            ctx.paging.peak_pages = ctx.paging.peak_pages.max(ctx.shadow_pages as u32);
         }
         // Discard hardware A/D bits when recovering the child GPA.
         base = ((*slot as usize & !(PAGE - 1)) - SHADOW) / 8;
     }
-    let flags = if mapping.writable { 3 } else { 1 };
-    let leaf = (1 << 63) | (RAM + (mapping.pa & !(PAGE - 1))) as u64 | flags;
+    let leaf = (RAM + (mapping.pa & !(PAGE - 1))) as u64 | flags;
     let Some(slot) = pool.get_mut(base + (address as usize >> 12 & 511)) else {
         return false;
     };

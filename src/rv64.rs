@@ -12,6 +12,8 @@ use object::{
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(misa_host)]
+pub(super) mod bench;
+#[cfg(misa_host)]
 mod jit;
 #[cfg(misa_host)]
 mod program;

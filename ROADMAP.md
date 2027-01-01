@@ -1,8 +1,7 @@
 # Misa roadmap
 
-The [next milestones](#planned-milestones) measure sparse Sv39 paging
-on Windows Hypervisor Platform (WHP) and bring up non-Linux guests on
-a shared RISC-V machine.
+The [next milestones](#planned-milestones) bring up non-Linux guests
+on a shared RISC-V machine running inside Windows Hypervisor Platform (WHP).
 The [RV32 SBI machine](README.md#rv32-sbi-machine) runs Linux and a
 standalone supervisor. The longer-term goal is to run several BSDs
 on one RV64 platform.
@@ -19,6 +18,8 @@ on all four RISC-V backends.
 The [RV64 supervisor](README.md#rv64-example) starts in Bare mode,
 builds its own Sv39 page tables, runs two user programs and repairs a
 page fault inside WHP.
+The [v0.9.5 comparison](benchmarks/v0.9.5/report.md) measures sparse
+Sv39 shadow paging, a 2 MiB prototype and three software TLBs.
 The [v0.8.4 results](benchmarks/v0.8.4/report.md) compare retaining
 ARM shadow address spaces with and without 2 MiB pages.
 The [v0.8.3 comparison](benchmarks/v0.8.3/report.md) measures capture and
@@ -696,6 +697,39 @@ the three demos, both Linux smoke suites and both cross-process checkpoint
 checks passed. The quick benchmarks verified 450 RV32 trials, 300 ARM
 register trials and 564 profile-guided trials.
 
+## v0.9.5 — Measure sparse Sv39 shadow paging (complete)
+
+Run `cargo run --locked --release -- bench rv64` to [compare five variants](README.md#measure-sv39-paging).
+The [report](benchmarks/v0.9.5/report.md) covers 51 workloads on one host.
+For 512 sequential loads within a guest superpage, the experimental
+2 MiB shadow policy reduced cold refills from 512 to one. Median time
+per load fell 80.37–83.74% across U-mode and S-mode with 2 MiB and 1 GiB
+leaves. Warm traversals of the same data showed no consistent advantage.
+
+| Warm sparse loads | Stride | Shadow, ns/load | Shadow 2 MiB, ns/load | TLB1024, ns/load |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 regions | 2 MiB + 4 KiB | 5.39 | 6.06 | 5.41 |
+| 2,048 regions | 2 MiB + 4 KiB | 13.36 | 6.51 | 19.16 |
+| 2,048 regions | 2 MiB | 49.00 | 6.10 | 18.57 |
+
+The [sparse pool](src/sv39.rs) held 2,043 leaf tables and five upper
+tables at the 2 MiB stride. The prototype needed just the five upper
+tables to cover all 2,048 regions. It remains benchmark-only. All four
+public backends still cache RV64 data in 4 KiB units.
+
+The [switch tests](src/rv64/bench.rs) include the cost of clearing
+instruction dispatch. With one load per switch, 64 switches incurred
+191 translations and 192 WHP returns on every variant. The prototype
+showed no consistent gain across the three load counts.
+
+All 2,805 measured trials and 255 warm-ups agreed on architectural
+state and RAM. All 318 release tests including WHP, sixteen ELF examples,
+three demos, both Linux smoke suites and both cross-process checkpoint
+checks passed. The quick benchmarks verified 390 RV64 trials, 450 RV32
+trials, 300 ARM register trials and 564 profile-guided trials.
+All eleven RV32 and ARM Linux quick comparisons passed. Both managed
+disks and all three seed images retained their original SHA-256 digests.
+
 ## Planned milestones
 
 Keep the RV32 and ARM Linux workloads as regression tests.
@@ -703,12 +737,6 @@ Pair each experiment with the current implementation on the same host.
 Compare guest state, serial output, virtual time and disk contents before
 interpreting timings. Publish the costs as well as the gains, including
 results that leave the defaults unchanged.
-
-### v0.9.5 — Measure sparse Sv39 shadow paging
-
-Compare sparse shadow paging with software TLBs on user and kernel
-addresses, large pages and address-space switches. Retain RV32 and ARM
-as regression targets.
 
 ### v0.10.x — Run BSD guests on a shared RISC-V platform
 

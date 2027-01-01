@@ -49,6 +49,7 @@ fn run() -> Result<(), String> {
            F12 saves and exits with --save. Unsaved private disk changes are discarded.
        misa linux <Image> [--arch rv32|arm] --bench --compare-checkpoint [--quick]
        misa bench [--quick]
+       misa bench rv64 [--quick]
        misa bench arm [--quick]
        misa bench arm --profile-guided [--quick]";
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -61,6 +62,8 @@ fn run() -> Result<(), String> {
         ["linux", options @ ..] => return linux::run(linux::Options::parse(options)?),
         ["bench"] => return bench::run(false),
         ["bench", "--quick"] => return bench::run(true),
+        ["bench", "rv64"] => return rv64::bench::run(false),
+        ["bench", "rv64", "--quick"] => return rv64::bench::run(true),
         ["bench", "arm"] => return arm::run(false),
         ["bench", "arm", "--quick"] => return arm::run(true),
         ["bench", "arm", "--profile-guided"] => return arm::run_guided(false),

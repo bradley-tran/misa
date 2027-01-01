@@ -500,16 +500,88 @@ fn bare_bounds_and_superpage_data_after_sparse_pool_reset() {
     let regs = [RESULT_REG, (3, SATP), (4, VA), (5, VA + 0x1ffff8)];
     let r = check(&p, &regs, Done(42));
     assert_eq!(r.x[11], 43);
-    let mut m = Machine::new(&p, Backend::Shadow).unwrap();
-    for (reg, value) in regs {
-        m.ctx().x[reg] = value;
+    for large in [0, 1] {
+        let mut m = Machine::new(&p, Backend::Shadow).unwrap();
+        m.ctx().large_pages = large;
+        for (reg, value) in regs {
+            m.ctx().x[reg] = value;
+        }
+        m.ctx().exec.left = 1;
+        assert_eq!(m.execute(BLOCK_WORDS).unwrap(), Stop::Budget);
+        m.ctx().shadow_pages = SHADOW_TABLES;
+        m.ctx().exec.left = BLOCK_LIMIT;
+        m.vm.resume().unwrap();
+        assert_eq!(m.execute(BLOCK_WORDS).unwrap(), Done(42));
+        compare(&mut m, &r, Backend::Shadow);
+        assert_eq!(m.ctx().paging.fallbacks, 1);
+        assert_eq!(m.ctx().paging.large, large);
+        assert_eq!(m.ctx().shadow_pages, 3 - large as usize);
     }
-    m.ctx().exec.left = 1;
-    assert_eq!(m.execute(BLOCK_WORDS).unwrap(), Stop::Budget);
-    m.ctx().shadow_pages = SHADOW_TABLES;
-    m.ctx().exec.left = BLOCK_LIMIT;
-    m.vm.resume().unwrap();
-    assert_eq!(m.execute(BLOCK_WORDS).unwrap(), Done(42));
-    compare(&mut m, &r, Backend::Shadow);
-    assert_eq!(m.ctx().shadow_pages, 3);
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn superpage_upgrade_bounds_remap_and_revocation() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    let ld = i(3, 3, 10, 4, 0);
+    let other = i(3, 3, 11, 5, 0);
+    let enable = write(0x180, 3);
+    let regs = [(3, SATP), (4, VA), (5, VA + 0x1ffff8), RESULT_REG];
+    let rw = 0x80000 | V | R | W;
+    // Dirty the shared leaf from another subpage. Remap it to PA zero,
+    // then revoke write permission at the same address.
+    let mut p = paged(
+        &[
+            enable,
+            ld,
+            store(3, 5, 10),
+            other,
+            store(3, 6, 7),
+            SFENCE,
+            ld,
+            store(3, 5, 10),
+        ],
+        &[],
+    );
+    p.ram[0x3000 / 8] = rw;
+    p.ram[0x200000 / 8] = 42;
+    p.ram[0] = 17;
+    let mut args = regs.to_vec();
+    args.extend([(6, 0x3000), (7, V | R)]);
+    let r = check(&p, &args, Trap(15, VA + 0x1ffff8));
+    assert_eq!((r.x[10], r.x[11]), (17, 42));
+
+    // Two valid 2 MiB spans of one 1 GiB leaf, then the first byte past RAM.
+    let mut p = paged(
+        &[enable, ld, store(3, 5, 10), other, i(3, 3, 12, 6, 0)],
+        &[],
+    );
+    p.ram[ROOT as usize / 8 + 5] = V | R | W;
+    p.ram[0] = 123;
+    let r = check(
+        &p,
+        &[(3, SATP), (4, VA), (5, VA + 0x3ffff8), (6, VA + 0x400000)],
+        Trap(5, VA + 0x400000),
+    );
+    assert_eq!(r.x[11], 123);
+    assert_eq!(r.ram[ROOT as usize / 8 + 5], V | R | W | sv39::A | sv39::D);
+    // SRET must discard the supervisor data mapping before U reads it.
+    let mut p = paged(&[enable, ld, write(0x141, 6), SRET], &[]);
+    p.ram[0x3000 / 8] = rw;
+    p.ram[ROOT as usize / 8 + 6] = V | X | U;
+    put(&mut p, 0x6000, &[other]);
+    check(
+        &p,
+        &[(3, SATP), (4, VA), (5, VA + 4096), (6, (6 << 30) + 0x6000)],
+        Trap(13, VA + 4096),
+    );
+    for (access, flags) in [(SUM, U | R), (MXR, X)] {
+        let mut p = paged(&[enable, write(0x100, 6), ld, write(0x100, 0), other], &[]);
+        p.ram[0x3000 / 8] = 0x80000 | V | flags;
+        check(
+            &p,
+            &[(3, SATP), (4, VA), (5, VA + 4096), (6, access.into())],
+            Trap(13, VA + 4096),
+        );
+    }
 }

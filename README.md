@@ -34,6 +34,11 @@ precisions and checks dynamic rounding and the inexact flag inside WHP.
 Both canonical halves of the address space are available within a
 4 MiB physical memory budget.
 
+The [Sv39 comparison](benchmarks/v0.9.5/report.md) measures sparse shadow
+paging and three software TLBs. A [benchmark-only 2 MiB policy](#measure-sv39-paging)
+reduced a cold traversal of 512 pages under a guest superpage from
+512 shadow faults to one. Results varied with reuse and address spacing.
+
 ARM supervisor and Linux guests now [retain shadow mappings](#arm-address-translation-and-maintenance)
 across exceptions and address-space switches. With 2 MiB mappings for
 compatible sections, the [v0.8.4 comparison](benchmarks/v0.8.4/report.md)
@@ -1450,6 +1455,36 @@ Use `cargo run --release -- bench --quick` for a 30-case, three-round smoke
 run in `target/misa-bench/quick/`. See the [reference report](benchmarks/v0.1.3/report.md)
 for timing boundaries, units, noise handling and interpretation.
 
+## Measure Sv39 paging
+
+```powershell
+cargo run --locked --release -- bench rv64 --quick
+cargo run --locked --release -- bench rv64
+```
+
+The [RV64 benchmark](src/rv64/bench.rs) runs generated supervisor images
+in fresh WHP partitions. It compares `shadow`, `shadow-2m`, `tlb64`,
+`tlb256` and `tlb1024`. Only this comparison enables `shadow-2m`. It can
+map a complete, aligned 2 MiB span of guest RAM covered by a 2 MiB or
+1 GiB Sv39 leaf. Bare accesses and 4 KiB leaves keep 4 KiB mappings.
+The [ELF runners](#rv64-supervisor-address-translation) retain the four
+public backends and their existing defaults.
+
+The [workloads](src/rv64/bench/workload.rs) traverse low user and high
+supervisor addresses, measure first writes and test sparse allocation
+through pool exhaustion. Cold and warm data probes run cached code with
+one WHP return. A separate test times a single `satp` write through the
+block-budget exit. Repeated switches include subsequent fetches and host
+retranslation. Controls read or rewrite the current root or execute
+`SFENCE.VMA`.
+
+The full run rotates the five variants over 51 cases, one checked warm-up
+and 11 measured rounds. Quick mode uses 26 cases and three measured rounds.
+Find `host.json`, `samples.csv`, `summary.csv` and `comparison.md` in
+`target/misa-bench/rv64/` or its `quick/` subdirectory. The
+[reference report](benchmarks/v0.9.5/report.md) explains the timing
+boundaries, shared physical frames and paired results.
+
 ## Compare ARMv5TE register mappings
 
 ```powershell
@@ -1585,7 +1620,7 @@ writes clear it. Even a failed SC checks write permission and sets A/D on
 a permitted Sv32 translation. With one hart and ordinary RAM, `FENCE` and the
 atomic acquire/release bits need no additional synchronization.
 
-The [demos](src/demo.rs) and benchmarks additionally support three CSR reads,
+The [demos](src/demo.rs) and RV32 microbenchmarks additionally support three CSR reads,
 global `SFENCE.VMA` and a terminating `EBREAK`. Their code stays immutable,
 so these fences only clear data mappings. With shadow paging a two-level
 bitmap tracks which of the 2,048 leaf tables received mappings. A global
@@ -1658,6 +1693,10 @@ They cover nested traps, split-fetch repair, address-space switches,
 permission revocation, FP state transitions and sparse shadow reset.
 Cached execution checks for exactly one WHP return per translation
 plus the terminal return.
+The supervisor tests also exercise the experimental large-page policy.
+The [Sv39 benchmark tests](src/rv64/bench.rs) run every workload in the
+interpreter and compare selected WHP executions at the TLB and shadow
+pool boundaries, on first writes and across real root changes.
 
 The [ARM differential tests](src/arm/program/tests.rs) cover shadow and
 TLB256 with memory-backed registers and with r0–r7 pinned. They compare

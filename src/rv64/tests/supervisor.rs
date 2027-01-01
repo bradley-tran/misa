@@ -130,6 +130,7 @@ fn bare_and_sv39_leaf_sizes_permissions_and_bounds() {
         ram[slot] = base;
         let offset = [4095, 0x1fffff, 0x3fffff][level];
         let hit = sv39::walk(&mut ram, &s, offset, Load).unwrap();
+        assert_eq!(hit.leaf_shift, [12, 21, 30][level]);
         assert_eq!(hit.pa as u64, pa + offset);
         assert!(!hit.writable);
         assert_eq!(ram[slot], base | 64);
@@ -158,4 +159,37 @@ fn bare_and_sv39_leaf_sizes_permissions_and_bounds() {
     assert!(sv39::walk(&mut ram, &s, 0, Fetch).is_ok());
     s.satp |= 1 << 43;
     assert_eq!(sv39::walk(&mut ram, &s, 0, Fetch), Err(1));
+}
+
+#[test]
+fn shadow_superpages_are_bounded_and_never_followed_as_tables() {
+    let mut pool = vec![0; 8 * 512];
+    let mut c = sv39::Context {
+        shadow_pages: 1,
+        large_pages: 1,
+        ..Default::default()
+    };
+    let hit = |leaf_shift, writable| sv39::Mapping {
+        pa: RAM_SIZE - PAGE,
+        writable,
+        leaf_shift,
+    };
+    let va = WINDOW + SHADOW_SPAN as u64 - PAGE as u64;
+    assert!(sv39::shadow(&mut pool, &mut c, va, hit(30, false)));
+    assert_eq!(pool[512], (1 << 63) | (RAM + SHADOW_SPAN) as u64 | 0x81);
+    pool[512] |= 32; // accessed by hardware
+    assert!(sv39::shadow(&mut pool, &mut c, va, hit(30, true)));
+    let leaf = (1 << 63) | (RAM + SHADOW_SPAN) as u64 | 0x83;
+    assert_eq!(pool[512], leaf);
+    assert_eq!(c.paging.large, 1);
+    assert_eq!(c.shadow_pages, 2);
+    assert!(!sv39::shadow(&mut pool, &mut c, va, hit(12, true)));
+    assert_eq!(pool[512], leaf);
+    for (n, shift) in [0, 12].into_iter().enumerate() {
+        let at = va + ((n + 1) * SHADOW_SPAN) as u64;
+        assert!(sv39::shadow(&mut pool, &mut c, at, hit(shift, false)));
+        assert_eq!(pool[513 + n] & 0x80, 0);
+    }
+    assert_eq!(c.shadow_pages, 4);
+    assert_eq!(c.paging.large, 1);
 }

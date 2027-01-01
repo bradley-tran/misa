@@ -1,8 +1,8 @@
 # Misa roadmap
 
-The [next milestones](#planned-milestones) add RV64 supervisor execution,
-measure sparse Sv39 paging on Windows Hypervisor Platform (WHP) and
-bring up non-Linux guests on a shared RISC-V machine.
+The [next milestones](#planned-milestones) measure sparse Sv39 paging
+on Windows Hypervisor Platform (WHP) and bring up non-Linux guests on
+a shared RISC-V machine.
 The [RV32 SBI machine](README.md#rv32-sbi-machine) runs Linux and a
 standalone supervisor. The longer-term goal is to run several BSDs
 on one RV64 platform.
@@ -16,6 +16,9 @@ The [RV64GC runner](README.md#run-an-rv64-program) runs static ELF64
 programs with fixed Sv39 mappings, mixed 16-bit and 32-bit instructions,
 atomics, `FENCE.I`, single and double precision and floating-point CSRs
 on all four RISC-V backends.
+The [RV64 supervisor](README.md#rv64-example) starts in Bare mode,
+builds its own Sv39 page tables, runs two user programs and repairs a
+page fault inside WHP.
 The [v0.8.4 results](benchmarks/v0.8.4/report.md) compare retaining
 ARM shadow address spaces with and without 2 MiB pages.
 The [v0.8.3 comparison](benchmarks/v0.8.3/report.md) measures capture and
@@ -653,6 +656,46 @@ the three demos, both Linux smoke suites and both cross-process checkpoint
 checks passed. The quick benchmarks verified 450 RV32 trials, 300 ARM
 register trials and 564 profile-guided trials.
 
+## v0.9.4 — Run RV64GC supervisor programs (complete)
+
+Run `cargo run --locked --release -- run-s tests/fixtures/rv64-supervisor.elf --backend all`.
+The [supervisor](tests/fixtures/rv64-supervisor.S) entered the high
+canonical half through a 1 GiB mapping. It ran two user programs at
+`0x0000000140000000` under different Sv39 roots. The first used double
+precision and set the floating-point state to Dirty. The second faulted
+on a load at `0x0000000140000002`, resumed after the handler mapped the
+data page and patched an addition through a writable alias. All four
+backends returned `0x000000000000002b` after `FENCE.I`.
+
+| Backend | Blocks executed | Translations | Generated x64 bytes | Cache flushes | WHP returns |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shadow | 61 | 61 | 7,858 | 0 | 62 |
+| TLB64 | 61 | 61 | 9,074 | 0 | 62 |
+| TLB256 | 61 | 61 | 9,074 | 0 | 62 |
+| TLB1024 | 61 | 61 | 9,074 | 0 | 62 |
+
+The [partition runtime](src/runtime/rv64.rs) checks supervisor instruction
+fetches and delivers exceptions inside WHP. The [Sv39 walker](src/sv39.rs)
+supports 4 KiB, 2 MiB and 1 GiB leaves. Both shadow paging and software
+TLBs cache data in 4 KiB units. See the [guest contract](README.md#rv64-supervisor-guest-contract)
+for permission checks, trap state and invalidation rules.
+
+The [WHP tests](src/rv64/tests/whp/supervisor.rs) compared each step and
+cached execution with an [independent interpreter](src/rv64/reference/supervisor.rs),
+including all registers, privilege, CSRs, reservations and 4 MiB of RAM.
+They verified that a fault on the second half of an instruction could
+be repaired and retried without a separate host exit. An inaccessible
+trap handler exhausted its block budget inside the partition.
+
+Two rebuilds with Rust 1.100.1 reproduced all five RV64 ELFs byte for
+byte. The freestanding checksum, both atomics builds and the floating-point
+example retained their results, block counts, translations and WHP returns.
+
+All 314 release tests including WHP passed. All sixteen ELF examples,
+the three demos, both Linux smoke suites and both cross-process checkpoint
+checks passed. The quick benchmarks verified 450 RV32 trials, 300 ARM
+register trials and 564 profile-guided trials.
+
 ## Planned milestones
 
 Keep the RV32 and ARM Linux workloads as regression tests.
@@ -661,10 +704,8 @@ Compare guest state, serial output, virtual time and disk contents before
 interpreting timings. Publish the costs as well as the gains, including
 results that leave the defaults unchanged.
 
-### v0.9.x — RV64 supervisor execution and sparse Sv39 shadow paging
+### v0.9.5 — Measure sparse Sv39 shadow paging
 
-Extend RV64GC with supervisor CSRs, guest-managed page tables, traps,
-user mode and address-space switches.
 Compare sparse shadow paging with software TLBs on user and kernel
 addresses, large pages and address-space switches. Retain RV32 and ARM
 as regression targets.

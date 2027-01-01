@@ -1,6 +1,17 @@
 use super::*;
 use reference::Reference;
-use sv39::{Access::*, WINDOW, walk};
+use sv39::{Access::*, WINDOW};
+
+fn fixed_context() -> sv39::Context {
+    sv39::Context {
+        sys: sv39::System::fixed(),
+        ..Default::default()
+    }
+}
+
+fn walk(ram: &mut [u64], va: u64, access: sv39::Access) -> Result<sv39::Mapping, u32> {
+    sv39::walk(ram, &sv39::System::fixed(), va, access)
+}
 
 const ELF: &[u8] = include_bytes!("../../tests/fixtures/rv64-checksum.elf");
 const ATOMICS: &[u8] = include_bytes!("../../tests/fixtures/rv64-atomics.elf");
@@ -67,7 +78,7 @@ fn atomic_permissions_and_dirty_bits() {
     b.segment(HIGH_HALF, 8, R | W, &[42]).unwrap();
     b.segment(ENTRY, 8, R, &[]).unwrap();
     let mut ram = b.finish(ENTRY, false).ram;
-    let mut c = sv39::Context::default();
+    let mut c = fixed_context();
     let slot = leaf(&ram, HIGH_HALF);
     let at = (ram[slot] >> 10) as usize * 512;
     c.x[3] = HIGH_HALF;
@@ -106,7 +117,7 @@ fn amo_results_with_signed_and_unsigned_operands() {
     b.segment(0, 8, R | W, &[]).unwrap();
     let mut ram = b.finish(0, false).ram;
     let at = walk(&mut ram, 0, Load).unwrap().pa / 8;
-    let mut c = sv39::Context::default();
+    let mut c = fixed_context();
     // In either width, the old value has its sign bit set and the
     // source is positive. Give the two operands one common low bit.
     for (f, sign) in [(2, 1u64 << 31), (3, 1 << 63)] {
@@ -347,5 +358,6 @@ fn sparse_pool_reuses_tables_and_bounds_exhaustion() {
 }
 
 mod float;
+mod supervisor;
 #[cfg(misa_host)]
 mod whp;

@@ -34,7 +34,7 @@ fn run() -> Result<(), String> {
         "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa run <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa run-s <program.elf> [--machine rv32-sbi] [--backend shadow|tlb64|tlb256|tlb1024|all]
-           RV64GC ELF64 (LP64, LP64F or LP64D) supports run only, with all four backends
+           RV64GC ELF64 (LP64, LP64F or LP64D) supports both commands on all four backends
            ARM ELF supports shadow, tlb256 or all for both commands
            --machine rv32-sbi requires an RV32 supervisor ELF
        misa linux <Image> [--shell|--timer|--smoke] [--ram-only] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
@@ -143,12 +143,13 @@ fn run_elf(path: &str, backends: &[abi::Backend], mode: ElfMode) -> Result<(), S
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let arch = elf::architecture(&bytes).map_err(|e| format!("{path}: {e}"))?;
     if arch == elf::Arch::Rv64 {
-        if mode != ElfMode::Program {
+        if mode == ElfMode::Sbi {
             return Err(format!(
-                "{path}: RV64 supervisor execution is unsupported, use run for freestanding RV64GC programs"
+                "{path}: --machine rv32-sbi requires an RV32 supervisor ELF"
             ));
         }
-        return rv64::run(&bytes, backends).map_err(|e| format!("{path}: {e}"));
+        return rv64::run(&bytes, backends, mode == ElfMode::Supervisor)
+            .map_err(|e| format!("{path}: {e}"));
     }
     if mode == ElfMode::Sbi {
         return rv32::supervisor::run(&bytes, backends).map_err(|e| format!("{path}: {e}"));
@@ -218,12 +219,12 @@ mod tests {
 
     #[cfg(misa_host)]
     #[test]
-    fn rv64_requires_freestanding_run() {
+    fn rv64_supervisor_requires_physical_layout_and_rejects_rv32_machine() {
         let path = "tests/fixtures/rv64-checksum.elf";
-        for mode in [ElfMode::Supervisor, ElfMode::Sbi] {
-            let err = run_elf(path, &abi::Backend::ALL, mode).unwrap_err();
-            assert!(err.contains("RV64 supervisor execution is unsupported"));
-        }
+        let err = run_elf(path, &abi::Backend::ALL, ElfMode::Supervisor).unwrap_err();
+        assert!(err.contains("identity-linked"));
+        let err = run_elf(path, &abi::Backend::ALL, ElfMode::Sbi).unwrap_err();
+        assert!(err.contains("requires an RV32 supervisor ELF"));
     }
 
     #[test]

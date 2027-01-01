@@ -12,9 +12,10 @@ It also runs freestanding RV32IMA, [RV64GC](#run-an-rv64-program) and
 [ARMv5TE](#run-an-arm-program) programs.
 ARM programs can mix ARM and Thumb functions and use ARMv5TE DSP arithmetic.
 `misa run` and [`misa run-s`](#run-a-supervisor-program) detect the architecture
-from the ELF header. Supervisor programs on [RV32](#supervisor-guest-contract)
-and [ARM](#arm-supervisor-guest-contract) can manage page tables, run user
-code and handle exceptions. A [standalone RV32 supervisor](#rv32-sbi-machine)
+from the ELF header. Supervisor programs on [RV32](#supervisor-guest-contract),
+[RV64](#rv64-supervisor-guest-contract) and [ARM](#arm-supervisor-guest-contract)
+can manage page tables, run user code and handle exceptions.
+A [standalone RV32 supervisor](#rv32-sbi-machine)
 can also use the same SBI machine as Linux, including its console,
 virtual timer and reset services.
 
@@ -22,8 +23,9 @@ Misa translates guest instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
 whether the x64 MMU can accelerate RISC-V Sv32, Sv39 and ARMv5TE data accesses.
 
-The [RV64 runner](src/rv64/program.rs) loads static ELF64 programs into
-fixed Sv39 mappings. The checksum and [Rust atomics example](tests/fixtures/rv64-atomics.rs)
+The [RV64 runner](src/rv64/program.rs) supports fixed Sv39 mappings and
+[guest-managed Bare and Sv39 translation](#rv64-example).
+The checksum and [Rust atomics example](tests/fixtures/rv64-atomics.rs)
 run above 4 GiB on shadow paging and all three software TLB sizes.
 The [compressed build](#run-an-rv64-program) of the atomics example mixes
 16-bit and 32-bit instructions in 114 bytes of guest code.
@@ -835,6 +837,9 @@ all guest RAM including page tables across independent partitions.
 
 ### RV64 guest contract
 
+These defaults apply to `run`. See the [supervisor contract](#rv64-supervisor-guest-contract)
+for the differences with `run-s`.
+
 - Supply a static little-endian RISC-V ELF64 executable (`ET_EXEC`).
   The [ELF flags](https://docs.riscv.org/reference/abi/v1.0/riscv-elf-object-files.html)
   select LP64 (`0x0`), LP64F (`0x2`) or LP64D (`0x4`). All three can use
@@ -863,7 +868,7 @@ all guest RAM including page tables across independent partitions.
   [C extension](https://docs.riscv.org/reference/isa/v20260120/unpriv/c-st-ext.html).
   Hints act as no-ops. Illegal compressed instructions report their
   original 16 bits in `stval`. Misaligned data accesses trap.
-  Privileged instructions are unsupported. RV64 accepts only `run`.
+  Privileged instructions trap under `run`.
 
 ### RV64 floating point
 
@@ -909,7 +914,7 @@ storage and the reservation survive. Executable ELF pages remain immutable.
 
 ### RV64 address translation
 
-The host checks instruction fetches with the [Sv39 walker](src/sv39.rs)
+For `run`, the host checks instruction fetches with the [Sv39 walker](src/sv39.rs)
 and translates up to 64 instructions within one page. A 32-bit instruction
 starting at page offset 4094 gets its own block. Misa checks execute
 permission on both pages when execution reaches that instruction. If the
@@ -918,7 +923,7 @@ to the second. A 16-bit instruction at that offset needs only the first
 page. The dispatcher compares the entire 64-bit PC on a cache hit.
 
 The partition uses the same walker for [data refills](src/runtime/rv64.rs).
-It supports only 4 KiB leaves. The first permitted access sets the
+The loader uses 4 KiB leaves. The first permitted access sets the
 accessed bit. A store also sets the dirty bit before a writable
 translation can be cached.
 
@@ -1068,9 +1073,10 @@ access and privileged execution. Thumb-2 and AArch64 remain unsupported.
 
 ## Run a supervisor program
 
-Use `run-s` with either an [ARM](#arm-supervisor-guest-contract) or an
-RV32 supervisor ELF. By default, both examples report 43 on success and
-`0xffffffff` if a guest-side check fails. Use [`--machine rv32-sbi`](#rv32-sbi-machine)
+Use `run-s` with an [RV32](#rv32-example), [RV64](#rv64-example) or
+[ARM](#arm-example) supervisor ELF. All three examples report 43 on
+success and all ones if a guest-side check fails.
+Use [`--machine rv32-sbi`](#rv32-sbi-machine)
 to run an RV32 supervisor that expects SBI services.
 
 ### RV32 example
@@ -1153,6 +1159,85 @@ contract apply with `--machine rv32-sbi`.
 - Shadow is the default. `--backend all` compares the reset request,
   console bytes, registers, virtual time, timer interrupts and RAM across
   shadow, TLB64, TLB256 and TLB1024. The machine flag requires RV32.
+
+### RV64 example
+
+```powershell
+cargo run --locked --release -- run-s tests/fixtures/rv64-supervisor.elf --backend all
+```
+
+Expect `result = 0x000000000000002b` (43) on each backend. The
+[supervisor](tests/fixtures/rv64-supervisor.S) builds two Sv39 roots,
+enables paging and jumps to a high-half alias of its code. Both roots
+map the supervisor with 1 GiB leaves and give U-mode different code
+at `0x0000000140000000`. The first user program converts 10 to double
+precision and back, adds one and traps into the supervisor.
+
+The second program faults on a load at `0x0000000140000002`. The handler
+maps the missing page, executes `SFENCE.VMA` and retries with `SRET`.
+The program computes 40 + 2, replaces the addition through a writable
+alias and executes `FENCE.I`. Repeating the load and addition produces 43.
+See the [v0.9.4 results](ROADMAP.md#v094--run-rv64gc-supervisor-programs-complete)
+for translated code sizes and WHP returns.
+
+### RV64 supervisor guest contract
+
+- Use the [RV64 ELF format](#rv64-guest-contract). Link nonempty `PT_LOAD`
+  segments with identical physical and virtual addresses, including BSS,
+  in `0x00000000..0x00400000` (end exclusive). Disjoint segments can
+  share a page. RWX is permitted.
+- Start one hart in Bare S-mode at the ELF entry. RAM starts zeroed
+  except for the loaded bytes. All RAM is readable, writable and executable
+  in Bare mode. Integer and FP registers, `fcsr`, `satp` and writable status
+  bits start at zero. Supply a stack, page tables and trap handler.
+- S-mode supports all six CSR operations on `sstatus`, `stvec`, `sscratch`,
+  `sepc`, `scause`, `stval` and `satp`. Accessing these CSRs in U-mode or
+  executing an unsupported privileged instruction raises an illegal-instruction
+  exception.
+- The [supervisor implementation](src/rv64/supervisor.rs) supports direct
+  vectors and synchronous exceptions. Writing `stvec` installs a word-aligned
+  handler, even at zero. Earlier traps terminate the command. Trap entry
+  records the PC, cause and fault value, saves the previous privilege in
+  SPP and copies SIE into SPIE before clearing SIE. `sepc` is halfword-aligned
+  with RVC and word-aligned otherwise.
+- `sstatus` exposes SIE, SPIE, SPP, SUM, MXR and FS. UXL reads as 2
+  (64 bits). FS starts Off, so FP instructions and FP CSR accesses trap
+  until enabled. The guest can set Initial, Clean or Dirty. A committed
+  write to an FP register or FP CSR sets Dirty and SD, as does a newly
+  accrued flag.
+  Reading FP state or storing an FP register to memory leaves FS unchanged.
+- Only S-mode can return a 64-bit result in `a0` through `ECALL` with
+  `a7 = 0x000000004d495341`. Other S-mode calls trap with cause 9.
+  U-mode calls always trap with cause 8. `SRET` restores privilege and
+  interrupt enable state and resumes at `sepc`. Traps, `SRET` and accepted
+  `satp` writes clear LR reservations. SBI, interrupts, timers and devices
+  are unavailable.
+
+#### RV64 supervisor address translation
+
+`satp` supports Bare (mode 0) and Sv39 (mode 8), with ASID bits reading
+as zero. Writes selecting other modes have no effect. The [walker](src/sv39.rs)
+accepts aligned 4 KiB, 2 MiB and 1 GiB leaves. Each resolved physical
+address must fit in 4 MiB of RAM, even within a larger mapping. Out-of-RAM
+addresses raise access faults. Invalid PTEs, misaligned superpages,
+noncanonical Sv39 addresses and denied permissions raise page faults.
+SUM permits supervisor data accesses to user pages. S-mode cannot
+execute user pages. MXR allows loads from execute-only pages.
+
+The [partition runtime](src/runtime/rv64.rs) checks instruction fetches
+on dispatch misses, including both halves of a split instruction. A
+second-half fault records the instruction start in `sepc` and the
+second address in `stval`. Each failed fetch consumes one of the
+100,000 blocks. Only translation requests for valid fetches and terminal
+stops return to the host.
+
+Shadow and software TLB entries cover 4 KiB each. Every accepted
+`satp` write, privilege change and `SFENCE.VMA` clears both instruction
+dispatch and data mappings. The fence is global for all operand pairs.
+Changes to SUM or MXR clear data mappings only. `FENCE.I` clears
+instruction dispatch only. Shadow invalidation clears the used pool
+pages and reloads CR3. `--backend all` compares the final PC, privilege,
+CSRs, registers, reservation, outcome and all RAM across four partitions.
 
 ### ARM example
 
@@ -1266,7 +1351,7 @@ suffix. CP15 operations, refills and exception delivery run inside WHP.
 
 ## Rebuild the examples
 
-All fifteen ELFs are included for normal builds and tests.
+All sixteen ELFs are included for normal builds and tests.
 The [RV32 build script](tests/fixtures/build.ps1) uses Rust's bundled
 assembler and linker. It enables M, A, Zicsr and Zifencei for both supervisor
 examples. To regenerate the three RV32 binaries with Rust 1.100.1, run
@@ -1277,11 +1362,12 @@ rustup target add riscv32i-unknown-none-elf
 .\tests\fixtures\build.ps1
 ```
 
-To regenerate all four RV64 ELFs with Rust 1.100.1, install the IMAC and
+To regenerate all five RV64 ELFs with Rust 1.100.1, install the IMAC and
 GC targets. The [build script](tests/fixtures/build-rv64.ps1) disables
-linker relaxation for all four. It uses IMAC for the checksum with
+linker relaxation for all five. It uses IMAC for the checksum with
 atomics disabled and for the atomics example with and without compressed
-instructions. The floating-point example uses the GC target's LP64D ABI.
+instructions. The floating-point and supervisor examples use the GC
+target's LP64D ABI. Both RISC-V supervisors share a [linker script](tests/fixtures/supervisor.ld).
 
 ```powershell
 rustup target add riscv64imac-unknown-none-elf riscv64gc-unknown-none-elf
@@ -1530,7 +1616,7 @@ Windows console with a fresh working directory under `target/misa-linux/`.
 
 `cargo test` runs host-side tests, including all three RV32 ELFs in an
 [independent Rust interpreter](src/reference.rs) with its own Sv32 walker,
-all four RV64 ELFs in the [RV64 interpreter](src/rv64/reference.rs)
+all five RV64 ELFs in the [RV64 interpreter](src/rv64/reference.rs)
 and all eight ARM ELFs in the [ARM interpreter](src/arm/reference.rs).
 The release run with ignored tests also creates WHP partitions.
 [Differential tests](src/reference/whp.rs) compare the JIT with the
@@ -1566,6 +1652,12 @@ policy. [Host tests](src/rv64/tests/float.rs) compare raw results and
 flags across all rounding modes. [WHP tests](src/rv64/tests/whp/float.rs)
 also cover changes to `frm` on a cache hit, precise faults, NaN boxing
 and reservation clearing on compressed and full-width stores.
+The [RV64 supervisor tests](src/rv64/tests/whp/supervisor.rs) compare
+privilege and CSR changes with the [independent supervisor interpreter](src/rv64/reference/supervisor.rs).
+They cover nested traps, split-fetch repair, address-space switches,
+permission revocation, FP state transitions and sparse shadow reset.
+Cached execution checks for exactly one WHP return per translation
+plus the terminal return.
 
 The [ARM differential tests](src/arm/program/tests.rs) cover shadow and
 TLB256 with memory-backed registers and with r0–r7 pinned. They compare

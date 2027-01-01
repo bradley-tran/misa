@@ -21,7 +21,9 @@ pub(super) fn execute(ctx: &mut Context, ram: &mut [u64], word: u32) -> Result<(
     // Even a failed SC must pass the store checks. Like RV32 we set A/D
     // for any permitted SC, whether or not it writes the destination.
     let access = if lr { Access::Load } else { Access::Store };
-    let pa = sv39::walk(ram, va, access).map_err(|cause| (cause, va))?.pa;
+    let pa = sv39::walk(ram, &ctx.sys, va, access)
+        .map_err(|cause| (cause, va))?
+        .pa;
     let slot = ram.get_mut(pa / 8).ok_or((if lr { 5 } else { 7 }, va))?;
     let tag = pa as u32 | width;
     let valid = core::mem::take(&mut ctx.reservation) == tag;

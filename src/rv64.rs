@@ -1,4 +1,4 @@
-//! Freestanding RV64GC programs with loader-owned Sv39 tables.
+//! RV64GC programs with fixed Sv39 mappings or guest-managed translation.
 use crate::{
     abi::*,
     elf,
@@ -26,6 +26,8 @@ mod float;
 #[cfg(test)]
 mod reference;
 #[cfg(test)]
+mod supervisor;
+#[cfg(test)]
 mod tests;
 
 const MASK: u64 = PAGE as u64 - 1;
@@ -35,6 +37,7 @@ const GUARD: u64 = SP - STACK - PAGE as u64;
 struct Image {
     entry: u64,
     rvc: bool,
+    supervisor: bool,
     ram: Vec<u64>,
 }
 
@@ -114,11 +117,33 @@ impl<'a> Builder<'a> {
             object::pod::bytes_of_slice_mut(&mut ram)[at..at + page.bytes.len()]
                 .copy_from_slice(page.bytes);
         }
-        Image { entry, rvc, ram }
+        Image {
+            entry,
+            rvc,
+            supervisor: false,
+            ram,
+        }
     }
 }
 
 impl Image {
+    fn load_supervisor(bytes: &[u8]) -> Result<Self, String> {
+        let h = elf::rv64_header(bytes)?;
+        let mut ram = vec![0u64; RAM_SIZE / 8];
+        elf::load_segments(h, bytes, Some(RAM_SIZE as u32), |pa, _, _, data| {
+            let start = pa as usize;
+            object::pod::bytes_of_slice_mut(&mut ram)[start..start + data.len()]
+                .copy_from_slice(data);
+            Ok(())
+        })?;
+        Ok(Self {
+            entry: h.e_entry(LittleEndian),
+            rvc: h.e_flags(LittleEndian) & EF_RISCV_RVC != 0,
+            supervisor: true,
+            ram,
+        })
+    }
+
     fn load(bytes: &[u8]) -> Result<Self, String> {
         let h = elf::rv64_header(bytes)?;
         let mut builder = Builder::default();

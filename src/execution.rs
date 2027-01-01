@@ -123,8 +123,8 @@ impl Plan {
         );
     }
 
-    // The helper commits the next key on success. A nonzero return asks
-    // the leave stub to report the guest-specific terminal condition.
+    // The helper commits the next key on success. A nonzero return
+    // requests a trap or a guest-specific terminal condition.
     pub fn instruction_at(&self, code: &mut Code, word: u32, address: u64, stop: u8) {
         self.inline_instruction(code, word, address, stop);
         code.dispatch();
@@ -138,7 +138,11 @@ impl Plan {
         self.helper(code, address);
         code.emit(&[0x85, 0xc0]);
         let resume = code.jcc(4);
-        code.stop(stop);
+        if stop == TRAP {
+            self.exception(code);
+        } else {
+            code.stop(stop);
+        }
         code.patch(resume);
     }
 
@@ -454,7 +458,7 @@ impl FlatVm {
     }
 
     pub fn sv39(backend: Backend, plan: &Plan) -> Result<Self, String> {
-        assert!(!plan.legacy && !plan.managed());
+        assert!(!plan.legacy);
         Self::start(
             backend,
             plan,
@@ -488,7 +492,7 @@ impl FlatVm {
         let mut vm = Vm::with_frozen(ram_bytes, cache, frozen)?;
         let v = whp::vectors();
         let (dispatch, handler, refill) = if let Some(runtime) = &plan.runtime {
-            assert!(matches!(memory, Memory::Default));
+            assert!(matches!(memory, Memory::Default | Memory::Sv39));
             (runtime.dispatch, runtime.handler, runtime.refill)
         } else if matches!(memory, Memory::Sv39) {
             (v.native_dispatch, v.rv64_fault, v.rv64_refill)

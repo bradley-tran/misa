@@ -1,6 +1,7 @@
-//! RV64 data refills, atomics, instruction fences and FP run on the VP.
+//! RV64 supervisor dispatch, exceptions and data refills on the VP.
 use crate::{
     abi::*,
+    guest::Effect,
     stop,
     sv39::{self, Access, Context, Mapping, WINDOW},
 };
@@ -10,17 +11,90 @@ use core::arch::asm;
 mod atomic;
 #[path = "../rv64/float.rs"]
 mod float;
+#[path = "../rv64/supervisor.rs"]
+mod supervisor;
+
+// SAFETY: the caller owns the stopped-at-miss or faulting VP. The context
+// and guest RAM are disjoint and neither borrow spans any generated code.
+unsafe fn memory<'a>() -> (&'a mut Context, &'a mut [u64]) {
+    unsafe {
+        (
+            &mut *((HIGH + STATE) as *mut Context),
+            core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u64, RAM_SIZE / 8),
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rv64_fetch() -> u32 {
+    let (ctx, ram) = unsafe { memory() };
+    match sv39::fetch(ram, &ctx.sys, ctx.exec.key, ctx.rvc != 0) {
+        Ok(fetch) => {
+            ctx.fetch = fetch;
+            1
+        }
+        Err((cause, value)) => {
+            ctx.exec.left -= 1;
+            ctx.exec.fault_kind = cause;
+            ctx.fault_value = value;
+            0
+        }
+    }
+}
+
+fn apply(ctx: &mut Context, effect: Effect) {
+    if effect == Effect::TerminalTrap {
+        stop::<TRAP>();
+    }
+    let data = matches!(effect, Effect::All | Effect::Data);
+    let shadow = ctx.exec.tlb_mask == 0;
+    crate::invalidate_mappings(
+        matches!(effect, Effect::All | Effect::Code),
+        data && !shadow,
+        ctx.exec.tlb_mask,
+        false,
+    );
+    if data && shadow {
+        // The sparse pool is allocated in order, starting with the PDPT.
+        // Clear every used page before reuse, including partial allocations.
+        // SAFETY: the VP owns the pool. The direct map stays in PML4[0].
+        unsafe {
+            crate::clear(HIGH + SHADOW, ctx.shadow_pages * PAGE);
+            asm!("mov rax, cr3", "mov cr3, rax", out("rax") _, options(nostack, preserves_flags));
+        }
+        ctx.shadow_pages = 1;
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rv64_trap() {
+    let (ctx, _) = unsafe { memory() };
+    let effect = supervisor::trap(ctx);
+    apply(ctx, effect);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rv64_system(word: u32) -> u32 {
+    let (ctx, _) = unsafe { memory() };
+    let effect = supervisor::execute(ctx, word).unwrap_or_else(|(cause, value)| {
+        ctx.exec.fault_kind = cause;
+        ctx.fault_value = value;
+        supervisor::trap(ctx)
+    });
+    if effect == Effect::Result {
+        return 1;
+    }
+    apply(ctx, effect);
+    0
+}
 
 #[unsafe(no_mangle)]
 extern "C" fn rv64_instruction(word: u32) -> u32 {
-    // SAFETY: the running VP owns the context and disjoint guest RAM.
-    let ctx = unsafe { &mut *((HIGH + STATE) as *mut Context) };
+    let (ctx, ram) = unsafe { memory() };
     if word & 0x7f == 0x2f {
-        let ram =
-            unsafe { core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u64, RAM_SIZE / 8) };
         if let Err((cause, value)) = atomic::execute(ctx, ram, word) {
             ctx.exec.fault_kind = cause;
-            ctx.stval = value;
+            ctx.fault_value = value;
             return 1;
         }
     } else if word & 0x7f == 0x0f {
@@ -28,7 +102,7 @@ extern "C" fn rv64_instruction(word: u32) -> u32 {
         crate::invalidate_mappings(true, false, ctx.exec.tlb_mask, false);
     } else if float::execute(ctx, word).is_none() {
         ctx.exec.fault_kind = 2;
-        ctx.stval = word.into();
+        ctx.fault_value = word.into();
         return 1;
     }
     ctx.exec.key = ctx.exec.key.wrapping_add(4);
@@ -44,14 +118,14 @@ fn resolve(ctx: &mut Context, va: u64, store: bool, shadow: bool) -> Option<Mapp
     // shadow pool. Only this VP is running and no guest access is live.
     let ram = unsafe { core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u64, RAM_SIZE / 8) };
     let access = if store { Access::Store } else { Access::Load };
-    match sv39::walk(ram, va, access) {
+    match sv39::walk(ram, &ctx.sys, va, access) {
         Ok(hit) => {
             ctx.exec.refills += 1;
             Some(hit)
         }
         Err(cause) => {
             ctx.exec.fault_kind = cause;
-            ctx.stval = va;
+            ctx.fault_value = va;
             None
         }
     }

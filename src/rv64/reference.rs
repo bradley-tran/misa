@@ -5,9 +5,12 @@ use Stop::{Result as Done, Trap};
 
 mod compressed;
 mod float;
+mod supervisor;
 
 pub(super) struct Reference {
     rvc: bool,
+    supervisor: bool,
+    pub sys: crate::sv39::System,
     pub x: [u64; 32],
     pub f: [u64; 32],
     pub fcsr: u32,
@@ -41,9 +44,16 @@ fn multiply_divide(a: u64, b: u64, f: u32) -> u64 {
 impl Reference {
     pub fn new(image: &Image) -> Self {
         let mut x = [0; 32];
-        x[2] = SP;
+        let mut sys = crate::sv39::System::default();
+        if !image.supervisor {
+            x[2] = SP;
+            sys.satp = 8 << 60;
+            sys.sstatus = 0x6000;
+        }
         Self {
             rvc: image.rvc,
+            supervisor: image.supervisor,
+            sys,
             x,
             f: [0; 32],
             fcsr: 0,
@@ -66,29 +76,47 @@ impl Reference {
         }
         let denied = Trap(if permission == 8 { 12 } else { kind + 9 }, va);
         let fault = Trap(kind + 1, va);
+        let capacity = self.ram.len() as u64 * 8;
+        if self.sys.satp >> 60 == 0 {
+            return if va < capacity {
+                Ok(va as usize)
+            } else {
+                Err(fault)
+            };
+        }
         if (1 << 38..0xffff_ffc0_0000_0000).contains(&va) {
             return Err(denied);
         }
-        let mut ppn = 0;
-        let capacity = self.ram.len() as u64 * 8;
+        let mut ppn = self.sys.satp & 0xfff_ffff_ffff;
         for level in (0..3).rev() {
             let vpn = va >> (12 + 9 * level) & 0x1ff;
             let slot = ppn * 512 + vpn;
             let pte = self.ram.get_mut(slot as usize).ok_or(fault)?;
             let flags = *pte & 0xff;
-            if *pte >= 1 << 54 || flags & 0x11 != 1 || flags & 6 == 4 {
+            if *pte >= 1 << 54 || flags & 1 == 0 || flags & 6 == 4 {
                 return Err(denied);
             }
             ppn = *pte >> 10;
-            if level != 0 {
-                if flags & 0xce != 0 {
+            if flags & 0xe == 0 {
+                if flags & 0xd0 != 0 {
                     return Err(denied);
                 }
             } else {
-                if flags & permission == 0 {
+                let user_page = flags & 16 != 0;
+                if self.sys.user == 1 && !user_page
+                    || self.sys.user == 0
+                        && user_page
+                        && (permission == 8 || self.sys.sstatus & 0x40000 == 0)
+                {
                     return Err(denied);
                 }
-                let pa = ppn * 4096 + (va & 4095);
+                let read_exec =
+                    permission == 2 && flags & 8 != 0 && self.sys.sstatus & 0x80000 != 0;
+                let span = 4096 * 512u64.pow(level);
+                if (flags & permission == 0 && !read_exec) || !(ppn * 4096).is_multiple_of(span) {
+                    return Err(denied);
+                }
+                let pa = ppn * 4096 + va % span;
                 if pa >= capacity {
                     return Err(fault);
                 }
@@ -96,7 +124,7 @@ impl Reference {
                 return Ok(pa as usize);
             }
         }
-        unreachable!()
+        Err(denied)
     }
 
     fn read(&mut self, va: u64, width: usize, permission: u64) -> Result<u64, Stop> {
@@ -146,8 +174,11 @@ impl Reference {
 
     pub fn step(&mut self) -> Result<(), Stop> {
         let result = self.execute();
-        if matches!(result, Err(Trap(..))) {
+        if let Err(Trap(cause, value)) = result {
             self.reservation = None;
+            if self.supervisor && self.take_trap(cause, value) {
+                return Ok(());
+            }
         }
         result
     }
@@ -180,6 +211,12 @@ impl Reference {
         let imm = extend(w >> 20, 12);
         let mut next = fallthrough;
         let op = w & 127;
+        if self.sys.sstatus & 0x6000 == 0
+            && (matches!(op, 7 | 0x27 | 0x43 | 0x47 | 0x4b | 0x4f | 0x53)
+                || (op == 0x73 && f != 0 && matches!(w >> 20, 1..=3)))
+        {
+            return Err(illegal);
+        }
         let value = match op {
             0x37 => Some(extend(w & !4095, 32)),
             0x17 => Some(pc.wrapping_add(extend(w & !4095, 32))),
@@ -223,6 +260,7 @@ impl Reference {
             }
             0x07 if matches!(f, 2 | 3) => {
                 let raw = self.read(a.wrapping_add(imm), 1 << f, 2)?;
+                self.sys.sstatus |= 0x6000;
                 self.f[rd] = if f == 2 {
                     raw | 0xffff_ffff_0000_0000
                 } else {
@@ -288,9 +326,11 @@ impl Reference {
                 Some(value as i32 as u64)
             }
             0x0f if f <= 1 => None, // every step already fetches from RAM
+            0x73 if w == 0x73 && self.sys.user != 0 => return Err(Trap(8, 0)),
             0x73 if w == 0x73 && self.x[17] == 0x4d49_5341 => return Err(Done(self.x[10])),
             0x73 if w == 0x73 => return Err(Trap(9, 0)),
             0x73 if w == 0x0010_0073 => return Err(Trap(3, pc)),
+            0x73 if self.supervisor && !matches!(w >> 20, 1..=3) => return self.privileged(w),
             0x73 => {
                 let (mask, shift) = match w >> 20 {
                     1 => (0x1f, 0),
@@ -307,9 +347,19 @@ impl Reference {
                     3 => self.fcsr & !bits,
                     _ => return Err(illegal),
                 };
+                if f & 3 == 1 || (w >> 15) & 31 != 0 {
+                    self.sys.sstatus |= 0x6000;
+                }
                 Some(u64::from(old >> shift))
             }
-            0x43 | 0x47 | 0x4b | 0x4f | 0x53 => self.floating(w)?,
+            0x43 | 0x47 | 0x4b | 0x4f | 0x53 => {
+                let flags = self.fcsr;
+                let result = self.floating(w)?;
+                if result.is_none() || flags != self.fcsr {
+                    self.sys.sstatus |= 0x6000;
+                }
+                result
+            }
             _ => return Err(illegal),
         };
         if !self.rvc && next & 3 != 0 {

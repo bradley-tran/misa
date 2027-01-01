@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    execution::{FlatVm, Plan},
-    sv39::{Access, Context},
+    execution::{FlatVm, Plan, Services},
+    sv39::{Context, Fetch, System},
 };
 
 pub(super) struct Machine {
@@ -15,31 +15,32 @@ pub(super) struct Machine {
 
 // A normal block can use the rest of this physical page. Only a block
 // starting on a split instruction may touch another page's accessed bit.
-fn fetch<'a>(
-    ram: &'a mut [u64],
-    pc: u64,
-    rvc: bool,
-    split: &'a mut [u8; 4],
-) -> Result<&'a [u8], Stop> {
-    let at = sv39::walk(ram, pc, Access::Fetch)
-        .map_err(|cause| Stop::Trap(cause, pc))?
-        .pa;
+fn instruction_bytes<'a>(ram: &'a [u8], fetch: Fetch, split: &'a mut [u8; 4]) -> &'a [u8] {
+    let at = fetch.pa as usize;
     let remaining = PAGE - at % PAGE;
-    if rvc && remaining == 2 && object::pod::bytes_of_slice(ram)[at] & 3 == 3 {
-        split[..2].copy_from_slice(&object::pod::bytes_of_slice(ram)[at..at + 2]);
-        let next = pc.wrapping_add(2);
-        let second =
-            sv39::walk(ram, next, Access::Fetch).map_err(|cause| Stop::Trap(cause, next))?;
-        split[2..].copy_from_slice(&object::pod::bytes_of_slice(ram)[second.pa..second.pa + 2]);
-        Ok(split)
+    if fetch.suffix_plus_one != 0 {
+        let second = fetch.suffix_plus_one as usize - 1;
+        split[..2].copy_from_slice(&ram[at..at + 2]);
+        split[2..].copy_from_slice(&ram[second..second + 2]);
+        split
     } else {
-        Ok(&object::pod::bytes_of_slice(ram)[at..at + remaining])
+        &ram[at..at + remaining]
     }
 }
 
 impl Machine {
     pub fn new(image: &Image, backend: Backend) -> Result<Self, String> {
-        let plan = Plan::new(false, &[]);
+        let mut plan = Plan::new(false, &[]);
+        if image.supervisor {
+            let v = crate::whp::vectors();
+            plan = plan.with_services(Services {
+                dispatch: v.rv64_dispatch,
+                handler: v.rv64_fault,
+                refill: v.rv64_refill,
+                trap: v.rv64_trap,
+                instruction: v.rv64_system,
+            });
+        }
         let mut vm = FlatVm::sv39(backend, &plan)?;
         vm.ram()
             .copy_from_slice(object::pod::bytes_of_slice(&image.ram));
@@ -52,7 +53,11 @@ impl Machine {
             translations: 0,
             returns: 0,
         };
-        m.ctx().x[2] = SP;
+        if !image.supervisor {
+            m.ctx().x[2] = SP;
+            m.ctx().sys = System::fixed();
+        }
+        m.ctx().rvc = u32::from(image.rvc);
         m.ctx().shadow_pages = 1; // PDPT at the start of the shadow pool
         Ok(m)
     }
@@ -64,18 +69,31 @@ impl Machine {
     }
 
     fn translate(&mut self, pc: u64, limit: usize) -> Result<Option<Stop>, String> {
-        let ram = self.vm.ram();
-        // SAFETY: the VM reserves a page-aligned, whole number of pages.
-        let (_, frames, _) = unsafe { ram.align_to_mut::<u64>() };
-        let mut split = [0; 4];
-        let bytes = match fetch(frames, pc, self.rvc, &mut split) {
-            Ok(bytes) => bytes,
-            Err(stop) => {
-                self.vm.context().left -= 1;
-                return Ok(Some(stop));
+        let sys = self.ctx().sys;
+        let fetch = if self.plan.managed() {
+            self.ctx().fetch
+        } else {
+            // SAFETY: the VM reserves a page-aligned, whole number of pages.
+            let (_, frames, _) = unsafe { self.vm.ram().align_to_mut::<u64>() };
+            match sv39::fetch(frames, &sys, pc, self.rvc) {
+                Ok(fetch) => fetch,
+                Err((cause, value)) => {
+                    self.vm.context().left -= 1;
+                    return Ok(Some(Stop::Trap(cause, value)));
+                }
             }
         };
-        let code = jit::block(bytes, pc, self.rvc, limit, &self.plan, self.backend);
+        let mut split = [0; 4];
+        let bytes = instruction_bytes(self.vm.ram(), fetch, &mut split);
+        let code = jit::block(
+            bytes,
+            pc,
+            self.rvc,
+            sys.satp == 0,
+            limit,
+            &self.plan,
+            self.backend,
+        );
         self.vm.install(pc, &code, 0..0)?;
         self.translations += 1;
         Ok(None)
@@ -96,11 +114,11 @@ impl Machine {
                 }
                 RESULT if ctx.x[17] == u64::from(RESULT_CALL) => Stop::Result(ctx.x[10]),
                 RESULT => Stop::Trap(9, 0),
-                TRAP => Stop::Trap(ctx.exec.fault_kind, ctx.stval),
+                TRAP => Stop::Trap(ctx.exec.fault_kind, ctx.fault_value),
                 BUDGET => Stop::Budget,
                 _ => return Err(format!("unexpected RV64 exit {port:#x} at PC {pc:#018x}")),
             };
-            // Fetch faults, runtime faults and JIT traps all terminate here.
+            // Unhandled traps are terminal for both runners.
             if matches!(stop, Stop::Trap(..)) {
                 self.ctx().reservation = 0;
             }
@@ -109,8 +127,12 @@ impl Machine {
     }
 }
 
-pub fn run(bytes: &[u8], backends: &[Backend]) -> Result<(), String> {
-    let image = Image::load(bytes)?;
+pub fn run(bytes: &[u8], backends: &[Backend], supervisor: bool) -> Result<(), String> {
+    let image = if supervisor {
+        Image::load_supervisor(bytes)?
+    } else {
+        Image::load(bytes)?
+    };
     let mut first = None;
     for &backend in backends {
         let mut m = Machine::new(&image, backend)?;
@@ -118,7 +140,7 @@ pub fn run(bytes: &[u8], backends: &[Backend]) -> Result<(), String> {
         let ctx = m.ctx();
         let pc = ctx.exec.key;
         let blocks = BLOCK_LIMIT - ctx.exec.left;
-        let state = (stop, pc, ctx.x, ctx.reservation, ctx.f, ctx.fcsr);
+        let state = (stop, pc, ctx.x, ctx.reservation, ctx.f, ctx.fcsr, ctx.sys);
         let ram = m.vm.ram();
         if let Some((expected, ref previous)) = first {
             if state != expected {

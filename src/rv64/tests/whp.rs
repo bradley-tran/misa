@@ -6,6 +6,7 @@ use Stop::{Result as Done, Trap};
 mod atomics;
 mod compressed;
 mod float;
+mod supervisor;
 
 const END: u32 = 0x0010_0073; // EBREAK
 const DATA_VA: u64 = (HIGH + STATE) as u64;
@@ -34,6 +35,11 @@ fn program(pc: u64, bytes: &[u8], rvc: bool, pages: &[(u64, u64, &[u8])]) -> Ima
 fn compare(m: &mut Machine, r: &Reference, backend: Backend) {
     let ctx = m.ctx();
     assert_eq!(ctx.exec.key, r.pc, "{backend:?} PC after {:?}", r.word);
+    assert_eq!(
+        ctx.sys, r.sys,
+        "{backend:?} supervisor state at PC {:#x} after {:x?}",
+        r.pc, r.word
+    );
     assert_eq!(
         ctx.reservation,
         r.reservation

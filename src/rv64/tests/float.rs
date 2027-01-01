@@ -51,7 +51,7 @@ fn fused(op: u32, fmt: u32, mode: u32) -> u32 {
 }
 
 fn compare(r: &mut Reference, word: u32, args: [u64; 3], frm: u32) {
-    let mut c = sv39::Context::default();
+    let mut c = fixed_context();
     c.f[1..4].copy_from_slice(&args);
     c.x[1] = args[0];
     c.fcsr = frm << 5;
@@ -168,7 +168,7 @@ fn arithmetic_against_independent_fpu() {
 
 #[test]
 fn rounding_nan_boxing_and_sticky_flags() {
-    let mut c = sv39::Context::default();
+    let mut c = fixed_context();
     let mut run = |w, a, b, d| {
         c.f[1..4].copy_from_slice(&[a, b, d]);
         execute(&mut c, w).unwrap();
@@ -202,7 +202,7 @@ fn rounding_nan_boxing_and_sticky_flags() {
 
 #[test]
 fn double_classification_uses_the_full_exponent() {
-    let mut c = sv39::Context::default();
+    let mut c = fixed_context();
     for (class, bits) in [
         0xfff0_0000_0000_0000,
         0x8ff0_0000_0000_0000,
@@ -226,7 +226,7 @@ fn double_classification_uses_the_full_exponent() {
 
 #[test]
 fn reserved_rounding_and_csr_writes() {
-    let mut c = sv39::Context::default();
+    let mut c = fixed_context();
     for frm in 5..=7 {
         let set = (2 << 20) | (frm << 15) | 0x5073; // csrwi frm
         execute(&mut c, set).unwrap();

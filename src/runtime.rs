@@ -32,6 +32,7 @@ vectors:
     .quad arm_dispatch, arm_fault, arm_refill, arm_trap, arm_instruction
     .quad arm_linux_dispatch, arm_reuse_dispatch, arm_disk_dispatch
     .quad rv64_fault, rv64_refill, rv64_instruction
+    .quad rv64_dispatch, rv64_trap, rv64_system
 trap:
     // Reached from the JIT, a redirected #PF, or a host fetch failure.
     // A data miss can instead request host MMIO. In both cases unwind
@@ -158,7 +159,7 @@ arm_event:
     jmp [r15 + {leave}]
 
     .macro checked_fetch helper
-    // Fetch checks only CP15 and memory. Keep the volatile pins live
+    // Fetch checks only guest state and memory. Keep the volatile pins live
     // until the normal leave or synchronized trap stub saves them.
     push r9
     push r10
@@ -170,6 +171,15 @@ arm_event:
     pop r10
     pop r9
     .endm
+rv64_dispatch:
+    cmp dword ptr [r15 + {exec_left}], 0
+    je exit_budget
+    lookup 0, rv64_miss, {exec_key}, {exec_left}, 1
+rv64_miss:
+    checked_fetch rv64_fetch
+    test eax, eax
+    jnz exit_miss
+    jmp [r15 + {exec_trap}]
     .macro arm_cached helper
     arm_poll
 2:

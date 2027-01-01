@@ -1,6 +1,6 @@
 //! RV64F/D register operations and the three unprivileged FP CSRs.
 //! All state belongs to the VP. SoftFloat returns flags with each result.
-use crate::sv39::Context;
+use crate::sv39::{Context, FS};
 
 #[rustfmt::skip]
 #[allow(clippy::all)]
@@ -64,6 +64,7 @@ fn csr(ctx: &mut Context, addr: u32, op: u32, rs1: usize) -> Option<u64> {
         _ => return None,
     };
     ctx.fcsr = (ctx.fcsr & !(mask << shift)) | ((new & mask) << shift);
+    ctx.sys.sstatus |= FS;
     Some(old.into())
 }
 
@@ -111,6 +112,9 @@ fn select(a: u64, b: u64, minmax: bool, mode: u32, nan: u64) -> Option<(u64, u8)
 // None means illegal instruction. Decode before committing any destination
 // or flags, including when rd aliases a source or the integer result is x0.
 pub(super) fn execute(ctx: &mut Context, word: u32) -> Option<()> {
+    if ctx.sys.sstatus & FS == 0 {
+        return None;
+    }
     let op = word & 127;
     let rd = (word >> 7 & 31) as usize;
     let f = word >> 12 & 7;
@@ -232,10 +236,16 @@ pub(super) fn execute(ctx: &mut Context, word: u32) -> Option<()> {
         _ => return None,
     };
     match dest {
-        F(bits) => ctx.f[rd] = bits,
+        F(bits) => {
+            ctx.f[rd] = bits;
+            ctx.sys.sstatus |= FS;
+        }
         X(bits) if rd != 0 => ctx.x[rd] = bits,
         X(_) => {}
     }
-    ctx.fcsr |= u32::from(flags);
+    if u32::from(flags) & !ctx.fcsr != 0 {
+        ctx.sys.sstatus |= FS;
+        ctx.fcsr |= u32::from(flags);
+    }
     Some(())
 }

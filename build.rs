@@ -16,6 +16,7 @@ fn main() {
         "src/runtime/arm.rs",
         "src/runtime/rv64.rs",
         "src/rv64/atomic.rs",
+        "src/rv64/supervisor.rs",
         "src/rv64/float.rs",
         "vendor/softfloat-pure/src/softfloat",
         "src/sv39.rs",

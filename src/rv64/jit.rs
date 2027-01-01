@@ -26,12 +26,14 @@ struct Block<'a> {
     backend: Backend,
     pc: u64,
     rvc: bool,
+    bare: bool,
 }
 
 pub(super) fn block(
     mut bytes: &[u8],
     pc: u64,
     rvc: bool,
+    bare: bool,
     limit: usize,
     plan: &Plan,
     backend: Backend,
@@ -42,6 +44,7 @@ pub(super) fn block(
         backend,
         pc,
         rvc,
+        bare,
     };
     for _ in 0..limit {
         let Some((half, rest)) = bytes.split_first_chunk::<2>() else {
@@ -61,7 +64,7 @@ pub(super) fn block(
             (word, Some(word), 4)
         };
         let next = b.pc.wrapping_add(len);
-        match word.and_then(|w| b.instruction(w, next)) {
+        match word.and_then(|w| b.instruction(w, raw, next)) {
             Some(true) => return b.code,
             Some(false) => b.pc = next,
             None => {
@@ -96,20 +99,33 @@ impl Block<'_> {
         self.key(self.pc);
         self.constant(value);
         self.plan
-            .write(&mut self.code, field(offset_of!(Context, stval)), Ax);
+            .write(&mut self.code, field(offset_of!(Context, fault_value)), Ax);
         self.code.put32(offset_of!(Execution, fault_kind), cause);
-        self.code.stop(TRAP);
+        self.plan.exception(&mut self.code);
     }
 
     // A failed check leaves the original VA in RCX, even if the low bits
     // would otherwise hit a valid cached mapping.
-    fn check(&mut self, cause: u32) {
-        let ok = self.code.jcc(4); // je
+    fn check(&mut self, cc: u8, cause: u32) {
+        let ok = self.code.jcc(cc);
         self.plan
-            .write(&mut self.code, field(offset_of!(Context, stval)), Cx);
+            .write(&mut self.code, field(offset_of!(Context, fault_value)), Cx);
         self.code.put32(offset_of!(Execution, fault_kind), cause);
-        self.code.stop(TRAP);
+        self.plan.exception(&mut self.code);
         self.code.patch(ok);
+    }
+
+    // Check FS on every execution, before even calculating a faulting VA.
+    // Keep the original halfword for a disabled compressed FP transfer.
+    fn fp_enabled(&mut self, raw: u32) {
+        if self.plan.managed() {
+            self.code.emit(&[0x41, 0xf7, 0x87]); // test dword [r15+status],FS
+            self.code.imm(offset_of!(Context, sys.sstatus) as u32);
+            self.code.imm(sv39::FS as u32);
+            let enabled = self.code.jcc(5);
+            self.trap(2, raw.into());
+            self.code.patch(enabled);
+        }
     }
 
     fn address(&mut self, rs1: u32, offset: i32) {
@@ -125,14 +141,20 @@ impl Block<'_> {
         let width = 1 << (f & 3);
         if width > 1 {
             self.code.emit(&[0xf6, 0xc1, width - 1]); // test cl, mask
-            self.check(if store { 6 } else { 4 });
+            self.check(4, if store { 6 } else { 4 });
         }
-        // Sign-extend bit 38, compare with the original, then extract the
-        // unique low 39 bits. A raw guest pointer is never dereferenced.
-        self.code.emit(&[
-            0x48, 0x89, 0xc8, 0x48, 0xc1, 0xe0, 25, 0x48, 0xc1, 0xf8, 25, 0x48, 0x39, 0xc8,
-        ]);
-        self.check(if store { 15 } else { 13 });
+        // satp writes invalidate dispatch. Check the full VA before either
+        // backend uses a truncated index, even on a warm hit.
+        if self.bare {
+            self.code.emit(&[0x48, 0x81, 0xf9]); // cmp rcx,RAM_SIZE
+            self.code.imm(RAM_SIZE as u32);
+            self.check(2, if store { 7 } else { 5 }); // jb
+        } else {
+            self.code.emit(&[
+                0x48, 0x89, 0xc8, 0x48, 0xc1, 0xe0, 25, 0x48, 0xc1, 0xf8, 25, 0x48, 0x39, 0xc8,
+            ]);
+            self.check(4, if store { 15 } else { 13 });
+        }
         if self.backend.is_shadow() {
             // shl rcx,25; shr rcx,25; bts rcx,39 (PML4[1])
             self.code.emit(&[
@@ -177,6 +199,11 @@ impl Block<'_> {
             if fp || reg != 0 {
                 self.plan.write(&mut self.code, slot, Ax);
             }
+            if fp && self.plan.managed() {
+                self.code.emit(&[0x41, 0x81, 0x8f]); // or dword [r15+status],FS
+                self.code.imm(offset_of!(Context, sys.sstatus) as u32);
+                self.code.imm(sv39::FS as u32);
+            }
         }
     }
 
@@ -199,7 +226,7 @@ impl Block<'_> {
 
     // Some(true) ends the block. None emits an illegal-instruction trap
     // after any preceding instructions have executed.
-    fn instruction(&mut self, word: u32, next: u64) -> Option<bool> {
+    fn instruction(&mut self, word: u32, raw: u32, next: u64) -> Option<bool> {
         let op = word & 127;
         let f = word >> 12 & 7;
         let rd = word >> 7 & 31;
@@ -228,7 +255,7 @@ impl Block<'_> {
                 self.code.emit(&[0x48, 0x83, 0xe1, 0xfe]); // clear bit 0
                 if !self.rvc {
                     self.code.emit(&[0xf6, 0xc1, 2]); // test bit 1
-                    self.check(0);
+                    self.check(4, 0);
                 }
                 self.link(rd, next);
                 self.code.emit(&[0x48, 0x89, 0xc8]); // mov rax,rcx
@@ -258,10 +285,16 @@ impl Block<'_> {
                 return Some(true);
             }
             0x03 | 0x07 if (op == 3 && f <= 6) || matches!(f, 2 | 3) => {
+                if op == 7 {
+                    self.fp_enabled(raw);
+                }
                 self.address(rs1, i);
                 self.memory(false, f, rd, op == 7);
             }
             0x23 | 0x27 if (op == 0x23 && f <= 3) || matches!(f, 2 | 3) => {
+                if op == 0x27 {
+                    self.fp_enabled(raw);
+                }
                 self.address(rs1, s);
                 self.memory(true, f, rs2, op == 0x27);
             }
@@ -297,13 +330,18 @@ impl Block<'_> {
                 );
                 return Some(true);
             }
+            0x73 if word == 0x0010_0073 => {
+                self.trap(3, self.pc);
+                return Some(true);
+            }
+            0x73 if self.plan.managed() && (f == 0 || !(1..=3).contains(&(word >> 20))) => {
+                self.key(self.pc);
+                self.plan.instruction(&mut self.code, word);
+                return Some(true);
+            }
             0x73 if word == 0x73 => {
                 self.key(self.pc);
                 self.code.stop(RESULT);
-                return Some(true);
-            }
-            0x73 if word == 0x0010_0073 => {
-                self.trap(3, self.pc);
                 return Some(true);
             }
             0x43 | 0x47 | 0x4b | 0x4f | 0x53 | 0x73 => {

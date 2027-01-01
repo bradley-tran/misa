@@ -76,6 +76,9 @@ impl Reference {
             (quadrant @ (0 | 2), op @ (1..=3 | 5..=7)) => {
                 let load = op < 4;
                 let fp = matches!(op, 1 | 5);
+                if fp && self.sys.sstatus & 0x6000 == 0 {
+                    return Err(illegal);
+                }
                 let width = if op & 1 == 0 { 4 } else { 8 };
                 let offset = match (quadrant, load, width) {
                     (0, _, 4) => bits(&[6, 10, 11, 12, 5]),
@@ -91,6 +94,7 @@ impl Reference {
                     dest = if quadrant == 0 { q } else { d };
                     if fp {
                         self.f[dest] = self.read(addr, width, 2)?;
+                        self.sys.sstatus |= 0x6000;
                         None
                     } else if dest == 0 {
                         return Err(illegal);

@@ -33,6 +33,7 @@ vectors:
     .quad arm_linux_dispatch, arm_reuse_dispatch, arm_disk_dispatch
     .quad rv64_fault, rv64_refill, rv64_instruction
     .quad rv64_dispatch, rv64_trap, rv64_system
+    .quad rv64_sbi_dispatch
 trap:
     // Reached from the JIT, a redirected #PF, or a host fetch failure.
     // A data miss can instead request host MMIO. In both cases unwind
@@ -158,9 +159,9 @@ arm_event:
     mov edx, {arm_event_port}
     jmp [r15 + {leave}]
 
-    .macro checked_fetch helper
-    // Fetch checks only guest state and memory. Keep the volatile pins live
-    // until the normal leave or synchronized trap stub saves them.
+    .macro dispatch_helper helper
+    // Keep the volatile pins live until the normal leave or synchronized
+    // trap stub saves them. Fetch and timer polling don't modify GPRs.
     push r9
     push r10
     push r11
@@ -171,12 +172,28 @@ arm_event:
     pop r10
     pop r9
     .endm
+rv64_sbi_dispatch:
+    // A completed ECALL must reach the host even on the last allowed block.
+    cmp dword ptr [r15 + {rv64_pending}], 0
+    je 1f
+    mov dword ptr [r15 + {rv64_pending}], 0
+    mov edx, {sbi_port}
+    jmp [r15 + {leave}]
+1:
+    cmp dword ptr [r15 + {exec_left}], 0
+    je exit_budget
+    mov rax, [r15 + {rv64_time}]
+    cmp rax, [r15 + {rv64_deadline}]
+    jb 2f
+    dispatch_helper rv64_poll
+2:
+    lookup {rv64_time}, rv64_miss, {exec_key}, {exec_left}, 1
 rv64_dispatch:
     cmp dword ptr [r15 + {exec_left}], 0
     je exit_budget
     lookup 0, rv64_miss, {exec_key}, {exec_left}, 1
 rv64_miss:
-    checked_fetch rv64_fetch
+    dispatch_helper rv64_fetch
     test eax, eax
     jnz exit_miss
     jmp [r15 + {exec_trap}]
@@ -185,7 +202,7 @@ rv64_miss:
 2:
     lookup {arm_ticks}, 3f, {exec_key}, {exec_left}, 1
 3:
-    checked_fetch \helper
+    dispatch_helper \helper
     // Rejoin after IRQ polling. Only lookup charges a tick for a hit.
     cmp eax, 2
     je 2b
@@ -199,7 +216,7 @@ arm_linux_dispatch:
     arm_poll
     lookup {arm_ticks}, arm_miss, {exec_key}, {exec_left}, 1
 arm_miss:
-    checked_fetch arm_fetch
+    dispatch_helper arm_fetch
 arm_fetched:
     test eax, eax
     jnz exit_miss
@@ -277,6 +294,10 @@ rv64_fault:
 "#,
     exec_key = const core::mem::offset_of!(Execution, key),
     exec_kind = const core::mem::offset_of!(Execution, fault_kind),
+    rv64_pending = const core::mem::offset_of!(sv39::Context, sbi_pending),
+    rv64_time = const core::mem::offset_of!(sv39::Context, sys.time),
+    rv64_deadline = const core::mem::offset_of!(sv39::Context, sys.deadline),
+    sbi_port = const SBI,
     arm_ticks = const core::mem::offset_of!(arm_system::Context, board.ticks),
     arm_deadline = const core::mem::offset_of!(arm_system::Context, board.deadline),
     arm_control = const core::mem::offset_of!(arm_system::Context, sys.control),

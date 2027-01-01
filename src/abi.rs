@@ -65,6 +65,7 @@ pub struct Vectors {
     pub rv64_dispatch: u64,
     pub rv64_trap: u64,
     pub rv64_system: u64,
+    pub rv64_sbi_dispatch: u64,
 }
 
 // Common prefix of an execution context. Guest registers and flags follow

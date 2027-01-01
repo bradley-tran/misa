@@ -31,3 +31,8 @@ rustc --edition=2024 --target riscv64gc-unknown-none-elf -C panic=abort -C opt-l
     -C "link-arg=-T$PSScriptRoot/supervisor.ld" `
     "$PSScriptRoot/rv64-supervisor.rs" -o "$PSScriptRoot/rv64-supervisor.elf"
 if ($LASTEXITCODE -ne 0) { throw "Failed to build rv64-supervisor.elf" }
+rustc --edition=2024 --target riscv64gc-unknown-none-elf -C panic=abort -C opt-level=s `
+    -C code-model=medium -C strip=symbols -C link-arg=--no-relax `
+    -C "link-arg=-T$PSScriptRoot/rv64-sbi.ld" `
+    "$PSScriptRoot/rv64-sbi.rs" -o "$PSScriptRoot/rv64-sbi.elf"
+if ($LASTEXITCODE -ne 0) { throw "Failed to build rv64-sbi.elf" }

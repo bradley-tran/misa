@@ -4,6 +4,7 @@ use crate::machine::WHP;
 use Stop::{Result as Done, Trap};
 
 mod atomics;
+mod board;
 mod compressed;
 mod float;
 mod supervisor;
@@ -72,8 +73,11 @@ fn compare(m: &mut Machine, r: &Reference, backend: Backend) {
             .position(|(a, b)| a != b)
             .unwrap();
         panic!(
-            "{backend:?} PC {:#x} RAM at PA {i:#x}: {} vs {}",
-            r.pc, actual[i], expected[i]
+            "{backend:?} PC {:#x} RAM at PA {:#x}: {} vs {}",
+            r.pc,
+            r.sys.config.base + i as u64,
+            actual[i],
+            expected[i]
         );
     }
 }

@@ -14,6 +14,34 @@ pub const MODE: u64 = 8 << 60;
 pub const PPN: u64 = (1 << 44) - 1;
 pub const FS: u64 = 3 << 13;
 
+// The partition backs just the RAM window. All offsets returned by the
+// walker are relative to its start, including reservation and fetch tags.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub base: u64,
+    pub bytes: u32,
+    pub sbi: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            base: 0,
+            bytes: RAM_SIZE as u32,
+            sbi: 0,
+        }
+    }
+}
+
+impl Config {
+    pub const SBI: Self = Self {
+        base: 0x8000_0000,
+        bytes: 128 << 20,
+        sbi: 1,
+    };
+}
+
 // Store only writable sstatus bits. UXL and SD are derived on CSR reads.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -27,9 +55,25 @@ pub struct System {
     pub scause: u64,
     pub stval: u64,
     pub satp: u64,
+    pub config: Config,
+    pub sie: u64,
+    pub scounteren: u64,
+    pub time: u64,
+    pub deadline: u64,
+    pub idle_ticks: u64,
+    pub timer_interrupts: u64,
 }
 
 impl System {
+    #[cfg(any(not(misa_host), test))]
+    pub fn sip(&self) -> u64 {
+        if self.deadline != u64::MAX && self.time >= self.deadline {
+            STIE.into()
+        } else {
+            0
+        }
+    }
+
     // The freestanding runner always uses the loader's root at PA zero.
     pub fn fixed() -> Self {
         Self {
@@ -44,7 +88,7 @@ impl System {
 #[derive(Clone, Copy, Default)]
 pub struct Fetch {
     pub pa: u32,
-    // Zero means no split. A second halfword may live at PA zero.
+    // Zero means no split. A second halfword may live at offset zero.
     pub suffix_plus_one: u32,
 }
 
@@ -67,7 +111,7 @@ pub struct Context {
     // The shared prefix's fault_va is only 32 bits. fault_kind holds scause.
     pub fault_value: u64,
     pub shadow_pages: usize,
-    // Aligned PA with the LR width (funct3 = 2 or 3) in bits 1:0. Zero is invalid.
+    // Aligned RAM offset with LR width in bits 1:0. Zero is invalid.
     pub reservation: u32,
     pub fcsr: u32,
     pub f: [u64; 32],
@@ -77,6 +121,8 @@ pub struct Context {
     // Only the RV64 benchmark opts into 2 MiB shadow leaves.
     pub large_pages: u32,
     pub paging: PagingStats,
+    pub sbi_pending: u32,
+    pub sv39_fetch: u32,
 }
 
 const _: () = assert!(size_of::<Context>() <= PAGE);
@@ -113,27 +159,26 @@ pub fn walk(ram: &mut [u64], sys: &System, va: u64, access: Access) -> Result<Ma
         Access::Store => (W, 7, 15),
     };
     let bytes = size_of_val(ram) as u64;
+    // Check the entire physical address before narrowing. Addresses below
+    // RAM wrap to large offsets and fail the same unsigned bound.
+    let offset = |pa: u64| {
+        let at = pa.wrapping_sub(sys.config.base);
+        (at < bytes).then_some(at as usize).ok_or(fault)
+    };
     if sys.satp == 0 {
-        return if va < bytes {
-            Ok(Mapping {
-                pa: va as usize,
-                writable: true,
-                leaf_shift: 0,
-            })
-        } else {
-            Err(fault)
-        };
+        return Ok(Mapping {
+            pa: offset(va)?,
+            writable: true,
+            leaf_shift: 0,
+        });
     }
     if !canonical(va) {
         return Err(denied);
     }
     let mut table = (sys.satp & PPN) << 12;
     for shift in [30, 21, 12] {
-        let offset = table + ((va >> shift) & 511) * 8;
-        if offset >= bytes {
-            return Err(fault);
-        }
-        let pte = &mut ram[offset as usize / 8];
+        let slot = offset(table + ((va >> shift) & 511) * 8)?;
+        let pte = ram.get_mut(slot / 8).ok_or(fault)?;
         let bits = *pte;
         if bits >> 54 != 0 || bits & V == 0 || bits & (R | W) == W {
             return Err(denied);
@@ -154,13 +199,10 @@ pub fn walk(ram: &mut [u64], sys: &System, va: u64, access: Access) -> Result<Ma
         if !allowed || bits & permission == 0 || table & mask != 0 {
             return Err(denied);
         }
-        let pa = table | (va & mask);
-        if pa >= bytes {
-            return Err(fault);
-        }
+        let pa = offset(table | (va & mask))?;
         *pte |= A | if permission == W { D } else { 0 };
         return Ok(Mapping {
-            pa: pa as usize,
+            pa,
             writable: *pte & (W | D) == W | D,
             leaf_shift: shift,
         });
@@ -210,7 +252,7 @@ pub fn shadow(pool: &mut [u64], ctx: &mut Context, address: u64, mapping: Mappin
             let pa = mapping.pa & !mask;
             if mapping.leaf_shift >= 21
                 && (mapping.pa ^ address as usize) & mask == 0
-                && pa + SHADOW_SPAN <= RAM_SIZE
+                && pa + SHADOW_SPAN <= ctx.sys.config.bytes as usize
             {
                 ctx.paging.large += u32::from(*slot == 0);
                 *slot = (RAM + pa) as u64 | flags | LARGE;

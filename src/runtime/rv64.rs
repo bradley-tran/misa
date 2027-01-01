@@ -18,9 +18,11 @@ mod supervisor;
 // and guest RAM are disjoint and neither borrow spans any generated code.
 unsafe fn memory<'a>() -> (&'a mut Context, &'a mut [u64]) {
     unsafe {
+        let ctx = &mut *((HIGH + STATE) as *mut Context);
+        let words = ctx.sys.config.bytes as usize / 8;
         (
-            &mut *((HIGH + STATE) as *mut Context),
-            core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u64, RAM_SIZE / 8),
+            ctx,
+            core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u64, words),
         )
     }
 }
@@ -30,11 +32,18 @@ extern "C" fn rv64_fetch() -> u32 {
     let (ctx, ram) = unsafe { memory() };
     match sv39::fetch(ram, &ctx.sys, ctx.exec.key, ctx.rvc != 0) {
         Ok(fetch) => {
+            if ctx.sys.config.sbi != 0
+                && ctx.sys.satp != 0
+                && ctx.exec.key != ctx.sys.config.base + u64::from(fetch.pa)
+            {
+                ctx.sv39_fetch = 1;
+            }
             ctx.fetch = fetch;
             1
         }
         Err((cause, value)) => {
             ctx.exec.left -= 1;
+            ctx.sys.time = ctx.sys.time.wrapping_add(ctx.sys.config.sbi.into());
             ctx.exec.fault_kind = cause;
             ctx.fault_value = value;
             0
@@ -66,6 +75,13 @@ fn apply(ctx: &mut Context, effect: Effect) {
         ctx.shadow_pages = 1;
         ctx.paging.reloads += 1;
     }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rv64_poll() {
+    let (ctx, _) = unsafe { memory() };
+    let effect = supervisor::interrupt(ctx);
+    apply(ctx, effect);
 }
 
 #[unsafe(no_mangle)]
@@ -118,7 +134,9 @@ fn resolve(ctx: &mut Context, va: u64, store: bool, shadow: bool) -> Option<Mapp
     ctx.exec.faults += u32::from(shadow);
     // SAFETY: RAM is disjoint from the VP context and tables in the
     // shadow pool. Only this VP is running and no guest access is live.
-    let ram = unsafe { core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u64, RAM_SIZE / 8) };
+    let ram = unsafe {
+        core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u64, ctx.sys.config.bytes as usize / 8)
+    };
     let access = if store { Access::Store } else { Access::Load };
     match sv39::walk(ram, &ctx.sys, va, access) {
         Ok(hit) => {

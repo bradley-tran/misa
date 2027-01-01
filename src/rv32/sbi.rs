@@ -1,24 +1,10 @@
-//! Host side of SBI v2.0 for the RV32 board.
+//! RV32 register adapter for the shared SBI services.
 use super::Event;
-use crate::abi::Cpu;
 pub use crate::devices::Console;
-
-const BASE: u32 = 0x10;
-pub const TIME: u32 = 0x5449_4d45;
-pub const DBCN: u32 = 0x4442_434e;
-pub const SRST: u32 = 0x5352_5354;
-const NOT_SUPPORTED: i32 = -2;
-const INVALID_PARAM: i32 = -3;
-const IMPLEMENTATION_VERSION: u32 = {
-    let (Ok(major), Ok(minor), Ok(patch)) = (
-        u16::from_str_radix(env!("CARGO_PKG_VERSION_MAJOR"), 10),
-        u8::from_str_radix(env!("CARGO_PKG_VERSION_MINOR"), 10),
-        u8::from_str_radix(env!("CARGO_PKG_VERSION_PATCH"), 10),
-    ) else {
-        panic!("Misa version exceeds SBI implementation version fields")
-    };
-    (major as u32) << 16 | (minor as u32) << 8 | patch as u32
-};
+use crate::{abi::Cpu, sbi};
+pub use sbi::TIME;
+#[cfg(test)]
+pub use sbi::{BASE, DBCN, INVALID_PARAM, NOT_SUPPORTED, SRST};
 
 #[cfg(test)]
 pub fn call(cpu: &mut Cpu, ram: &mut [u8], console: &mut Console) -> Option<Event> {
@@ -31,59 +17,22 @@ pub fn call_tracking(
     console: &mut Console,
     mark: impl FnOnce(std::ops::Range<usize>),
 ) -> Option<Event> {
-    let mut event = None;
-    console.output.clear();
-    let [a0, a1, a2, _, _, _, fid, eid] = cpu.x[10..18].try_into().unwrap();
-    let supported = |id| cpu.config.has_sbi() && matches!(id, BASE | TIME | DBCN | SRST);
-    let (error, value) = match (eid, fid) {
-        _ if !supported(eid) => (NOT_SUPPORTED, 0),
-        (BASE, 0) => (0, 2 << 24),
-        (BASE, 1) => (0, 0x4d49_5341), // private implementation ID
-        (BASE, 2) => (0, IMPLEMENTATION_VERSION),
-        (BASE, 3) => (0, u32::from(supported(a0))),
-        (BASE, 4..=6) => (0, 0),
-        (TIME, 0) => {
-            cpu.deadline = (a1 as u64) << 32 | a0 as u64;
-            event = Some(Event::TimerSet(cpu.deadline));
-            (0, 0)
-        }
-        (DBCN, 0 | 1) => {
-            let start = a1 as usize;
-            if a2 != 0 || start > ram.len() || a0 as usize > ram.len() - start {
-                (INVALID_PARAM, 0)
-            } else if fid == 1 {
-                let count = console.input.len().min(a0 as usize);
-                mark(start..start + count);
-                for (dst, byte) in ram[start..].iter_mut().zip(console.input.drain(..count)) {
-                    *dst = byte;
-                }
-                (0, count as u32)
-            } else {
-                // Bound each exit. The guest can retry partial writes.
-                let count = a0.min(4096);
-                console
-                    .output
-                    .extend_from_slice(&ram[start..start + count as usize]);
-                (0, count)
-            }
-        }
-        (DBCN, 2) => {
-            console.output.push(a0 as u8);
-            (0, 0)
-        }
-        (SRST, 0) => match (a0, a1) {
-            (0, 0) => return Some(Event::Shutdown),
-            (1 | 2, 0) => return Some(Event::Reboot),
-            (0..=2, 1) => return Some(Event::SystemFailure),
-            _ => (INVALID_PARAM, 0),
-        },
-        _ => (NOT_SUPPORTED, 0),
-    };
-    cpu.x[10] = error as u32;
-    cpu.x[11] = value;
-    if !console.output.is_empty() {
-        event = Some(Event::Console);
+    if !cpu.config.has_sbi() {
+        console.output.clear();
+        cpu.x[10] = sbi::NOT_SUPPORTED as u32;
+        cpu.x[11] = 0;
+        return None;
     }
+    let mut args = std::array::from_fn(|i| u64::from(cpu.x[10 + i]));
+    if cpu.x[17] == TIME {
+        args[0] |= args[1] << 32;
+    }
+    let event = sbi::call(&mut args, 0, ram, console, mark);
+    if let Some(Event::TimerSet(deadline)) = event {
+        cpu.deadline = deadline;
+    }
+    cpu.x[10] = args[0] as u32;
+    cpu.x[11] = args[1] as u32;
     event
 }
 

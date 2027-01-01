@@ -26,14 +26,14 @@ struct Block<'a> {
     backend: Backend,
     pc: u64,
     rvc: bool,
-    bare: bool,
+    bare: Option<sv39::Config>,
 }
 
 pub(super) fn block(
     mut bytes: &[u8],
     pc: u64,
     rvc: bool,
-    bare: bool,
+    bare: Option<sv39::Config>,
     limit: usize,
     plan: &Plan,
     backend: Backend,
@@ -145,9 +145,16 @@ impl Block<'_> {
         }
         // satp writes invalidate dispatch. Check the full VA before either
         // backend uses a truncated index, even on a warm hit.
-        if self.bare {
-            self.code.emit(&[0x48, 0x81, 0xf9]); // cmp rcx,RAM_SIZE
-            self.code.imm(RAM_SIZE as u32);
+        if let Some(config) = self.bare {
+            if config.base == 0 {
+                self.code.emit(&[0x48, 0x81, 0xf9]); // cmp rcx,bytes
+            } else {
+                // Preserve RCX for both the lookup and any access fault.
+                self.constant(config.base);
+                self.code.emit(&[0x48, 0x89, 0xca, 0x48, 0x29, 0xc2]); // rdx = rcx - base
+                self.code.emit(&[0x48, 0x81, 0xfa]); // cmp rdx,bytes
+            }
+            self.code.imm(config.bytes);
             self.check(2, if store { 7 } else { 5 }); // jb
         } else {
             self.code.emit(&[

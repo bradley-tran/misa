@@ -457,14 +457,14 @@ impl FlatVm {
         )
     }
 
-    pub fn sv39(backend: Backend, plan: &Plan) -> Result<Self, String> {
+    pub fn sv39(backend: Backend, plan: &Plan, ram_bytes: usize) -> Result<Self, String> {
         assert!(!plan.legacy);
         Self::start(
             backend,
             plan,
             &[],
             Memory::Sv39,
-            RAM_SIZE,
+            ram_bytes,
             CacheMode::Classic,
             None,
         )

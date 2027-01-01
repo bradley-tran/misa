@@ -42,6 +42,23 @@ fn multiply_divide(a: u64, b: u64, f: u32) -> u64 {
 }
 
 impl Reference {
+    pub fn sbi(boot: &super::board::Boot) -> Self {
+        let mut ram = vec![0; boot.sys.config.bytes as usize / 8];
+        boot.install(object::pod::bytes_of_slice_mut(&mut ram));
+        Self {
+            rvc: boot.rvc,
+            supervisor: true,
+            sys: boot.sys,
+            x: boot.x,
+            f: [0; 32],
+            fcsr: 0,
+            pc: boot.entry,
+            ram,
+            word: None,
+            reservation: None,
+        }
+    }
+
     pub fn new(image: &Image) -> Self {
         let mut x = [0; 32];
         let mut sys = crate::sv39::System::default();
@@ -77,9 +94,10 @@ impl Reference {
         let denied = Trap(if permission == 8 { 12 } else { kind + 9 }, va);
         let fault = Trap(kind + 1, va);
         let capacity = self.ram.len() as u64 * 8;
+        let base = self.sys.config.base;
         if self.sys.satp >> 60 == 0 {
-            return if va < capacity {
-                Ok(va as usize)
+            return if (base..base + capacity).contains(&va) {
+                Ok((va - base) as usize)
             } else {
                 Err(fault)
             };
@@ -90,7 +108,7 @@ impl Reference {
         let mut ppn = self.sys.satp & 0xfff_ffff_ffff;
         for level in (0..3).rev() {
             let vpn = va >> (12 + 9 * level) & 0x1ff;
-            let slot = ppn * 512 + vpn;
+            let slot = (ppn * 512 + vpn).checked_sub(base / 8).ok_or(fault)?;
             let pte = self.ram.get_mut(slot as usize).ok_or(fault)?;
             let flags = *pte & 0xff;
             if *pte >= 1 << 54 || flags & 1 == 0 || flags & 6 == 4 {
@@ -117,11 +135,11 @@ impl Reference {
                     return Err(denied);
                 }
                 let pa = ppn * 4096 + va % span;
-                if pa >= capacity {
+                if !(base..base + capacity).contains(&pa) {
                     return Err(fault);
                 }
                 *pte |= if permission == 4 { 0xc0 } else { 0x40 };
-                return Ok(pa as usize);
+                return Ok((pa - base) as usize);
             }
         }
         Err(denied)
@@ -173,6 +191,24 @@ impl Reference {
     }
 
     pub fn step(&mut self) -> Result<(), Stop> {
+        // For single-instruction blocks the clock ticks just before execution.
+        // Deliver pending interrupts before charging the handler's first step.
+        if self.sys.config.sbi != 0 {
+            let s = &self.sys;
+            if s.deadline != u64::MAX
+                && s.time >= s.deadline
+                && s.sie & 32 != 0
+                && (s.user != 0 || s.sstatus & 2 != 0)
+            {
+                self.reservation = None;
+                self.sys.timer_interrupts += 1;
+                let cause = 0x8000_0000_0000_0005;
+                if !self.take_trap(cause, 0) {
+                    return Err(Trap(cause, 0));
+                }
+            }
+            self.sys.time = self.sys.time.wrapping_add(1);
+        }
         let result = self.execute();
         if let Err(Trap(cause, value)) = result {
             self.reservation = None;
@@ -327,6 +363,11 @@ impl Reference {
             }
             0x0f if f <= 1 => None, // every step already fetches from RAM
             0x73 if w == 0x73 && self.sys.user != 0 => return Err(Trap(8, 0)),
+            0x73 if w == 0x73 && self.sys.config.sbi != 0 => {
+                self.pc = fallthrough;
+                self.reservation = None;
+                return Err(Stop::Sbi);
+            }
             0x73 if w == 0x73 && self.x[17] == 0x4d49_5341 => return Err(Done(self.x[10])),
             0x73 if w == 0x73 => return Err(Trap(9, 0)),
             0x73 if w == 0x0010_0073 => return Err(Trap(3, pc)),

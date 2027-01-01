@@ -9,6 +9,7 @@ mod linux;
 mod reference;
 mod rv32;
 mod rv64;
+mod sbi;
 mod sv32;
 mod sv39;
 
@@ -33,10 +34,10 @@ fn run() -> Result<(), String> {
     const USAGE: &str =
         "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa run <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]
-       misa run-s <program.elf> [--machine rv32-sbi] [--backend shadow|tlb64|tlb256|tlb1024|all]
+       misa run-s <program.elf> [--machine rv32-sbi|rv64-sbi] [--backend shadow|tlb64|tlb256|tlb1024|all]
            RV64GC ELF64 (LP64, LP64F or LP64D) supports both commands on all four backends
            ARM ELF supports shadow, tlb256 or all for both commands
-           --machine rv32-sbi requires an RV32 supervisor ELF
+           SBI machines require a supervisor ELF of the matching RISC-V width
        misa linux <Image> [--shell|--timer|--smoke] [--ram-only] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa linux <Image> --bench [--quick] [--compare-cache]
        misa linux <Image> --arch arm [--shell|--timer|--smoke] [--ram-only] [--ram 128] [--backend shadow|tlb256|all]
@@ -96,7 +97,8 @@ fn run() -> Result<(), String> {
 enum ElfMode {
     Program,
     Supervisor,
-    Sbi,
+    Rv32Sbi,
+    Rv64Sbi,
 }
 
 fn supervisor_options<'a>(
@@ -108,7 +110,11 @@ fn supervisor_options<'a>(
     while !args.is_empty() {
         match args {
             ["--machine", "rv32-sbi", rest @ ..] if mode == ElfMode::Supervisor => {
-                mode = ElfMode::Sbi;
+                mode = ElfMode::Rv32Sbi;
+                args = rest;
+            }
+            ["--machine", "rv64-sbi", rest @ ..] if mode == ElfMode::Supervisor => {
+                mode = ElfMode::Rv64Sbi;
                 args = rest;
             }
             ["--backend", name, rest @ ..] if selection.is_none() => {
@@ -145,19 +151,26 @@ fn backends(name: &str) -> Result<&'static [abi::Backend], String> {
 fn run_elf(path: &str, backends: &[abi::Backend], mode: ElfMode) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let arch = elf::architecture(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    if arch == elf::Arch::Rv64 {
-        if mode == ElfMode::Sbi {
+    if mode == ElfMode::Rv64Sbi {
+        if arch != elf::Arch::Rv64 {
+            return Err(format!(
+                "{path}: --machine rv64-sbi requires an RV64 supervisor ELF"
+            ));
+        }
+        return rv64::board::run(&bytes, backends).map_err(|e| format!("{path}: {e}"));
+    }
+    if mode == ElfMode::Rv32Sbi {
+        if arch != elf::Arch::Rv32 {
             return Err(format!(
                 "{path}: --machine rv32-sbi requires an RV32 supervisor ELF"
             ));
         }
-        return rv64::run(&bytes, backends, mode == ElfMode::Supervisor)
-            .map_err(|e| format!("{path}: {e}"));
-    }
-    if mode == ElfMode::Sbi {
         return rv32::supervisor::run(&bytes, backends).map_err(|e| format!("{path}: {e}"));
     }
     let supervisor = mode == ElfMode::Supervisor;
+    if arch == elf::Arch::Rv64 {
+        return rv64::run(&bytes, backends, supervisor).map_err(|e| format!("{path}: {e}"));
+    }
     if arch == elf::Arch::Arm {
         return arm::run_elf(&bytes, backends, supervisor).map_err(|e| format!("{path}: {e}"));
     }
@@ -226,8 +239,15 @@ mod tests {
         let path = "tests/fixtures/rv64-checksum.elf";
         let err = run_elf(path, &abi::Backend::ALL, ElfMode::Supervisor).unwrap_err();
         assert!(err.contains("identity-linked"));
-        let err = run_elf(path, &abi::Backend::ALL, ElfMode::Sbi).unwrap_err();
+        let err = run_elf(path, &abi::Backend::ALL, ElfMode::Rv32Sbi).unwrap_err();
         assert!(err.contains("requires an RV32 supervisor ELF"));
+        for other in [
+            "tests/fixtures/rv32-sbi.elf",
+            "tests/fixtures/arm-supervisor.elf",
+        ] {
+            let err = run_elf(other, &abi::Backend::ALL, ElfMode::Rv64Sbi).unwrap_err();
+            assert!(err.contains("requires an RV64 supervisor ELF"));
+        }
     }
 
     #[test]
@@ -242,13 +262,20 @@ mod tests {
         ] {
             assert_eq!(
                 supervisor_options(&args).unwrap(),
-                ("x", ElfMode::Sbi, &abi::Backend::ALL[..])
+                ("x", ElfMode::Rv32Sbi, &abi::Backend::ALL[..])
+            );
+            let args = args.map(|s| if s == "rv32-sbi" { "rv64-sbi" } else { s });
+            assert_eq!(
+                supervisor_options(&args).unwrap(),
+                ("x", ElfMode::Rv64Sbi, &abi::Backend::ALL[..])
             );
         }
         for args in [
             &["x", "--machine"][..],
             &["x", "--machine", "arm"],
             &["x", "--machine", "rv32-sbi", "--machine", "rv32-sbi"],
+            &["x", "--machine", "rv64-sbi", "--machine", "rv32-sbi"],
+            &["x", "--machine", "rv64-sbi", "--machine", "rv64-sbi"],
             &["x", "--backend", "all", "--backend", "shadow"],
             &["--machine", "rv32-sbi"],
             &["x", "y"],

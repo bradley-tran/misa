@@ -18,6 +18,9 @@ can manage page tables, run user code and handle exceptions.
 A [standalone RV32 supervisor](#rv32-sbi-machine)
 can also use the same SBI machine as Linux, including its console,
 virtual timer and reset services.
+The [RV64 SBI machine](#rv64-sbi-machine) runs a standalone supervisor
+that also boots on QEMU with OpenSBI. It switches to a high Sv39 address,
+writes to the debug console and handles a timer interrupt before shutdown.
 
 Misa translates guest instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
@@ -31,8 +34,8 @@ The [compressed build](#run-an-rv64-program) of the atomics example mixes
 16-bit and 32-bit instructions in 114 bytes of guest code.
 The [floating-point example](tests/fixtures/rv64-float.rs) uses both
 precisions and checks dynamic rounding and the inexact flag inside WHP.
-Both canonical halves of the address space are available within a
-4 MiB physical memory budget.
+Both canonical halves of the address space are available with 4 MiB of
+physical memory by default or 128 MiB on the SBI machine.
 
 The [Sv39 comparison](benchmarks/v0.9.5/report.md) measures sparse shadow
 paging and three software TLBs. A [benchmark-only 2 MiB policy](#measure-sv39-paging)
@@ -269,7 +272,7 @@ Compare both image digests before and after.
   `root=/dev/vda rootfstype=ext2 rw rootwait init=/init`. RAM boots use
   `rdinit=/ram-init`. The embedded archive omits `/init` so Linux mounts
   the requested disk before starting userspace.
-- The [SBI implementation](src/rv32/sbi.rs) provides v2.0 BASE, TIME,
+- The [shared SBI implementation](src/sbi.rs) provides v2.0 BASE, TIME,
   DBCN and SRST. DBCN supports byte and buffer writes and nonblocking
   reads into checked physical buffers. User environment calls trap.
   Cold and warm reboot both recreate the CPU, RAM, translation caches,
@@ -1081,8 +1084,9 @@ access and privileged execution. Thumb-2 and AArch64 remain unsupported.
 Use `run-s` with an [RV32](#rv32-example), [RV64](#rv64-example) or
 [ARM](#arm-example) supervisor ELF. All three examples report 43 on
 success and all ones if a guest-side check fails.
-Use [`--machine rv32-sbi`](#rv32-sbi-machine)
-to run an RV32 supervisor that expects SBI services.
+Use [`--machine rv32-sbi`](#rv32-sbi-machine) or
+[`--machine rv64-sbi`](#rv64-sbi-machine) for a supervisor that expects
+SBI services. The selected machine must match the ELF architecture.
 
 ### RV32 example
 
@@ -1163,7 +1167,7 @@ contract apply with `--machine rv32-sbi`.
   recreates the machine and boots the same ELF again.
 - Shadow is the default. `--backend all` compares the reset request,
   console bytes, registers, virtual time, timer interrupts and RAM across
-  shadow, TLB64, TLB256 and TLB1024. The machine flag requires RV32.
+  shadow, TLB64, TLB256 and TLB1024.
 
 ### RV64 example
 
@@ -1186,6 +1190,9 @@ See the [v0.9.4 results](ROADMAP.md#v094--run-rv64gc-supervisor-programs-complet
 for translated code sizes and WHP returns.
 
 ### RV64 supervisor guest contract
+
+These defaults apply to `run-s` without a machine flag. See the
+[RV64 SBI machine](#rv64-sbi-machine) for the direct boot contract.
 
 - Use the [RV64 ELF format](#rv64-guest-contract). Link nonempty `PT_LOAD`
   segments with identical physical and virtual addresses, including BSS,
@@ -1243,6 +1250,69 @@ Changes to SUM or MXR clear data mappings only. `FENCE.I` clears
 instruction dispatch only. Shadow invalidation clears the used pool
 pages and reloads CR3. `--backend all` compares the final PC, privilege,
 CSRs, registers, reservation, outcome and all RAM across four partitions.
+
+### RV64 SBI machine
+
+```powershell
+cargo run --locked --release -- run-s tests/fixtures/rv64-sbi.elf --machine rv64-sbi --backend all
+```
+
+Each backend prints `Sv39 active` and `Timer handled`, then reports a
+shutdown request. The [supervisor](tests/fixtures/rv64-sbi.S) checks the
+boot registers, device tree magic, zeroed BSS and SBI extension probes.
+It maps RAM at its physical address and in the high half of Sv39, jumps
+to the high alias and prints through a physical buffer. It waits with
+global interrupts masked until the timer is pending, then enables
+delivery and checks the saved PC and interrupt cause. The handler
+disarms the timer and returns with `SRET`.
+
+The [diskless board](src/rv64/board.rs) changes the default RV64
+supervisor contract as follows.
+
+- RAM spans `0x80000000..0x88000000` (end exclusive). The loader reserves
+  the first 2 MiB for firmware and the final 2 MiB for the device tree.
+  Identity-linked ELF segments, including BSS, must fit in
+  `0x80200000..0x87e00000`. The example starts at `0x80200000`.
+- Hart 0 starts at the ELF entry in Bare S-mode with interrupts disabled,
+  `a0 = 0`, `a1 = 0x87e00000` and all other integer registers zero.
+  The generated tree describes the hart, its interrupt controller, ISA,
+  Sv39, RAM, firmware reservation and 10 MHz timebase. Misa provides the
+  SBI services directly. There is no M-mode firmware, UART, PLIC or disk.
+- S-mode `ECALL` invokes [SBI v2.0](src/sbi.rs) BASE, TIME, DBCN or SRST.
+  Unsupported calls, including the private result call, return −2 in
+  `a0`. U-mode calls still trap. DBCN checks the entire physical buffer
+  before transferring up to 4,096 bytes per call. This command supplies
+  no console input.
+- TIME accepts an absolute 64-bit deadline in `a0`. All ones disarms it.
+  The clock starts at zero and advances one tick per block, including
+  failed fetches. Translation requests and host service time add no ticks.
+  `scounteren.TM` permits U-mode reads of `time`. With `sie.STIE` set,
+  `WFI` skips ahead to a future armed deadline even if `sstatus.SIE` is
+  clear. The [dispatcher](src/runtime.rs) checks delivery between blocks
+  inside WHP. A supervisor timer interrupt sets `scause` to
+  `0x8000000000000005`.
+- The command succeeds on the first normal shutdown or reboot request.
+  A failure reset, unhandled trap or exhaustion of the 100,000-block
+  budget fails the command. Shadow is the default. `--backend all`
+  compares the reset, console bytes, CPU state, virtual time, idle ticks,
+  timer interrupts, non-identity Sv39 fetch flag and all 128 MiB of RAM.
+
+#### Check the same ELF on QEMU
+
+```powershell
+.\tests\rv64-sbi\check.ps1
+```
+
+The [reference check](tests/rv64-sbi/check.ps1) uses Docker Buildx
+directly or through the default WSL2 distribution. The first build needs
+network access. The [pinned image](tests/rv64-sbi/Dockerfile) runs
+QEMU 10.0.13 with OpenSBI 1.6 on a single-hart 128 MiB `virt` machine.
+The check verifies the ELF digest, both guest messages in order and
+shutdown within 30 seconds. Find the firmware banner, tool versions,
+ELF digest and serial output in `target/misa-rv64-sbi/qemu.log`.
+QEMU supplies its own device tree and clock. Exact tick counts are
+compared only across Misa backends. Ordinary Misa builds and tests
+run independently of this reference check.
 
 ### ARM example
 
@@ -1356,7 +1426,7 @@ suffix. CP15 operations, refills and exception delivery run inside WHP.
 
 ## Rebuild the examples
 
-All sixteen ELFs are included for normal builds and tests.
+All seventeen ELFs are included for normal builds and tests.
 The [RV32 build script](tests/fixtures/build.ps1) uses Rust's bundled
 assembler and linker. It enables M, A, Zicsr and Zifencei for both supervisor
 examples. To regenerate the three RV32 binaries with Rust 1.100.1, run
@@ -1367,12 +1437,14 @@ rustup target add riscv32i-unknown-none-elf
 .\tests\fixtures\build.ps1
 ```
 
-To regenerate all five RV64 ELFs with Rust 1.100.1, install the IMAC and
+To regenerate all six RV64 ELFs with Rust 1.100.1, install the IMAC and
 GC targets. The [build script](tests/fixtures/build-rv64.ps1) disables
-linker relaxation for all five. It uses IMAC for the checksum with
+linker relaxation for all six. It uses IMAC for the checksum with
 atomics disabled and for the atomics example with and without compressed
 instructions. The floating-point and supervisor examples use the GC
-target's LP64D ABI. Both RISC-V supervisors share a [linker script](tests/fixtures/supervisor.ld).
+target's LP64D ABI. The default RISC-V supervisors share a
+[linker script](tests/fixtures/supervisor.ld). The [RV64 SBI script](tests/fixtures/rv64-sbi.ld)
+places the entry at the first load address for direct boot on QEMU.
 
 ```powershell
 rustup target add riscv64imac-unknown-none-elf riscv64gc-unknown-none-elf
@@ -1651,7 +1723,7 @@ Windows console with a fresh working directory under `target/misa-linux/`.
 
 `cargo test` runs host-side tests, including all three RV32 ELFs in an
 [independent Rust interpreter](src/reference.rs) with its own Sv32 walker,
-all five RV64 ELFs in the [RV64 interpreter](src/rv64/reference.rs)
+all six RV64 ELFs in the [RV64 interpreter](src/rv64/reference.rs)
 and all eight ARM ELFs in the [ARM interpreter](src/arm/reference.rs).
 The release run with ignored tests also creates WHP partitions.
 [Differential tests](src/reference/whp.rs) compare the JIT with the
@@ -1697,6 +1769,10 @@ The supervisor tests also exercise the experimental large-page policy.
 The [Sv39 benchmark tests](src/rv64/bench.rs) run every workload in the
 interpreter and compare selected WHP executions at the TLB and shadow
 pool boundaries, on first writes and across real root changes.
+The [RV64 SBI tests](src/rv64/tests/whp/board.rs) check single-instruction
+execution against the interpreter and repeat cached boots in fresh
+partitions. They also cover rearming from a U-mode loop, high physical
+addresses, inaccessible vectors, reset outcomes and budget exhaustion.
 
 The [ARM differential tests](src/arm/program/tests.rs) cover shadow and
 TLB256 with memory-backed registers and with r0–r7 pinned. They compare

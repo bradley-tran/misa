@@ -30,34 +30,54 @@ fn instruction_bytes<'a>(ram: &'a [u8], fetch: Fetch, split: &'a mut [u8; 4]) ->
 
 impl Machine {
     pub fn new(image: &Image, backend: Backend) -> Result<Self, String> {
+        let sys = if image.supervisor {
+            System::default()
+        } else {
+            System::fixed()
+        };
+        let mut m = Self::start(image.entry, image.rvc, image.supervisor, sys, backend)?;
+        m.vm.ram()
+            .copy_from_slice(object::pod::bytes_of_slice(&image.ram));
+        if !image.supervisor {
+            m.ctx().x[2] = SP;
+        }
+        Ok(m)
+    }
+
+    pub(super) fn start(
+        entry: u64,
+        rvc: bool,
+        supervisor: bool,
+        sys: System,
+        backend: Backend,
+    ) -> Result<Self, String> {
         let mut plan = Plan::new(false, &[]);
-        if image.supervisor {
+        if supervisor {
             let v = crate::whp::vectors();
             plan = plan.with_services(Services {
-                dispatch: v.rv64_dispatch,
+                dispatch: if sys.config.sbi != 0 {
+                    v.rv64_sbi_dispatch
+                } else {
+                    v.rv64_dispatch
+                },
                 handler: v.rv64_fault,
                 refill: v.rv64_refill,
                 trap: v.rv64_trap,
                 instruction: v.rv64_system,
             });
         }
-        let mut vm = FlatVm::sv39(backend, &plan)?;
-        vm.ram()
-            .copy_from_slice(object::pod::bytes_of_slice(&image.ram));
-        vm.prepare(image.entry, BLOCK_LIMIT)?;
+        let mut vm = FlatVm::sv39(backend, &plan, sys.config.bytes as usize)?;
+        vm.prepare(entry, BLOCK_LIMIT)?;
         let mut m = Self {
             vm,
             plan,
             backend,
-            rvc: image.rvc,
+            rvc,
             translations: 0,
             returns: 0,
         };
-        if !image.supervisor {
-            m.ctx().x[2] = SP;
-            m.ctx().sys = System::fixed();
-        }
-        m.ctx().rvc = u32::from(image.rvc);
+        m.ctx().sys = sys;
+        m.ctx().rvc = u32::from(rvc);
         m.ctx().shadow_pages = 1; // PDPT at the start of the shadow pool
         Ok(m)
     }
@@ -90,7 +110,7 @@ impl Machine {
                 Ok(fetch) => fetch,
                 Err((cause, value)) => {
                     self.vm.context().left -= 1;
-                    return Ok(Some(Stop::Trap(cause, value)));
+                    return Ok(Some(Stop::Trap(cause.into(), value)));
                 }
             }
         };
@@ -100,7 +120,7 @@ impl Machine {
             bytes,
             pc,
             self.rvc,
-            sys.satp == 0,
+            (sys.satp == 0).then_some(sys.config),
             limit,
             &self.plan,
             self.backend,
@@ -125,7 +145,9 @@ impl Machine {
                 }
                 RESULT if ctx.x[17] == u64::from(RESULT_CALL) => Stop::Result(ctx.x[10]),
                 RESULT => Stop::Trap(9, 0),
-                TRAP => Stop::Trap(ctx.exec.fault_kind, ctx.fault_value),
+                SBI if ctx.sys.config.sbi != 0 => Stop::Sbi,
+                TRAP if ctx.sys.config.sbi != 0 => Stop::Trap(ctx.sys.scause, ctx.sys.stval),
+                TRAP => Stop::Trap(ctx.exec.fault_kind.into(), ctx.fault_value),
                 BUDGET => Stop::Budget,
                 _ => return Err(format!("unexpected RV64 exit {port:#x} at PC {pc:#018x}")),
             };
@@ -170,6 +192,7 @@ pub fn run(bytes: &[u8], backends: &[Backend], supervisor: bool) -> Result<(), S
             first = Some((state, ram.to_vec()));
         }
         let result = match stop {
+            Stop::Sbi => return Err("unexpected SBI request on a plain RV64 machine".into()),
             Stop::Result(value) => format!("result = {value:#018x}"),
             Stop::Trap(cause, value) => {
                 format!("trap at PC {pc:#018x}, scause={cause}, stval={value:#018x}")

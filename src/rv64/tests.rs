@@ -356,6 +356,7 @@ fn sparse_pool_reuses_tables_and_bounds_exhaustion() {
     assert_eq!(ctx.shadow_pages, 4);
 }
 
+mod board;
 mod float;
 mod supervisor;
 #[cfg(misa_host)]

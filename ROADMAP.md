@@ -3,8 +3,9 @@
 The [next milestones](#planned-milestones) bring up non-Linux guests
 on a shared RISC-V machine running inside Windows Hypervisor Platform (WHP).
 The [RV32 SBI machine](README.md#rv32-sbi-machine) runs Linux and a
-standalone supervisor. The longer-term goal is to run several BSDs
-on one RV64 platform.
+standalone supervisor. The [RV64 SBI machine](README.md#rv64-sbi-machine)
+boots the same supervisor ELF as QEMU with OpenSBI. NetBSD is the first
+operating system planned for this RV64 platform.
 
 Misa boots [RV32 Linux](README.md#boot-linux) and [ARM Linux](README.md#boot-arm-linux)
 from separate writable ext2 disks. Both support guest reboot and a
@@ -730,6 +731,44 @@ trials, 300 ARM register trials and 564 profile-guided trials.
 All eleven RV32 and ARM Linux quick comparisons passed. Both managed
 disks and all three seed images retained their original SHA-256 digests.
 
+## v0.10.0 — Bring up the RV64 SBI machine (complete)
+
+Run `cargo run --locked --release -- run-s tests/fixtures/rv64-sbi.elf --machine rv64-sbi --backend all`.
+The [diskless board](src/rv64/board.rs) starts hart 0 in Bare S-mode
+with 128 MiB of RAM at `0x80000000`. RV32 and RV64 share the host
+[SBI v2.0 services](src/sbi.rs). The [RV64 dispatcher](src/runtime.rs)
+delivers timer interrupts inside WHP, including during cached loops.
+
+The [supervisor](tests/fixtures/rv64-sbi.S) entered at `0x80200000`
+with the device tree at `0x87e00000`. It printed `Sv39 active` from the
+high half, handled one timer interrupt and printed `Timer handled`
+before shutdown. All four backends agreed on registers, CSRs, console
+bytes and all RAM. Each executed 56 blocks and skipped 99,996 idle ticks
+for a total of 100,052 ticks. The 58 WHP returns covered 50 translations
+and eight SBI calls.
+
+| Backend | Generated x64 bytes | Cache flushes | PC after shutdown call |
+| --- | ---: | ---: | --- |
+| Shadow | 4,689 | 0 | `0xffffffc000200194` |
+| TLB64, TLB256, TLB1024 | 4,945 each | 0 | `0xffffffc000200194` |
+
+Run `.\tests\rv64-sbi\check.ps1` to reproduce the
+[reference boot](README.md#check-the-same-elf-on-qemu). QEMU 10.0.13
+and OpenSBI 1.6 passed the same ELF to S-mode with the same entry and
+device tree address. Both guest messages and shutdown matched.
+Two rebuilds with Rust 1.100.1 reproduced all six RV64 ELFs byte for byte.
+
+The [WHP tests](src/rv64/tests/whp/board.rs) compared each instruction
+with the independent interpreter and repeated cached boots in fresh
+partitions. They also checked a second deadline above 32 bits and
+LR/SC through two aliases of the final physical frame.
+
+All 330 release tests including WHP, seventeen ELF examples, three
+demos, both Linux smoke suites and both cross-process checkpoint checks
+passed. The quick benchmarks verified 390 RV64 trials, 450 RV32 trials,
+300 ARM register trials and 564 profile-guided trials. Both default
+Linux quick comparisons passed.
+
 ## Planned milestones
 
 Keep the RV32 and ARM Linux workloads as regression tests.
@@ -737,6 +776,16 @@ Pair each experiment with the current implementation on the same host.
 Compare guest state, serial output, virtual time and disk contents before
 interpreting timings. Publish the costs as well as the gains, including
 results that leave the defaults unchanged.
+
+### v0.10.1 — Reach the NetBSD console and timer
+
+Boot a pinned NetBSD/riscv64 kernel on the
+[RV64 SBI machine](README.md#rv64-sbi-machine). Validate the kernel
+handoff against [QEMU virt](https://wiki.netbsd.org/ports/qemu_riscv/).
+Add the serial console and interrupt routing required by the kernel,
+then verify the NetBSD banner and a handled timer interrupt. Keep
+kernel-specific checks separate from the machine and retain the
+standalone supervisor as a regression test.
 
 ### v0.10.x — Run BSD guests on a shared RISC-V platform
 

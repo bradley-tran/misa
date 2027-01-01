@@ -13,10 +13,24 @@ const ACCESS: u64 = (abi::SUM | abi::MXR) as u64;
 const STATUS: u64 = SIE | SPIE | SPP | ACCESS | FS;
 
 pub fn trap(ctx: &mut Context) -> Effect {
+    enter(ctx, ctx.exec.fault_kind.into(), ctx.fault_value)
+}
+
+pub fn interrupt(ctx: &mut Context) -> Effect {
+    let sys = &mut ctx.sys;
+    if sys.config.sbi == 0 || sys.sie & sys.sip() == 0 || (sys.user == 0 && sys.sstatus & SIE == 0)
+    {
+        return Effect::None;
+    }
+    sys.timer_interrupts += 1;
+    enter(ctx, (1 << 63) | 5, 0)
+}
+
+fn enter(ctx: &mut Context, cause: u64, value: u64) -> Effect {
     let sys = &mut ctx.sys;
     sys.sepc = ctx.exec.key;
-    sys.scause = ctx.exec.fault_kind.into();
-    sys.stval = ctx.fault_value;
+    sys.scause = cause;
+    sys.stval = value;
     ctx.reservation = 0;
     if sys.vector_set == 0 {
         return Effect::TerminalTrap;
@@ -35,13 +49,20 @@ pub fn execute(ctx: &mut Context, word: u32) -> Result<Effect, (u32, u64)> {
     if word == 0x73 {
         return if sys.user != 0 {
             Err((8, 0))
+        } else if sys.config.sbi != 0 {
+            ctx.reservation = 0;
+            ctx.exec.key = ctx.exec.key.wrapping_add(4);
+            ctx.sbi_pending = 1;
+            Ok(Effect::None)
         } else if ctx.x[17] == u64::from(RESULT_CALL) {
             Ok(Effect::Result)
         } else {
             Err((9, 0))
         };
     }
-    if sys.user != 0 {
+    if sys.user != 0
+        && !(sys.config.sbi != 0 && word >> 20 == 0xc01 && sys.scounteren & u64::from(abi::TM) != 0)
+    {
         return Err(illegal);
     }
     if word == 0x1020_0073 {
@@ -56,7 +77,17 @@ pub fn execute(ctx: &mut Context, word: u32) -> Result<Effect, (u32, u64)> {
             Effect::None
         });
     }
-    let effect = if word & 0xfe00_7fff == 0x1200_0073 {
+    let effect = if sys.config.sbi != 0 && word == 0x1050_0073 {
+        // A locally enabled timer wakes WFI even when SIE masks delivery.
+        if sys.sie & u64::from(abi::STIE) != 0
+            && sys.deadline != u64::MAX
+            && sys.time < sys.deadline
+        {
+            sys.idle_ticks = sys.idle_ticks.wrapping_add(sys.deadline - sys.time);
+            sys.time = sys.deadline;
+        }
+        Effect::None
+    } else if word & 0xfe00_7fff == 0x1200_0073 {
         // Every rs1/rs2 combination conservatively fences the whole hart.
         Effect::All
     } else {
@@ -73,8 +104,15 @@ fn csr(ctx: &mut Context, word: u32) -> Option<Effect> {
     let rd = (word >> 7 & 31) as usize;
     let src = if op < 4 { ctx.x[rs] } else { rs as u64 };
     let number = word >> 20;
+    let sbi = sys.config.sbi != 0;
+    let mut pending = sys.sip();
+    let mut time = sys.time;
     let slot = match number {
         0x100 => &mut sys.sstatus,
+        0x104 if sbi => &mut sys.sie,
+        0x106 if sbi => &mut sys.scounteren,
+        0x144 if sbi => &mut pending,
+        0xc01 if sbi => &mut time,
         0x105 => &mut sys.stvec,
         0x140 => &mut sys.sscratch,
         0x141 => &mut sys.sepc,
@@ -106,6 +144,10 @@ fn csr(ctx: &mut Context, word: u32) -> Option<Effect> {
                 }
                 value & STATUS
             }
+            0x104 => value & u64::from(abi::STIE),
+            0x106 => value & u64::from(abi::TM),
+            0x144 => old,
+            0xc01 => return None,
             0x105 => {
                 sys.vector_set = 1;
                 value & !3

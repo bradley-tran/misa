@@ -10,16 +10,7 @@ pub mod supervisor;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 pub mod system;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Event {
-    Console,
-    TimerSet(u64),
-    TimerEnabled,
-    Budget,
-    Shutdown,
-    Reboot,
-    SystemFailure,
-}
+pub use crate::sbi::Event;
 
 const DTB_SPACE: u32 = 2 << 20;
 pub const DEFAULT_MIB: u32 = 128;

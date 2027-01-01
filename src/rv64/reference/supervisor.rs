@@ -3,10 +3,10 @@
 use super::{Reference, Stop, Trap};
 
 impl Reference {
-    pub(super) fn take_trap(&mut self, cause: u32, value: u64) -> bool {
+    pub(super) fn take_trap(&mut self, cause: u64, value: u64) -> bool {
         let s = &mut self.sys;
         s.sepc = self.pc;
-        s.scause = cause.into();
+        s.scause = cause;
         s.stval = value;
         if s.vector_set == 0 {
             return false;
@@ -21,15 +21,23 @@ impl Reference {
     pub(super) fn privileged(&mut self, w: u64) -> Result<(), Stop> {
         let illegal = Trap(2, w);
         let s = &mut self.sys;
-        if s.user == 1 {
-            return Err(illegal);
-        }
         let rd = (w >> 7 & 31) as usize;
         let op = w >> 12 & 7;
         let src = w >> 15 & 31;
         let addr = w >> 20;
+        let board = s.config.sbi == 1;
+        if s.user == 1 && !(board && addr == 0xc01 && s.scounteren & 2 != 0) {
+            return Err(illegal);
+        }
         if op == 0 {
-            if w == 0x1020_0073 {
+            if board && w == 0x1050_0073 {
+                if s.sie & 32 != 0 && s.deadline < u64::MAX {
+                    let elapsed = s.deadline.saturating_sub(s.time);
+                    s.time += elapsed;
+                    s.idle_ticks = s.idle_ticks.wrapping_add(elapsed);
+                }
+                self.pc = self.pc.wrapping_add(4);
+            } else if w == 0x1020_0073 {
                 s.user = u32::from(s.sstatus & 256 == 0);
                 let ie = (s.sstatus >> 4) & 2;
                 s.sstatus = (s.sstatus & !0x102) | 0x20 | ie;
@@ -43,6 +51,10 @@ impl Reference {
             return Ok(());
         }
         let old = match addr {
+            0x104 if board => s.sie,
+            0x106 if board => s.scounteren,
+            0x144 if board => u64::from(s.deadline != u64::MAX && s.time >= s.deadline) << 5,
+            0xc01 if board => s.time,
             0x100 => s.sstatus | 0x2_0000_0000 | (u64::from(s.sstatus >> 13 & 3 == 3) << 63),
             0x105 => s.stvec,
             0x140 => s.sscratch,
@@ -61,6 +73,10 @@ impl Reference {
         };
         if let Some(value) = write {
             match addr {
+                0x104 => s.sie = value & 32,
+                0x106 => s.scounteren = value & 2,
+                0x144 => {}
+                0xc01 => return Err(illegal),
                 0x100 => s.sstatus = value & 0xc6122,
                 0x105 => {
                     s.stvec = value & !3;

@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(misa_host)]
 pub(super) mod bench;
+pub mod board;
 #[cfg(misa_host)]
 mod jit;
 #[cfg(misa_host)]
@@ -169,6 +170,7 @@ impl Image {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Stop {
     Result(u64),
-    Trap(u32, u64),
+    Trap(u64, u64),
+    Sbi,
     Budget,
 }

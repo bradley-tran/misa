@@ -116,15 +116,7 @@ impl Machine {
         };
         let mut split = [0; 4];
         let bytes = instruction_bytes(self.vm.ram(), fetch, &mut split);
-        let code = jit::block(
-            bytes,
-            pc,
-            self.rvc,
-            (sys.satp == 0).then_some(sys.config),
-            limit,
-            &self.plan,
-            self.backend,
-        );
+        let code = jit::block(bytes, pc, self.rvc, &sys, limit, &self.plan, self.backend);
         self.vm.install(pc, &code, 0..0)?;
         self.translations += 1;
         Ok(None)
@@ -146,6 +138,8 @@ impl Machine {
                 RESULT if ctx.x[17] == u64::from(RESULT_CALL) => Stop::Result(ctx.x[10]),
                 RESULT => Stop::Trap(9, 0),
                 SBI if ctx.sys.config.sbi != 0 => Stop::Sbi,
+                MMIO if ctx.sys.config.sbi != 0 => Stop::Mmio,
+                TIMER_HANDLED if ctx.timer.enabled != 0 => Stop::TimerHandled,
                 TRAP if ctx.sys.config.sbi != 0 => Stop::Trap(ctx.sys.scause, ctx.sys.stval),
                 TRAP => Stop::Trap(ctx.exec.fault_kind.into(), ctx.fault_value),
                 BUDGET => Stop::Budget,
@@ -192,7 +186,9 @@ pub fn run(bytes: &[u8], backends: &[Backend], supervisor: bool) -> Result<(), S
             first = Some((state, ram.to_vec()));
         }
         let result = match stop {
-            Stop::Sbi => return Err("unexpected SBI request on a plain RV64 machine".into()),
+            Stop::Sbi | Stop::Mmio | Stop::TimerHandled => {
+                return Err("unexpected SBI request on a plain RV64 machine".into());
+            }
             Stop::Result(value) => format!("result = {value:#018x}"),
             Stop::Trap(cause, value) => {
                 format!("trap at PC {pc:#018x}, scause={cause}, stval={value:#018x}")

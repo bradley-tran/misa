@@ -3,7 +3,7 @@
 use crate::{
     abi::{self, RESULT_CALL},
     guest::Effect,
-    sv39::{Context, FS, MODE, PPN},
+    sv39::{self, Context, FS, MODE, PPN, SEIP, SSIP},
 };
 
 const SIE: u64 = abi::SIE as u64;
@@ -18,12 +18,21 @@ pub fn trap(ctx: &mut Context) -> Effect {
 
 pub fn interrupt(ctx: &mut Context) -> Effect {
     let sys = &mut ctx.sys;
-    if sys.config.sbi == 0 || sys.sie & sys.sip() == 0 || (sys.user == 0 && sys.sstatus & SIE == 0)
-    {
+    let ready = sys.sip() & sys.sie;
+    if sys.config.sbi == 0 || ready == 0 || (sys.user == 0 && sys.sstatus & SIE == 0) {
         return Effect::None;
     }
-    sys.timer_interrupts += 1;
-    enter(ctx, (1 << 63) | 5, 0)
+    let cause = if ready & SEIP != 0 {
+        sys.external_interrupts += 1;
+        9
+    } else if ready & SSIP != 0 {
+        sys.software_interrupts += 1;
+        1
+    } else {
+        sys.timer_interrupts += 1;
+        5
+    };
+    enter(ctx, (1 << 63) | cause, 0)
 }
 
 fn enter(ctx: &mut Context, cause: u64, value: u64) -> Effect {
@@ -34,6 +43,16 @@ fn enter(ctx: &mut Context, cause: u64, value: u64) -> Effect {
     ctx.reservation = 0;
     if sys.vector_set == 0 {
         return Effect::TerminalTrap;
+    }
+    if ctx.timer.enabled != 0 {
+        if ctx.timer.depth != 0 {
+            ctx.timer.depth += 1;
+        } else if cause == (1 << 63) | 5 {
+            ctx.timer.depth = 1;
+            ctx.timer.interrupted = sys.sepc;
+            ctx.timer.fired = sys.time;
+            ctx.timer.rearmed = 0;
+        }
     }
     let user = sys.user != 0;
     let saved = if sys.sstatus & SIE != 0 { SPIE } else { 0 };
@@ -52,8 +71,21 @@ pub fn execute(ctx: &mut Context, word: u32) -> Result<Effect, (u32, u64)> {
         } else if sys.config.sbi != 0 {
             ctx.reservation = 0;
             ctx.exec.key = ctx.exec.key.wrapping_add(4);
-            ctx.sbi_pending = 1;
-            Ok(Effect::None)
+            ctx.event = abi::SBI.into();
+            // On a single hart an RFENCE targeting ourselves must invalidate
+            // this VP's translations. The SBI adapter returns the status.
+            if ctx.x[17] == sv39::RFENCE
+                && ctx.x[16] <= 2
+                && sv39::hart_selected(ctx.x[10], ctx.x[11]) == Some(true)
+            {
+                Ok(if ctx.x[16] == 0 {
+                    Effect::Code
+                } else {
+                    Effect::All
+                })
+            } else {
+                Ok(Effect::None)
+            }
         } else if ctx.x[17] == u64::from(RESULT_CALL) {
             Ok(Effect::Result)
         } else {
@@ -71,6 +103,12 @@ pub fn execute(ctx: &mut Context, word: u32) -> Result<Effect, (u32, u64)> {
         sys.sstatus = (sys.sstatus & !(SIE | SPP)) | SPIE | restored;
         ctx.reservation = 0;
         ctx.exec.key = sys.sepc;
+        if ctx.timer.depth != 0 {
+            ctx.timer.depth -= 1;
+            if ctx.timer.depth == 0 && ctx.timer.rearmed != 0 {
+                ctx.event = abi::TIMER_HANDLED.into();
+            }
+        }
         return Ok(if sys.user != 0 {
             Effect::All
         } else {
@@ -79,7 +117,8 @@ pub fn execute(ctx: &mut Context, word: u32) -> Result<Effect, (u32, u64)> {
     }
     let effect = if sys.config.sbi != 0 && word == 0x1050_0073 {
         // A locally enabled timer wakes WFI even when SIE masks delivery.
-        if sys.sie & u64::from(abi::STIE) != 0
+        if sys.sie & sys.pending == 0
+            && sys.sie & u64::from(abi::STIE) != 0
             && sys.deadline != u64::MAX
             && sys.time < sys.deadline
         {
@@ -112,7 +151,7 @@ fn csr(ctx: &mut Context, word: u32) -> Option<Effect> {
         0x104 if sbi => &mut sys.sie,
         0x106 if sbi => &mut sys.scounteren,
         0x144 if sbi => &mut pending,
-        0xc01 if sbi => &mut time,
+        0xc00 | 0xc01 if sbi => &mut time,
         0x105 => &mut sys.stvec,
         0x140 => &mut sys.sscratch,
         0x141 => &mut sys.sepc,
@@ -144,10 +183,13 @@ fn csr(ctx: &mut Context, word: u32) -> Option<Effect> {
                 }
                 value & STATUS
             }
-            0x104 => value & u64::from(abi::STIE),
+            0x104 => value & (SSIP | SEIP | u64::from(abi::STIE)),
             0x106 => value & u64::from(abi::TM),
-            0x144 => old,
-            0xc01 => return None,
+            0x144 => {
+                sys.pending = (sys.pending & !SSIP) | (value & SSIP);
+                old
+            }
+            0xc00 | 0xc01 => return None,
             0x105 => {
                 sys.vector_set = 1;
                 value & !3

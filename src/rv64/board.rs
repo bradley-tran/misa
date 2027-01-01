@@ -8,6 +8,8 @@ use sv39::{Config, System};
 use vm_fdt::{FdtWriter, FdtWriterResult};
 
 #[cfg(misa_host)]
+mod devices;
+#[cfg(misa_host)]
 pub(super) mod runner;
 #[cfg(misa_host)]
 pub use runner::run;
@@ -34,7 +36,7 @@ impl<'a> Boot<'a> {
     pub fn supervisor(bytes: &'a [u8]) -> Result<Self, String> {
         let h = elf::rv64_header(bytes)?;
         let mut segments = Vec::new();
-        elf::load_segments(h, bytes, Some(DTB as u32), |pa, _, _, data| {
+        let entry = elf::physical_rv64(h, bytes, DTB as u32, |pa, _, _, data| {
             if pa < START {
                 return Err(format!(
                     "RV64 segment below available SBI memory at {pa:#018x}"
@@ -51,7 +53,7 @@ impl<'a> Boot<'a> {
         let mut x = [0; 32];
         x[11] = DTB;
         Ok(Self {
-            entry: h.e_entry(LittleEndian),
+            entry,
             rvc,
             sys: System {
                 config: CONFIG,
@@ -127,10 +129,67 @@ fn device_tree(rvc: bool) -> FdtWriterResult<Vec<u8>> {
     f.end_node(intc)?;
     f.end_node(hart)?;
     f.end_node(cpus)?;
+    let chosen = f.begin_node("chosen")?;
+    f.property_string("stdout-path", "/soc/serial@10000000")?;
+    f.end_node(chosen)?;
+    let soc = f.begin_node("soc")?;
+    f.property_string("compatible", "simple-bus")?;
+    f.property_u32("#address-cells", 2)?;
+    f.property_u32("#size-cells", 2)?;
+    f.property_null("ranges")?;
+    let plic = f.begin_node("plic@c000000")?;
+    f.property_string_list(
+        "compatible",
+        vec!["sifive,plic-1.0.0".into(), "riscv,plic0".into()],
+    )?;
+    f.property_array_u64("reg", &[sv39::PLIC_BASE, sv39::PLIC_BYTES])?;
+    f.property_u32("#address-cells", 0)?;
+    f.property_u32("#interrupt-cells", 1)?;
+    f.property_null("interrupt-controller")?;
+    // Context 0 belongs to firmware, context 1 to S-mode.
+    f.property_array_u32("interrupts-extended", &[1, u32::MAX, 1, 9])?;
+    f.property_u32("riscv,ndev", 95)?;
+    f.property_phandle(2)?;
+    f.end_node(plic)?;
+    let uart = f.begin_node("serial@10000000")?;
+    f.property_string("compatible", "ns16550a")?;
+    f.property_array_u64("reg", &[sv39::UART_BASE, 0x100])?;
+    f.property_u32("clock-frequency", 3_686_400)?;
+    f.property_u32("interrupt-parent", 2)?;
+    f.property_u32("interrupts", sv39::UART_IRQ)?;
+    f.end_node(uart)?;
+    f.end_node(soc)?;
     f.end_node(root)?;
     f.finish()
 }
 
 pub(super) fn call(args: &mut [u64; 8], ram: &mut [u8], console: &mut Console) -> Option<Event> {
-    sbi::call(args, CONFIG.base, ram, console, |_| {})
+    const HSM: u64 = 0x48534d;
+    let [a0, a1, _, _, _, _, fid, eid] = *args;
+    const ALREADY_AVAILABLE: u64 = -6i64 as u64;
+    let invalid = sbi::INVALID_PARAM as u64;
+    console.output.clear();
+    let (error, value) = match (eid, fid) {
+        // Legacy calls ignore a6 and preserve a1.
+        (1, _) => {
+            console.output.push(a0 as u8);
+            args[0] = 0;
+            return Some(Event::Console);
+        }
+        (0x10, 3) if matches!(a0, 1 | HSM | sv39::IPI | sv39::RFENCE) => (0, 1),
+        (HSM, 2) => (if a0 == 0 { 0 } else { invalid }, 0), // hart 0 is STARTED
+        (HSM, 0) => (if a0 == 0 { ALREADY_AVAILABLE } else { invalid }, 0),
+        (sv39::IPI, 0) | (sv39::RFENCE, 0..=2) => (
+            if sv39::hart_selected(a0, a1).is_some() {
+                0
+            } else {
+                invalid
+            },
+            0,
+        ),
+        _ => return sbi::call(args, CONFIG.base, ram, console, |_| {}),
+    };
+    args[0] = error;
+    args[1] = value;
+    None
 }

@@ -47,6 +47,18 @@ fn boot_handoff_and_tree() {
         b"memory@80000000\0",
         b"firmware@80000000\0",
         b"no-map\0",
+        b"sifive,plic-1.0.0\0",
+        b"ns16550a\0",
+        b"/soc/serial@10000000\0",
+        &[
+            1u32.to_be_bytes(),
+            u32::MAX.to_be_bytes(),
+            1u32.to_be_bytes(),
+            9u32.to_be_bytes(),
+        ]
+        .concat(),
+        &[0xc00_0000u64.to_be_bytes(), 0x40_0000u64.to_be_bytes()].concat(),
+        &[0x1000_0000u64.to_be_bytes(), 0x100u64.to_be_bytes()].concat(),
         &10_000_000u32.to_be_bytes(),
     ] {
         assert!(has(b), "{b:?}");
@@ -54,12 +66,7 @@ fn boot_handoff_and_tree() {
     for n in [128u64 << 20, 2 << 20] {
         assert!(has(&[BASE_PA.to_be_bytes(), n.to_be_bytes()].concat()));
     }
-    for b in [
-        b"bootargs\0".as_slice(),
-        b"virtio,mmio\0",
-        b"sifive,plic-1.0.0\0",
-        b"ns16550a\0",
-    ] {
+    for b in [b"bootargs\0".as_slice(), b"virtio,mmio\0"] {
         assert!(!has(b));
     }
     // Keep the tree consistent with the existing ELF instruction alignment policy.
@@ -292,4 +299,164 @@ fn reference_boot() {
         }
     }
     panic!("SBI fixture did not shut down");
+}
+
+#[test]
+fn translates_high_linked_entry_and_rejects_ambiguous_layouts() {
+    let mut elf = ELF_SBI.to_vec();
+    let set =
+        |e: &mut [u8], at: usize, value: u64| e[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    set(&mut elf, 64 + 16, HIGH_HALF);
+    set(&mut elf, 24, HIGH_HALF + 4);
+    let boot = Boot::supervisor(&elf).unwrap();
+    assert_eq!(boot.entry, START + 4);
+    let mut ram = vec![0; Config::SBI.bytes as usize];
+    boot.install(&mut ram);
+    assert_eq!(&ram[0x200000..0x200008], &elf[4096..4104]);
+    assert!(Image::load_supervisor(&elf).is_err());
+    for (slot, value) in [
+        (24, HIGH_HALF + 1),
+        (24, START),
+        (24, HIGH_HALF + 4096),
+        (64 + 24, START + 1),
+        (DATA + 16, HIGH_HALF),
+        (DATA + 24, START),
+        (DATA + 24, DTB),
+        (DATA + 24, START - 4096),
+        (DATA + 24, u64::MAX - 4095),
+        (DATA + 16, u64::MAX - 4095),
+    ] {
+        let mut bad = elf.clone();
+        set(&mut bad, slot, value);
+        if slot == DATA + 16 && value == u64::MAX - 4095 {
+            set(&mut bad, DATA + 40, 8192);
+        }
+        assert!(
+            Boot::supervisor(&bad).is_err(),
+            "offset {slot} value {value:#x}"
+        );
+    }
+}
+
+#[test]
+fn legacy_console_and_single_hart_calls() {
+    let mut console = Console::default();
+    let mut args = [0x141, 123, 2, 3, 4, 5, 6, 1];
+    assert_eq!(
+        board::call(&mut args, &mut [], &mut console),
+        Some(Event::Console)
+    );
+    assert_eq!(console.output, b"A");
+    assert_eq!(args, [0, 123, 2, 3, 4, 5, 6, 1]);
+    let mut invoke = |eid, fid, a0, a1| {
+        let mut a = [a0, a1, 0, 0, 0, 0, fid, eid];
+        assert_eq!(board::call(&mut a, &mut [], &mut console), None);
+        (a[0] as i64, a[1])
+    };
+    for id in [1, 0x48534d, sv39::IPI, sv39::RFENCE] {
+        assert_eq!(invoke(16, 3, id, 0), (0, 1));
+    }
+    assert_eq!(invoke(0x48534d, 2, 0, 0), (0, 0));
+    assert_eq!(invoke(0x48534d, 2, 1, 0), (-3, 0));
+    assert_eq!(invoke(0x48534d, 0, 0, 0), (-6, 0));
+    for (id, fid) in [
+        (sv39::IPI, 0),
+        (sv39::RFENCE, 0),
+        (sv39::RFENCE, 1),
+        (sv39::RFENCE, 2),
+    ] {
+        for (mask, base, expected) in [
+            (0, 0, 0),
+            (1, 0, 0),
+            (1, 1, -3),
+            (3, 0, -3),
+            (0, u64::MAX, 0),
+        ] {
+            assert_eq!(invoke(id, fid, mask, base), (expected, 0));
+        }
+    }
+    assert_eq!(invoke(sv39::RFENCE, 3, 1, 0), (-2, 0));
+}
+
+#[test]
+fn interrupt_priority_masking_and_nested_timer_returns() {
+    let mut ctx = sv39::Context::default();
+    ctx.sys.config = Config::SBI;
+    ctx.sys.vector_set = 1;
+    ctx.sys.sie = 0x222;
+    ctx.sys.pending = 0x202;
+    ctx.sys.deadline = 42;
+    ctx.timer.enabled = 1;
+    execute(&mut ctx, 0x10500073).unwrap();
+    assert_eq!(ctx.sys.time, 0); // pending I/O prevents a WFI time jump
+    ctx.sys.time = 45;
+    assert_eq!(interrupt(&mut ctx), Effect::None);
+    ctx.sys.sstatus = 2;
+    for (irq, clear) in [(9, 0x200), (1, 2), (5, 0)] {
+        assert_eq!(interrupt(&mut ctx), Effect::None);
+        assert_eq!(ctx.sys.scause, (1u64 << 63) | irq);
+        if clear != 0 {
+            ctx.sys.pending &= !clear;
+            execute(&mut ctx, 0x10200073).unwrap();
+        }
+    }
+    assert_eq!(ctx.timer.depth, 1);
+    ctx.timer.rearmed = 92;
+    ctx.exec.fault_kind = 3;
+    crate::rv64::supervisor::trap(&mut ctx);
+    assert_eq!(ctx.timer.depth, 2);
+    execute(&mut ctx, 0x10200073).unwrap();
+    assert_eq!(ctx.event, 0);
+    execute(&mut ctx, 0x10200073).unwrap();
+    assert_eq!(ctx.event, u32::from(TIMER_HANDLED));
+}
+
+#[test]
+fn mmio_is_data_only_and_checked_before_setting_accessed_dirty() {
+    use sv39::{Target, Transfer, translate};
+    let mut sys = Boot::supervisor(ELF_SBI).unwrap().sys;
+    let mut ram = [0u64; 512 * 3];
+    let byte = Transfer {
+        funct: 4,
+        len: 4,
+        ..Default::default()
+    };
+    let word = Transfer {
+        funct: 2,
+        len: 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        translate(&mut ram, &sys, sv39::UART_BASE, Load, byte),
+        Ok(Target::Mmio(0x10000000))
+    );
+    assert_eq!(
+        translate(&mut ram, &sys, sv39::PLIC_BASE, Load, word),
+        Ok(Target::Mmio(0x0c000000))
+    );
+    assert_eq!(
+        translate(&mut ram, &sys, sv39::UART_BASE, Load, word),
+        Err(5)
+    );
+    assert_eq!(
+        translate(&mut ram, &sys, sv39::UART_BASE, Fetch, byte),
+        Err(1)
+    );
+    assert_eq!(sv39::walk(&mut ram, &sys, sv39::PLIC_BASE, Store), Err(7));
+    sys.satp = MODE | (BASE_PA >> 12);
+    ram[0] = ((BASE_PA + 4096) >> 2) | V;
+    ram[512] = ((BASE_PA + 8192) >> 2) | V;
+    let io = (sv39::UART_BASE >> 2) | V | R;
+    ram[1024] = io;
+    assert_eq!(translate(&mut ram, &sys, 0, Store, byte), Err(15));
+    assert_eq!(translate(&mut ram, &sys, 0, Load, word), Err(5));
+    assert_eq!(ram[1024], io);
+    ram[1024] |= W;
+    assert_eq!(
+        translate(&mut ram, &sys, 7, Store, byte),
+        Ok(Target::Mmio(0x10000007))
+    );
+    assert_eq!(ram[1024], io | W | 0xc0);
+    ram[0] = (sv39::UART_BASE >> 2) | V;
+    assert_eq!(translate(&mut ram, &sys, 0, Load, byte), Err(5));
 }

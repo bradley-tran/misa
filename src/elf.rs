@@ -64,8 +64,29 @@ pub(crate) fn load_segments<'a, H: FileHeader<Endian = LE>>(
     header: &H,
     bytes: &'a [u8],
     physical_limit: Option<u32>,
-    mut install: impl FnMut(H::Word, H::Word, u32, &'a [u8]) -> Result<(), String>,
+    install: impl FnMut(H::Word, H::Word, u32, &'a [u8]) -> Result<(), String>,
 ) -> Result<(), String> {
+    segments(header, bytes, physical_limit, false, install).map(|_| ())
+}
+
+// Direct SBI boots may link the kernel at its eventual virtual address.
+// Translate the entry as well as the payload, without modifying the ELF.
+pub(crate) fn physical_rv64<'a>(
+    header: &FileHeader64<LE>,
+    bytes: &'a [u8],
+    limit: u32,
+    install: impl FnMut(u64, u64, u32, &'a [u8]) -> Result<(), String>,
+) -> Result<u64, String> {
+    segments(header, bytes, Some(limit), true, install)
+}
+
+fn segments<'a, H: FileHeader<Endian = LE>>(
+    header: &H,
+    bytes: &'a [u8],
+    physical_limit: Option<u32>,
+    physical_entry: bool,
+    mut install: impl FnMut(H::Word, H::Word, u32, &'a [u8]) -> Result<(), String>,
+) -> Result<u64, String> {
     let supervisor = physical_limit.is_some();
     let entry: u64 = header.e_entry(LE).into();
     let thumb = header.e_machine(LE) == EM_ARM && entry & 1 != 0;
@@ -73,9 +94,10 @@ pub(crate) fn load_segments<'a, H: FileHeader<Endian = LE>>(
     let rvc = header.is_type_64() && header.e_flags(LE) & EF_RISCV_RVC != 0;
     let width = if thumb || rvc { 2 } else { 4 };
     let mut ranges = BTreeMap::new();
-    let mut executable_entry = false;
+    let mut executable_entry = None;
     let mut needs_second = false;
-    let mut executable_second = false;
+    let mut executable_second = None;
+    let mut virtual_ranges = BTreeMap::new();
     for ph in header
         .program_headers(LE, bytes)
         .map_err(|e| e.to_string())?
@@ -112,9 +134,29 @@ pub(crate) fn load_segments<'a, H: FileHeader<Endian = LE>>(
         {
             return Err(format!("unsupported segment permissions at {va:#010x}"));
         }
+        let address = if physical_entry {
+            ph.p_paddr(LE)
+        } else {
+            ph.p_vaddr(LE)
+        };
+        let start = address.into();
         if let Some(limit) = physical_limit {
-            let end = va.checked_add(size).ok_or("physical segment overflow")?;
-            if ph.p_paddr(LE).into() != va || end > u64::from(limit) {
+            let end = start.checked_add(size).ok_or("physical segment overflow")?;
+            if physical_entry {
+                let last = va.checked_add(size - 1).ok_or("virtual segment overflow")?;
+                if (align > 1 && start % align != offset % align)
+                    || end > u64::from(limit)
+                    || virtual_ranges
+                        .range(..=last)
+                        .next_back()
+                        .is_some_and(|(_, &prev)| prev >= va)
+                {
+                    return Err(format!(
+                        "invalid RV64 load segment at VA {va:#x}, PA {start:#x}"
+                    ));
+                }
+                virtual_ranges.insert(va, last);
+            } else if ph.p_paddr(LE).into() != va || end > u64::from(limit) {
                 return Err(format!(
                     "expected identity-linked segment inside RAM at {va:#010x}"
                 ));
@@ -123,13 +165,13 @@ pub(crate) fn load_segments<'a, H: FileHeader<Endian = LE>>(
             if ranges
                 .range(..end)
                 .next_back()
-                .is_some_and(|(_, &limit)| limit > va)
+                .is_some_and(|(_, &limit)| limit > start)
             {
-                return Err(format!("overlapping physical segment at {va:#010x}"));
+                return Err(format!("overlapping physical segment at {start:#010x}"));
             }
-            ranges.insert(va, end);
+            ranges.insert(start, end);
         }
-        install(ph.p_vaddr(LE), ph.p_memsz(LE), flags, data)?;
+        install(address, ph.p_memsz(LE), flags, data)?;
         if flags & PF_X != 0 {
             let contains = |addr: u64| {
                 addr.checked_sub(va)
@@ -137,18 +179,23 @@ pub(crate) fn load_segments<'a, H: FileHeader<Endian = LE>>(
                     .is_some_and(|end| end <= data.len() as u64)
             };
             if contains(pc) {
-                executable_entry = true;
+                executable_entry = Some(start + (pc - va));
                 needs_second = rvc && data[(pc - va) as usize] & 3 == 3;
             }
             // The second halfword can live in a different executable segment,
             // even one that precedes the entry segment in the header table.
-            executable_second |= rvc && contains(pc.wrapping_add(2));
+            let next = pc.wrapping_add(2);
+            if rvc && contains(next) {
+                executable_second = Some(start + (next - va));
+            }
         }
     }
-    if !executable_entry || (needs_second && !executable_second) || pc & (width - 1) != 0 {
-        return Err(format!("invalid executable entry point {:#010x}", entry));
-    }
-    Ok(())
+    executable_entry
+        .filter(|&start| {
+            (pc | start) & (width - 1) == 0
+                && (!needs_second || executable_second == Some(start.wrapping_add(2)))
+        })
+        .ok_or_else(|| format!("invalid executable entry point {entry:#010x}"))
 }
 
 fn rv32_header(bytes: &[u8]) -> Result<&FileHeader32<LE>, String> {

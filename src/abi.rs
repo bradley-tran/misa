@@ -326,6 +326,7 @@ pub const BUDGET: u8 = 0xe4;
 pub const RESULT: u8 = 0xe5;
 pub const SBI: u8 = 0xe6;
 pub const TIMER_ENABLED: u8 = 0xe7;
+pub const TIMER_HANDLED: u8 = 0xeb;
 pub const MMIO: u8 = 0xe8;
 pub const ARM_EVENT: u8 = 0xe9;
 // Resume the interrupted helper after OUT, preserving every live register.

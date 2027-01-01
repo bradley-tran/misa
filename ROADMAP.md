@@ -4,8 +4,8 @@ The [next milestones](#planned-milestones) bring up non-Linux guests
 on a shared RISC-V machine running inside Windows Hypervisor Platform (WHP).
 The [RV32 SBI machine](README.md#rv32-sbi-machine) runs Linux and a
 standalone supervisor. The [RV64 SBI machine](README.md#rv64-sbi-machine)
-boots the same supervisor ELF as QEMU with OpenSBI. NetBSD is the first
-operating system planned for this RV64 platform.
+boots [NetBSD 11.1](README.md#boot-netbsd) through its first timer interrupt
+and runs a standalone supervisor. Both ELFs also boot on QEMU with OpenSBI.
 
 Misa boots [RV32 Linux](README.md#boot-linux) and [ARM Linux](README.md#boot-arm-linux)
 from separate writable ext2 disks. Both support guest reboot and a
@@ -769,6 +769,41 @@ passed. The quick benchmarks verified 390 RV64 trials, 450 RV32 trials,
 300 ARM register trials and 564 profile-guided trials. Both default
 Linux quick comparisons passed.
 
+## v0.10.1 — Reach the NetBSD console and timer (complete)
+
+Run `.\netbsd\smoke.ps1` to [boot NetBSD 11.1](README.md#boot-netbsd).
+The [release check](netbsd/smoke.ps1) verified the stock GENERIC64 ELF on
+QEMU 10.0.13 with OpenSBI 1.6 and twice per Misa backend. Hart 0 entered
+Bare S-mode at `0x80200000` with the device tree at `0x87e00000`.
+The [loader](src/elf.rs) resolved the virtual entry `0xffffffc000000000`
+through the executable segment. The kernel built its own Sv39 mappings,
+printed its banner and attached `com0` as the console on PLIC IRQ 10.
+
+All eight Misa boots completed 24,502,093 blocks with no idle skips.
+The first timer interrupt arrived at tick 24,501,704. At tick 24,501,750
+the handler scheduled tick 24,601,704 through SBI TIME. Its return
+address `0xffffffc00000e312` was inside `riscv_timer_intr`. The matching
+`SRET` resumed at the interrupted PC `0xffffffc000290582`.
+The QEMU trace showed the same handler calling `hardclock`.
+
+| Backend | Translations | Generated x64 bytes | Cache flushes | WHP returns |
+| --- | ---: | ---: | ---: | ---: |
+| Shadow | 448,015 | 139,936,513 | 133 | 461,663 |
+| TLB64, TLB256, TLB1024 | 452,066 each | 188,753,177 each | 180 each | 465,714 each |
+
+All four backends agreed on registers, CSRs, device state, serial bytes,
+virtual time and 128 MiB of RAM. The [serial device](src/rv64/board/devices.rs)
+transmitted 3,228 bytes across 9,533 UART accesses. Each run also made
+98 PLIC accesses. The standalone SBI supervisor retained both messages,
+56 blocks and 58 WHP returns per backend and shut down on QEMU.
+
+All 340 release tests including WHP, seventeen ELF examples, three demos,
+both Linux smoke suites and both cross-process checkpoint checks passed.
+The quick benchmarks verified 390 RV64 trials, 450 RV32 trials, 300 ARM
+register trials and 564 profile-guided trials. Both default Linux quick
+comparisons passed. The managed disks and three seed images retained
+their SHA-256 digests.
+
 ## Planned milestones
 
 Keep the RV32 and ARM Linux workloads as regression tests.
@@ -776,16 +811,6 @@ Pair each experiment with the current implementation on the same host.
 Compare guest state, serial output, virtual time and disk contents before
 interpreting timings. Publish the costs as well as the gains, including
 results that leave the defaults unchanged.
-
-### v0.10.1 — Reach the NetBSD console and timer
-
-Boot a pinned NetBSD/riscv64 kernel on the
-[RV64 SBI machine](README.md#rv64-sbi-machine). Validate the kernel
-handoff against [QEMU virt](https://wiki.netbsd.org/ports/qemu_riscv/).
-Add the serial console and interrupt routing required by the kernel,
-then verify the NetBSD banner and a handled timer interrupt. Keep
-kernel-specific checks separate from the machine and retain the
-standalone supervisor as a regression test.
 
 ### v0.10.x — Run BSD guests on a shared RISC-V platform
 

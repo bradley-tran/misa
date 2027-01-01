@@ -26,6 +26,8 @@ mod demo;
 mod execution;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod machine;
+#[cfg(misa_host)]
+mod plic;
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod whp;
 
@@ -34,10 +36,11 @@ fn run() -> Result<(), String> {
     const USAGE: &str =
         "Usage: misa [all|sum|protect|remap] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa run <program.elf> [--backend shadow|tlb64|tlb256|tlb1024|all]
-       misa run-s <program.elf> [--machine rv32-sbi|rv64-sbi] [--backend shadow|tlb64|tlb256|tlb1024|all]
+       misa run-s <program.elf> [--machine rv32-sbi|rv64-sbi] [--stop-after-timer] [--backend shadow|tlb64|tlb256|tlb1024|all]
            RV64GC ELF64 (LP64, LP64F or LP64D) supports both commands on all four backends
            ARM ELF supports shadow, tlb256 or all for both commands
            SBI machines require a supervisor ELF of the matching RISC-V width
+           --stop-after-timer requires rv64-sbi and stops on return from a serviced timer interrupt
        misa linux <Image> [--shell|--timer|--smoke] [--ram-only] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa linux <Image> --bench [--quick] [--compare-cache]
        misa linux <Image> --arch arm [--shell|--timer|--smoke] [--ram-only] [--ram 128] [--backend shadow|tlb256|all]
@@ -99,6 +102,7 @@ enum ElfMode {
     Supervisor,
     Rv32Sbi,
     Rv64Sbi,
+    Rv64Timer,
 }
 
 fn supervisor_options<'a>(
@@ -107,6 +111,7 @@ fn supervisor_options<'a>(
     let mut path = None;
     let mut selection = None;
     let mut mode = ElfMode::Supervisor;
+    let mut timer = false;
     while !args.is_empty() {
         match args {
             ["--machine", "rv32-sbi", rest @ ..] if mode == ElfMode::Supervisor => {
@@ -115,6 +120,10 @@ fn supervisor_options<'a>(
             }
             ["--machine", "rv64-sbi", rest @ ..] if mode == ElfMode::Supervisor => {
                 mode = ElfMode::Rv64Sbi;
+                args = rest;
+            }
+            ["--stop-after-timer", rest @ ..] if !timer => {
+                timer = true;
                 args = rest;
             }
             ["--backend", name, rest @ ..] if selection.is_none() => {
@@ -127,6 +136,12 @@ fn supervisor_options<'a>(
             }
             _ => return Err(format!("invalid or repeated run-s argument: {}", args[0])),
         }
+    }
+    if timer {
+        if mode != ElfMode::Rv64Sbi {
+            return Err("--stop-after-timer requires --machine rv64-sbi".into());
+        }
+        mode = ElfMode::Rv64Timer;
     }
     Ok((
         path.ok_or("run-s requires a supervisor ELF")?,
@@ -151,13 +166,14 @@ fn backends(name: &str) -> Result<&'static [abi::Backend], String> {
 fn run_elf(path: &str, backends: &[abi::Backend], mode: ElfMode) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let arch = elf::architecture(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    if mode == ElfMode::Rv64Sbi {
+    if matches!(mode, ElfMode::Rv64Sbi | ElfMode::Rv64Timer) {
         if arch != elf::Arch::Rv64 {
             return Err(format!(
                 "{path}: --machine rv64-sbi requires an RV64 supervisor ELF"
             ));
         }
-        return rv64::board::run(&bytes, backends).map_err(|e| format!("{path}: {e}"));
+        return rv64::board::run(&bytes, backends, mode == ElfMode::Rv64Timer)
+            .map_err(|e| format!("{path}: {e}"));
     }
     if mode == ElfMode::Rv32Sbi {
         if arch != elf::Arch::Rv32 {
@@ -270,8 +286,21 @@ mod tests {
                 ("x", ElfMode::Rv64Sbi, &abi::Backend::ALL[..])
             );
         }
+        assert_eq!(
+            supervisor_options(&["--stop-after-timer", "x", "--machine", "rv64-sbi"]).unwrap(),
+            ("x", ElfMode::Rv64Timer, &[abi::Backend::Shadow][..])
+        );
         for args in [
             &["x", "--machine"][..],
+            &["x", "--stop-after-timer"],
+            &["x", "--machine", "rv32-sbi", "--stop-after-timer"],
+            &[
+                "x",
+                "--machine",
+                "rv64-sbi",
+                "--stop-after-timer",
+                "--stop-after-timer",
+            ],
             &["x", "--machine", "arm"],
             &["x", "--machine", "rv32-sbi", "--machine", "rv32-sbi"],
             &["x", "--machine", "rv64-sbi", "--machine", "rv32-sbi"],

@@ -99,12 +99,13 @@ impl Reference {
                     } else if dest == 0 {
                         return Err(illegal);
                     } else {
-                        Some(extend(self.read(addr, width, 2)?, width as u32 * 8))
+                        let at = self.resolve(addr, width, 2, true)?;
+                        Some(extend(self.read_at(at, width), width as u32 * 8))
                     }
                 } else {
                     let index = if quadrant == 0 { q } else { s };
                     let src = if fp { self.f[index] } else { self.x[index] };
-                    let at = self.physical(addr, width, 4)?;
+                    let at = self.resolve(addr, width, 4, !fp)?;
                     object::pod::bytes_of_slice_mut(&mut self.ram)[at..at + width]
                         .copy_from_slice(&src.to_le_bytes()[..width]);
                     self.reservation = None;

@@ -31,7 +31,7 @@ impl Reference {
         }
         if op == 0 {
             if board && w == 0x1050_0073 {
-                if s.sie & 32 != 0 && s.deadline < u64::MAX {
+                if s.sie & s.pending == 0 && s.sie & 32 != 0 && s.deadline < u64::MAX {
                     let elapsed = s.deadline.saturating_sub(s.time);
                     s.time += elapsed;
                     s.idle_ticks = s.idle_ticks.wrapping_add(elapsed);
@@ -53,8 +53,10 @@ impl Reference {
         let old = match addr {
             0x104 if board => s.sie,
             0x106 if board => s.scounteren,
-            0x144 if board => u64::from(s.deadline != u64::MAX && s.time >= s.deadline) << 5,
-            0xc01 if board => s.time,
+            0x144 if board => {
+                s.pending | u64::from(s.deadline != u64::MAX && s.time >= s.deadline) << 5
+            }
+            0xc00 | 0xc01 if board => s.time,
             0x100 => s.sstatus | 0x2_0000_0000 | (u64::from(s.sstatus >> 13 & 3 == 3) << 63),
             0x105 => s.stvec,
             0x140 => s.sscratch,
@@ -73,10 +75,10 @@ impl Reference {
         };
         if let Some(value) = write {
             match addr {
-                0x104 => s.sie = value & 32,
+                0x104 => s.sie = value & 0x222,
                 0x106 => s.scounteren = value & 2,
-                0x144 => {}
-                0xc01 => return Err(illegal),
+                0x144 => s.pending = (s.pending & !2) | (value & 2),
+                0xc00 | 0xc01 => return Err(illegal),
                 0x100 => s.sstatus = value & 0xc6122,
                 0x105 => {
                     s.stvec = value & !3;

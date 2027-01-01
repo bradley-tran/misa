@@ -13,6 +13,22 @@ pub const SP: u64 = 0x003f_ffff_f000;
 pub const MODE: u64 = 8 << 60;
 pub const PPN: u64 = (1 << 44) - 1;
 pub const FS: u64 = 3 << 13;
+pub const UART_BASE: u64 = 0x1000_0000;
+pub const UART_IRQ: u32 = 10;
+pub const PLIC_BASE: u64 = 0x0c00_0000;
+pub const PLIC_BYTES: u64 = 0x400000;
+pub const SSIP: u64 = 1 << 1;
+pub const SEIP: u64 = 1 << 9;
+pub const RFENCE: u64 = 0x52464e43;
+pub const IPI: u64 = 0x735049;
+
+pub fn hart_selected(mask: u64, base: u64) -> Option<bool> {
+    match (mask, base) {
+        (_, u64::MAX) | (1, 0) => Some(true),
+        (0, _) => Some(false),
+        _ => None,
+    }
+}
 
 // The partition backs just the RAM window. All offsets returned by the
 // walker are relative to its start, including reservation and fetch tags.
@@ -62,16 +78,21 @@ pub struct System {
     pub deadline: u64,
     pub idle_ticks: u64,
     pub timer_interrupts: u64,
+    pub external_interrupts: u64,
+    pub software_interrupts: u64,
+    // Only software and external requests. STIP is derived from time.
+    pub pending: u64,
 }
 
 impl System {
     #[cfg(any(not(misa_host), test))]
     pub fn sip(&self) -> u64 {
-        if self.deadline != u64::MAX && self.time >= self.deadline {
-            STIE.into()
-        } else {
-            0
-        }
+        self.pending
+            | if self.deadline != u64::MAX && self.time >= self.deadline {
+                u64::from(STIE)
+            } else {
+                0
+            }
     }
 
     // The freestanding runner always uses the loader's root at PA zero.
@@ -121,11 +142,60 @@ pub struct Context {
     // Only the RV64 benchmark opts into 2 MiB shadow leaves.
     pub large_pages: u32,
     pub paging: PagingStats,
-    pub sbi_pending: u32,
+    pub event: u32,
     pub sv39_fetch: u32,
+    pub transfer: Transfer,
+    pub mmio_pa: u32,
+    pub timer: TimerCheck,
 }
 
 const _: () = assert!(size_of::<Context>() <= PAGE);
+
+// Only the requested timer observation needs to track trap nesting. The
+// kernel can change stvec, sepc and scause before it returns.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct TimerCheck {
+    pub enabled: u32,
+    pub depth: u32,
+    pub interrupted: u64,
+    pub fired: u64,
+    pub caller: u64,
+    pub rearmed: u64,
+    pub at: u64,
+}
+
+// A JIT memory operation's original register, funct3 and length survive
+// either a TLB miss or a redirected x64 page fault. FP accesses use len=0.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Transfer {
+    pub reg: u8,
+    pub funct: u8,
+    pub len: u8,
+    pub store: u8,
+}
+
+impl Transfer {
+    pub fn accepts(self, pa: u64) -> bool {
+        self.len != 0
+            && match self.funct & 3 {
+                0 => pa.wrapping_sub(UART_BASE) < 8,
+                2 => pa.wrapping_sub(PLIC_BASE) < PLIC_BYTES,
+                _ => false,
+            }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Target {
+    Ram(Mapping),
+    #[cfg_attr(
+        misa_host,
+        allow(dead_code, reason = "consumed by the partition runtime")
+    )]
+    Mmio(u32),
+}
 
 pub fn canonical(va: u64) -> bool {
     va.wrapping_add(WINDOW / 2) < WINDOW
@@ -149,9 +219,22 @@ pub struct Mapping {
     pub leaf_shift: u8, // zero for Bare
 }
 
-// Return scause. A malformed PTE faults on the guest VA, an out-of-RAM
-// table or data access raises an access fault. Never narrow a physical PPN.
+// Fetches, page-table reads and atomic operations require ordinary RAM.
+// Only JIT data refills can pass a nonempty transfer to translate().
 pub fn walk(ram: &mut [u64], sys: &System, va: u64, access: Access) -> Result<Mapping, u32> {
+    match translate(ram, sys, va, access, Transfer::default())? {
+        Target::Ram(m) => Ok(m),
+        Target::Mmio(_) => Err(5), // disabled by the empty transfer
+    }
+}
+
+pub fn translate(
+    ram: &mut [u64],
+    sys: &System,
+    va: u64,
+    access: Access,
+    transfer: Transfer,
+) -> Result<Target, u32> {
     let (permission, fault, denied) = match access {
         Access::Fetch => (X, 1u32, 12u32),
         Access::Load if sys.sstatus & u64::from(MXR) != 0 => (R | X, 5, 13),
@@ -165,12 +248,18 @@ pub fn walk(ram: &mut [u64], sys: &System, va: u64, access: Access) -> Result<Ma
         let at = pa.wrapping_sub(sys.config.base);
         (at < bytes).then_some(at as usize).ok_or(fault)
     };
+    let target = |pa: u64, writable, leaf_shift| {
+        if sys.config.sbi != 0 && !matches!(access, Access::Fetch) && transfer.accepts(pa) {
+            return Ok(Target::Mmio(pa as u32));
+        }
+        Ok(Target::Ram(Mapping {
+            pa: offset(pa)?,
+            writable,
+            leaf_shift,
+        }))
+    };
     if sys.satp == 0 {
-        return Ok(Mapping {
-            pa: offset(va)?,
-            writable: true,
-            leaf_shift: 0,
-        });
+        return target(va, true, 0);
     }
     if !canonical(va) {
         return Err(denied);
@@ -199,13 +288,10 @@ pub fn walk(ram: &mut [u64], sys: &System, va: u64, access: Access) -> Result<Ma
         if !allowed || bits & permission == 0 || table & mask != 0 {
             return Err(denied);
         }
-        let pa = offset(table | (va & mask))?;
-        *pte |= A | if permission == W { D } else { 0 };
-        return Ok(Mapping {
-            pa,
-            writable: *pte & (W | D) == W | D,
-            leaf_shift: shift,
-        });
+        let updated = bits | A | if permission == W { D } else { 0 };
+        let hit = target(table | (va & mask), updated & (W | D) == W | D, shift)?;
+        *pte = updated;
+        return Ok(hit);
     }
     Err(denied)
 }

@@ -87,6 +87,9 @@ extern "C" fn rv64_poll() {
 #[unsafe(no_mangle)]
 extern "C" fn rv64_trap() {
     let (ctx, _) = unsafe { memory() };
+    if ctx.event == u32::from(MMIO) {
+        return; // dispatcher exits after the fault frame has unwound
+    }
     let effect = supervisor::trap(ctx);
     apply(ctx, effect);
 }
@@ -138,8 +141,13 @@ fn resolve(ctx: &mut Context, va: u64, store: bool, shadow: bool) -> Option<Mapp
         core::slice::from_raw_parts_mut((HIGH + RAM) as *mut u64, ctx.sys.config.bytes as usize / 8)
     };
     let access = if store { Access::Store } else { Access::Load };
-    match sv39::walk(ram, &ctx.sys, va, access) {
-        Ok(hit) => {
+    match sv39::translate(ram, &ctx.sys, va, access, ctx.transfer) {
+        Ok(sv39::Target::Mmio(pa)) => {
+            ctx.mmio_pa = pa;
+            ctx.event = MMIO.into();
+            None
+        }
+        Ok(sv39::Target::Ram(hit)) => {
             ctx.exec.refills += 1;
             Some(hit)
         }

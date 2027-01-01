@@ -18,9 +18,10 @@ can manage page tables, run user code and handle exceptions.
 A [standalone RV32 supervisor](#rv32-sbi-machine)
 can also use the same SBI machine as Linux, including its console,
 virtual timer and reset services.
-The [RV64 SBI machine](#rv64-sbi-machine) runs a standalone supervisor
-that also boots on QEMU with OpenSBI. It switches to a high Sv39 address,
-writes to the debug console and handles a timer interrupt before shutdown.
+The [RV64 SBI machine](#rv64-sbi-machine) boots [NetBSD/riscv64](#boot-netbsd)
+through its first timer interrupt. It also runs a standalone supervisor
+that switches to a high Sv39 address, writes to the debug console and
+handles a timer interrupt before shutdown. Both ELFs boot on QEMU with OpenSBI.
 
 Misa translates guest instructions to x64 and executes the generated code
 alongside a Rust runtime at Ring 0 **inside a WHP partition**. It explores
@@ -89,6 +90,40 @@ See the [roadmap](ROADMAP.md) for completed milestones and the
 Use x64 Windows with Windows Hypervisor Platform enabled, an active hypervisor,
 the Rust `x86_64-pc-windows-msvc` toolchain and MSVC build tools. Cargo builds
 and embeds the runtime using `rustc` and the toolchain's `rust-lld`.
+
+## Boot NetBSD
+
+Run the diskless console and timer check from the repository root.
+
+```powershell
+.\netbsd\smoke.ps1
+```
+
+The [smoke script](netbsd/smoke.ps1) downloads the stock
+[NetBSD 11.1 GENERIC64 kernel](https://cdn.netbsd.org/pub/NetBSD/NetBSD-11.1/riscv-riscv64/binary/kernel/),
+checks the pinned [archive SHA-512](https://cdn.netbsd.org/pub/NetBSD/NetBSD-11.1/riscv-riscv64/binary/kernel/SHA512)
+and verifies the decompressed ELF's SHA-256. The reference boot uses
+the [same Docker Buildx setup](#check-the-same-elf-on-qemu) as the standalone
+supervisor. QEMU runs one hart with 128 MiB, OpenSBI and `sstc=false`.
+The script checks the boot registers, console and execution trace through
+`riscv_timer_intr` and `hardclock`. A ten-second timeout ends the diskless
+reference boot, which otherwise waits for a root device.
+
+Misa boots the same ELF twice per backend. Look for `NetBSD 11.1 (GENERIC64)`,
+`com0: console`, `com0: interrupting on plic0 irq 10` and `Timer handled`.
+The script verifies that the timer was rearmed from the [kernel handler](https://github.com/NetBSD/src/blob/netbsd-11/sys/arch/riscv/riscv/clock_machdep.c)
+and execution returned to the interrupted PC. Find both rounds of serial
+logs and CPU/device status alongside `qemu.log` in a timestamped directory
+under `target/misa-netbsd/smoke/`. QEMU has its own clock and device tree.
+
+Once the kernel is available, run Misa alone without Docker or a network connection.
+
+```powershell
+cargo run --locked --release -- run-s target/misa-netbsd/netbsd-GENERIC64 --machine rv64-sbi --stop-after-timer --backend all
+```
+
+This check ends before userspace. The [RV64 board](#rv64-sbi-machine)
+has no disk or interactive serial input.
 
 ## Boot Linux
 
@@ -1271,31 +1306,46 @@ supervisor contract as follows.
 
 - RAM spans `0x80000000..0x88000000` (end exclusive). The loader reserves
   the first 2 MiB for firmware and the final 2 MiB for the device tree.
-  Identity-linked ELF segments, including BSS, must fit in
-  `0x80200000..0x87e00000`. The example starts at `0x80200000`.
-- Hart 0 starts at the ELF entry in Bare S-mode with interrupts disabled,
-  `a0 = 0`, `a1 = 0x87e00000` and all other integer registers zero.
-  The generated tree describes the hart, its interrupt controller, ISA,
-  Sv39, RAM, firmware reservation and 10 MHz timebase. Misa provides the
-  SBI services directly. There is no M-mode firmware, UART, PLIC or disk.
-- S-mode `ECALL` invokes [SBI v2.0](src/sbi.rs) BASE, TIME, DBCN or SRST.
-  Unsupported calls, including the private result call, return −2 in
-  `a0`. U-mode calls still trap. DBCN checks the entire physical buffer
-  before transferring up to 4,096 bytes per call. This command supplies
-  no console input.
+  The [ELF loader](src/elf.rs) copies each `PT_LOAD` to `p_paddr`.
+  The physical segments, including BSS, must fit in `0x80200000..0x87e00000`.
+  Virtual ranges must be disjoint, as must physical ranges. The loader
+  translates `e_entry` through its executable segment. For NetBSD this
+  converts `0xffffffc000000000` to `0x80200000`.
+- Hart 0 starts at the physical entry in Bare S-mode with interrupts
+  disabled, `a0 = 0`, `a1 = 0x87e00000` and other integer registers zero.
+  The tree describes the hart, local interrupt controller, ISA, Sv39,
+  RAM, firmware reservation, 10 MHz timebase, PLIC and serial console.
+- Misa supplies [SBI v2.0](src/sbi.rs) BASE, TIME, DBCN and SRST directly.
+  DBCN checks the entire physical buffer and transfers up to 4,096 bytes.
+  Legacy putchar preserves `a1`. HSM reports hart 0 as started. A self-IPI
+  sets SSIP. RFENCE supports instruction fences and both supervisor address
+  fence forms, conservatively invalidating the whole hart when selected.
+  Unsupported calls return −2 in `a0`. U-mode calls trap.
+- The [NS16550A](src/rv64/board/devices.rs) uses byte registers at
+  `0x10000000..0x10000008`. Output completes immediately. A transmit-empty
+  interrupt routes through [PLIC](src/plic.rs) source 10 to supervisor
+  context 1. The PLIC accepts aligned word accesses at `0x0c000000..0x0c400000`.
+  Only source 10 is wired. Bare and Sv39 integer transfers to devices
+  bypass data caches. Fetches, page tables, FP accesses and atomics require RAM.
 - TIME accepts an absolute 64-bit deadline in `a0`. All ones disarms it.
   The clock starts at zero and advances one tick per block, including
   failed fetches. Translation requests and host service time add no ticks.
-  `scounteren.TM` permits U-mode reads of `time`. With `sie.STIE` set,
-  `WFI` skips ahead to a future armed deadline even if `sstatus.SIE` is
-  clear. The [dispatcher](src/runtime.rs) checks delivery between blocks
-  inside WHP. A supervisor timer interrupt sets `scause` to
-  `0x8000000000000005`.
-- The command succeeds on the first normal shutdown or reboot request.
-  A failure reset, unhandled trap or exhaustion of the 100,000-block
-  budget fails the command. Shadow is the default. `--backend all`
-  compares the reset, console bytes, CPU state, virtual time, idle ticks,
-  timer interrupts, non-identity Sv39 fetch flag and all 128 MiB of RAM.
+  S-mode `rdcycle` reads this virtual clock. `scounteren.TM` permits U-mode
+  reads of `time`. With `sie.STIE` set, `WFI` skips ahead to an armed
+  deadline unless another enabled interrupt is pending. Global masking
+  prevents delivery but allows wakeup.
+- The [dispatcher](src/runtime.rs) checks interrupt delivery between
+  blocks inside WHP. External, software and timer interrupts have priority
+  in that order. A timer interrupt sets `scause` to `0x8000000000000005`.
+- By default, normal shutdown or reboot succeeds within 100,000 blocks.
+  `--stop-after-timer` instead permits 100 million blocks and 16 MiB of
+  console output. The timer handler must set a future deadline or disarm
+  the timer via SBI TIME and execute its matching `SRET`. Early reset,
+  unhandled trap or budget exhaustion fails the check. Timer runs save
+  `serial.log` and `status.txt` under `target/misa-rv64-sbi/<backend>/`.
+- Shadow is the default. `--backend all` compares the stop reason, console
+  bytes, registers, CSRs, device state, virtual time, interrupt counts,
+  timer evidence, non-identity Sv39 fetch flag and all 128 MiB of RAM.
 
 #### Check the same ELF on QEMU
 
@@ -1698,7 +1748,7 @@ so these fences only clear data mappings. With shadow paging a two-level
 bitmap tracks which of the 2,048 leaf tables received mappings. A global
 fence clears each marked 4 KiB table once and always reloads CR3, even when
 the bitmap is empty. Software backends clear their active TLB entries.
-Demos and external programs have a 100,000-block limit. Each failed fetch
+Demos and external programs default to a 100,000-block limit. Each failed fetch
 also consumes one block, bounding faults in the handler itself. Benchmarks
 derive a checked block budget from their loop counts.
 
@@ -1773,6 +1823,10 @@ The [RV64 SBI tests](src/rv64/tests/whp/board.rs) check single-instruction
 execution against the interpreter and repeat cached boots in fresh
 partitions. They also cover rearming from a U-mode loop, high physical
 addresses, inaccessible vectors, reset outcomes and budget exhaustion.
+Device tests exercise signed and unsigned UART loads, compressed PLIC
+transfers, RAM-to-MMIO remapping, self-IPIs, interrupt priority and
+timer stops with missing service or return. The [NetBSD check](#boot-netbsd)
+runs separately from Cargo tests.
 
 The [ARM differential tests](src/arm/program/tests.rs) cover shadow and
 TLB256 with memory-backed registers and with r0–r7 pinned. They compare

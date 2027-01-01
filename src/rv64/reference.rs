@@ -17,6 +17,7 @@ pub(super) struct Reference {
     pub pc: u64,
     pub ram: Vec<u64>,
     pub word: Option<u32>,
+    pub mmio: Option<(u64, usize, bool)>,
     pub reservation: Option<(usize, usize)>, // byte address and size
 }
 
@@ -55,6 +56,7 @@ impl Reference {
             pc: boot.entry,
             ram,
             word: None,
+            mmio: None,
             reservation: None,
         }
     }
@@ -77,11 +79,24 @@ impl Reference {
             pc: image.entry,
             ram: image.ram.clone(),
             word: None,
+            mmio: None,
             reservation: None,
         }
     }
 
     fn physical(&mut self, va: u64, width: usize, permission: u64) -> Result<usize, Stop> {
+        self.resolve(va, width, permission, false)
+    }
+
+    // Report the bus transaction before committing its register or PC.
+    // The test supplies the device response separately from the JIT.
+    fn resolve(
+        &mut self,
+        va: u64,
+        width: usize,
+        permission: u64,
+        devices: bool,
+    ) -> Result<usize, Stop> {
         let kind = match permission {
             8 => 0,
             2 => 4,
@@ -95,12 +110,24 @@ impl Reference {
         let fault = Trap(kind + 1, va);
         let capacity = self.ram.len() as u64 * 8;
         let base = self.sys.config.base;
-        if self.sys.satp >> 60 == 0 {
-            return if (base..base + capacity).contains(&va) {
-                Ok((va - base) as usize)
+        let mut target = |pa| {
+            if (base..base + capacity).contains(&pa) {
+                Ok((pa - base) as usize)
+            } else if devices
+                && self.sys.config.sbi == 1
+                && matches!(
+                    (pa, width),
+                    (0x1000_0000..=0x1000_0007, 1) | (0xc00_0000..=0xc3f_ffff, 4)
+                )
+            {
+                self.mmio = Some((pa, width, permission == 4));
+                Err(Stop::Mmio)
             } else {
                 Err(fault)
-            };
+            }
+        };
+        if self.sys.satp >> 60 == 0 {
+            return target(va);
         }
         if (1 << 38..0xffff_ffc0_0000_0000).contains(&va) {
             return Err(denied);
@@ -135,11 +162,11 @@ impl Reference {
                     return Err(denied);
                 }
                 let pa = ppn * 4096 + va % span;
-                if !(base..base + capacity).contains(&pa) {
-                    return Err(fault);
+                let result = target(pa);
+                if result != Err(fault) {
+                    *pte |= if permission == 4 { 0xc0 } else { 0x40 };
                 }
-                *pte |= if permission == 4 { 0xc0 } else { 0x40 };
-                return Ok((pa - base) as usize);
+                return result;
             }
         }
         Err(denied)
@@ -195,14 +222,22 @@ impl Reference {
         // Deliver pending interrupts before charging the handler's first step.
         if self.sys.config.sbi != 0 {
             let s = &self.sys;
-            if s.deadline != u64::MAX
-                && s.time >= s.deadline
-                && s.sie & 32 != 0
+            let mut pending = s.pending;
+            if s.deadline != u64::MAX && s.time >= s.deadline {
+                pending |= 32;
+            }
+            if let Some(irq) = [9, 1, 5]
+                .into_iter()
+                .find(|&n| pending & s.sie & (1 << n) != 0)
                 && (s.user != 0 || s.sstatus & 2 != 0)
             {
                 self.reservation = None;
-                self.sys.timer_interrupts += 1;
-                let cause = 0x8000_0000_0000_0005;
+                match irq {
+                    9 => self.sys.external_interrupts += 1,
+                    1 => self.sys.software_interrupts += 1,
+                    _ => self.sys.timer_interrupts += 1,
+                }
+                let cause = 0x8000_0000_0000_0000 | irq as u64;
                 if !self.take_trap(cause, 0) {
                     return Err(Trap(cause, 0));
                 }
@@ -221,6 +256,7 @@ impl Reference {
 
     fn execute(&mut self) -> Result<(), Stop> {
         self.word = None;
+        self.mmio = None;
         let pc = self.pc;
         let w = if self.rvc {
             let low = self.read(pc, 2, 8)?;
@@ -287,7 +323,8 @@ impl Reference {
             }
             0x03 if f < 7 => {
                 let width = 1 << (f % 4);
-                let n = self.read(a.wrapping_add(imm), width, 2)?;
+                let at = self.resolve(a.wrapping_add(imm), width, 2, true)?;
+                let n = self.read_at(at, width);
                 Some(if f < 4 {
                     extend(n, width as u32 * 8)
                 } else {
@@ -307,7 +344,7 @@ impl Reference {
             0x23 | 0x27 if f < 4 && (op == 0x23 || f >= 2) => {
                 let width = 1 << f;
                 let offset = extend(top * 32 + rd as u64, 12);
-                let at = self.physical(a.wrapping_add(offset), width, 4)?;
+                let at = self.resolve(a.wrapping_add(offset), width, 4, op == 0x23)?;
                 let b = if op == 0x27 {
                     self.f[(w >> 20 & 31) as usize]
                 } else {

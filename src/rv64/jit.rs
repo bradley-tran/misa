@@ -27,13 +27,14 @@ struct Block<'a> {
     pc: u64,
     rvc: bool,
     bare: Option<sv39::Config>,
+    sbi: bool,
 }
 
 pub(super) fn block(
     mut bytes: &[u8],
     pc: u64,
     rvc: bool,
-    bare: Option<sv39::Config>,
+    sys: &sv39::System,
     limit: usize,
     plan: &Plan,
     backend: Backend,
@@ -44,7 +45,8 @@ pub(super) fn block(
         backend,
         pc,
         rvc,
-        bare,
+        bare: (sys.satp == 0).then_some(sys.config),
+        sbi: sys.config.sbi != 0,
     };
     for _ in 0..limit {
         let Some((half, rest)) = bytes.split_first_chunk::<2>() else {
@@ -137,7 +139,7 @@ impl Block<'_> {
         }
     }
 
-    fn memory(&mut self, store: bool, f: u32, reg: u32, fp: bool) {
+    fn memory(&mut self, store: bool, f: u32, reg: u32, fp: bool, next: u64) {
         let width = 1 << (f & 3);
         if width > 1 {
             self.code.emit(&[0xf6, 0xc1, width - 1]); // test cl, mask
@@ -145,17 +147,28 @@ impl Block<'_> {
         }
         // satp writes invalidate dispatch. Check the full VA before either
         // backend uses a truncated index, even on a warm hit.
-        if let Some(config) = self.bare {
-            if config.base == 0 {
-                self.code.emit(&[0x48, 0x81, 0xf9]); // cmp rcx,bytes
+        if self.sbi {
+            let len = if fp {
+                0
             } else {
-                // Preserve RCX for both the lookup and any access fault.
-                self.constant(config.base);
-                self.code.emit(&[0x48, 0x89, 0xca, 0x48, 0x29, 0xc2]); // rdx = rcx - base
-                self.code.emit(&[0x48, 0x81, 0xfa]); // cmp rdx,bytes
+                next.wrapping_sub(self.pc) as u8
+            };
+            self.code.put32(
+                offset_of!(Context, transfer),
+                u32::from_le_bytes([reg as u8, f as u8, len, u8::from(store)]),
+            );
+        }
+        if let Some(config) = self.bare {
+            if self.sbi {
+                // All board addresses fit in 32 bits. Reject high aliases
+                // before lookup and let the refill distinguish RAM from I/O.
+                self.code.emit(&[0x89, 0xc8, 0x48, 0x39, 0xc1]); // mov eax,ecx; cmp rcx,rax
+                self.check(4, if store { 7 } else { 5 });
+            } else {
+                self.code.emit(&[0x48, 0x81, 0xf9]); // cmp rcx,bytes
+                self.code.imm(config.bytes);
+                self.check(2, if store { 7 } else { 5 });
             }
-            self.code.imm(config.bytes);
-            self.check(2, if store { 7 } else { 5 }); // jb
         } else {
             self.code.emit(&[
                 0x48, 0x89, 0xc8, 0x48, 0xc1, 0xe0, 25, 0x48, 0xc1, 0xf8, 25, 0x48, 0x39, 0xc8,
@@ -296,14 +309,14 @@ impl Block<'_> {
                     self.fp_enabled(raw);
                 }
                 self.address(rs1, i);
-                self.memory(false, f, rd, op == 7);
+                self.memory(false, f, rd, op == 7, next);
             }
             0x23 | 0x27 if (op == 0x23 && f <= 3) || matches!(f, 2 | 3) => {
                 if op == 0x27 {
                     self.fp_enabled(raw);
                 }
                 self.address(rs1, s);
-                self.memory(true, f, rs2, op == 0x27);
+                self.memory(true, f, rs2, op == 0x27, next);
             }
             0x13 | 0x33 | 0x1b | 0x3b => {
                 let narrow = op & 8 != 0;

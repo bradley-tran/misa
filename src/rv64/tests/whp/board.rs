@@ -69,7 +69,7 @@ fn repeat_boot_on_fresh_boards() {
             assert!(b.console.input.is_empty());
             assert_eq!(b.machine.vm.ram()[0x400000], 0);
             let mut serial = Vec::new();
-            assert_eq!(execute(&mut b, &mut serial).unwrap(), Event::Shutdown);
+            assert_eq!(execute(&mut b, &mut serial).unwrap(), Some(Event::Shutdown));
             assert_eq!(serial, OUTPUT);
             let ctx = b.machine.ctx();
             let s = ctx.sys;
@@ -130,14 +130,17 @@ fn cached_loop_delivers_and_rearms_from_user_mode() {
         c.x[11] = 0;
         c.x[17] = TIME.into();
         c.reservation = 3;
-        assert_eq!(b.next_event().unwrap(), Event::TimerSet(start + 128));
+        assert_eq!(
+            b.next_event().unwrap().unwrap(),
+            Event::TimerSet(start + 128)
+        );
         let c = b.machine.ctx();
         assert_eq!(c.x[5], start + 1);
         assert_eq!(
             (c.sys.time, c.sys.sip(), c.sys.sepc, c.reservation),
             (start + 65, 0, START + 4, 0)
         );
-        assert_eq!(b.next_event().unwrap(), Event::Shutdown);
+        assert_eq!(b.next_event().unwrap().unwrap(), Event::Shutdown);
         let c = b.machine.ctx();
         assert_eq!(c.sys.timer_interrupts, 2);
         assert_eq!(c.sys.time, start + 129);
@@ -234,7 +237,7 @@ fn terminal_events_and_failed_fetches() {
         c.x[17] = SRST.into();
         let got = execute(&mut b, &mut Vec::new());
         match expected {
-            Ok(reset) => assert_eq!(got.unwrap(), reset),
+            Ok(reset) => assert_eq!(got.unwrap(), Some(reset)),
             Err(message) => assert!(got.unwrap_err().contains(message)),
         }
     }
@@ -252,8 +255,213 @@ fn terminal_events_and_failed_fetches() {
     let c = b.machine.ctx();
     c.sys.vector_set = 1; // handler at PA zero is outside board RAM
     c.exec.left = 10;
-    assert_eq!(b.next_event().unwrap(), Event::Budget);
+    assert_eq!(b.next_event().unwrap().unwrap(), Event::Budget);
     assert_eq!(b.machine.ctx().sys.time, 10);
     assert_eq!(b.machine.ctx().sys.scause, 1);
     assert_eq!(b.machine.returns, 2);
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn timer_stop_requires_service_and_the_matching_return() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    for backend in Backend::ALL {
+        let boot = Boot::supervisor(ELF_SBI).unwrap();
+        let mut b = Board::reset(&boot, backend).unwrap();
+        b.machine.ctx().timer.enabled = 1;
+        let mut log = Vec::new();
+        assert_eq!(execute(&mut b, &mut log).unwrap(), None);
+        assert_eq!(log, b"Sv39 active\n");
+        let c = b.machine.ctx();
+        assert_eq!(c.exec.key, c.timer.interrupted);
+        assert_eq!(c.timer.rearmed, u64::MAX);
+        assert_eq!(c.sys.timer_interrupts, 1);
+        drop(b);
+        for (program, eid, reason) in [
+            (&[0x73][..], SRST, "before timer"),
+            (&[0x73, 0x6f], TIME, "block limit"), // rearm, no SRET
+            (&[0x10200073], TIME, "block limit"), // SRET, no rearm
+        ] {
+            let mut b = fresh(backend, program);
+            let c = b.machine.ctx();
+            c.timer.enabled = 1;
+            c.sys.sie = 32;
+            c.sys.sstatus = 2;
+            c.sys.deadline = 0;
+            c.sys.vector_set = 1;
+            c.sys.stvec = START;
+            c.exec.left = 10;
+            c.x[10] = if eid == TIME { 100 } else { 0 };
+            c.x[11] = 0;
+            c.x[17] = u64::from(eid);
+            assert!(
+                execute(&mut b, &mut Vec::new())
+                    .unwrap_err()
+                    .contains(reason)
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn uart_and_compressed_plic_transfers_match_independent_steps() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    let boot = Boot::supervisor(ELF_SBI).unwrap();
+    for backend in Backend::ALL {
+        // Store 0xff in UART scratch, read signed and unsigned, then C.SW
+        // and C.LW on IRQ 10's priority register. End on an invalid width.
+        let code = [
+            store(0, 3, 4),
+            i(3, 0, 5, 3, 0),
+            i(3, 4, 6, 3, 0),
+            0x4008_c004,
+            i(3, 2, 7, 3, -7),
+        ];
+        let mut b = fresh(backend, &code);
+        let mut r = Reference::sbi(&boot);
+        let at = (START - Config::SBI.base) as usize;
+        object::pod::bytes_of_slice_mut(&mut r.ram)[at..at + code.len() * 4]
+            .copy_from_slice(object::pod::bytes_of_slice(&code));
+        r.x[3] = sv39::UART_BASE + 7;
+        r.x[4] = 255;
+        r.x[8] = sv39::PLIC_BASE + 40;
+        r.x[9] = 6;
+        b.machine.ctx().x = r.x;
+        for (step, (addr, size, store)) in [
+            (r.x[3], 1, true),
+            (r.x[3], 1, false),
+            (r.x[3], 1, false),
+            (r.x[8], 4, true),
+            (r.x[8], 4, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            b.machine.ctx().exec.left = 1;
+            b.machine.vm.resume().unwrap();
+            assert_eq!(r.step(), Err(Stop::Mmio));
+            assert_eq!(r.mmio, Some((addr, size, store)));
+            assert_eq!(b.machine.execute(1).unwrap(), Stop::Mmio);
+            assert_eq!(u64::from(b.machine.ctx().mmio_pa), addr);
+            b.devices.complete(b.machine.ctx(), &mut b.console.output);
+            match step {
+                1 => r.x[5] = u64::MAX,
+                2 => r.x[6] = 255,
+                4 => r.x[10] = 6,
+                _ => {}
+            }
+            r.pc += if size == 4 { 2 } else { 4 };
+            compare(&mut b.machine, &r, backend);
+        }
+        assert_eq!(r.step(), Err(Trap(5, sv39::UART_BASE)));
+        b.machine.ctx().exec.left = 1;
+        b.machine.vm.resume().unwrap();
+        assert_eq!(b.machine.execute(1).unwrap(), Trap(5, sv39::UART_BASE));
+        compare(&mut b.machine, &r, backend);
+    }
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn sv39_remaps_uart_to_ram_after_remote_fence() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    let root = START + 4096;
+    let data = START + 8192;
+    let base = Config::SBI.base;
+    let uart_pte = (sv39::UART_BASE >> 2) | R | W | V;
+    for backend in Backend::ALL {
+        // x3 = UART line status, x4 = leaf PTE, x5 = new PTE.
+        // Warm the same VA as RAM, expose MMIO, then restore RAM.
+        let mut b = fresh(
+            backend,
+            &[
+                i(3, 4, 6, 3, 0),
+                store(3, 4, 7),
+                0x73,
+                i(3, 4, 8, 3, 0),
+                store(3, 4, 5),
+                0x00100513,
+                0x73,
+                i(3, 4, 9, 3, 0),
+                END,
+            ],
+        );
+        let pa = |address| (address - base) as usize;
+        let leaf = root + 2 * 4096;
+        let rw = V | R | W;
+        let ram_pte = (data >> 2) | rw;
+        for (at, pte) in [
+            (root + 16, (base >> 2) | rw | X),
+            (root, ((root + 4096 * 3) >> 2) | V),
+            (root + 4096 * 3, (leaf >> 2) | V),
+            (leaf, ram_pte),
+        ] {
+            b.machine.vm.ram()[pa(at)..pa(at) + 8].copy_from_slice(&pte.to_le_bytes());
+        }
+        b.machine.vm.ram()[pa(data) + 5] = 0x21;
+        let c = b.machine.ctx();
+        c.sys.satp = sv39::MODE | (root >> 12);
+        c.x[3] = 5;
+        c.x[4] = leaf;
+        c.x[5] = ram_pte;
+        c.x[7] = uart_pte;
+        c.x[10] = 1;
+        c.x[11] = 0;
+        c.x[16] = 1;
+        c.x[17] = sv39::RFENCE;
+        assert!(
+            b.next_event()
+                .unwrap_err()
+                .contains("scause=0x0000000000000003")
+        );
+        let c = b.machine.ctx();
+        assert_eq!((c.x[6], c.x[8], c.x[9]), (0x21, 0x60, 0x21));
+        assert_eq!(b.devices.uart_accesses, 1);
+        assert_eq!(b.devices.plic_accesses, 0);
+    }
+}
+
+#[test]
+#[ignore = "requires an active WHP hypervisor"]
+fn software_pending_wakes_wfi_and_external_has_priority() {
+    let _guard = WHP.lock().unwrap_or_else(|e| e.into_inner());
+    let boot = Boot::supervisor(ELF_SBI).unwrap();
+    for backend in Backend::ALL {
+        let words = [
+            0x73, 0x10500073, 0x144022f3, 0x10016073, 0x6f, 0x14202373, 0xc00023f3,
+        ];
+        let mut b = fresh(backend, &words);
+        let mut r = Reference::sbi(&boot);
+        let at = (START - Config::SBI.base) as usize;
+        object::pod::bytes_of_slice_mut(&mut r.ram)[at..at + words.len() * 4]
+            .copy_from_slice(object::pod::bytes_of_slice(&words));
+        r.x[10] = 1;
+        r.x[11] = 0;
+        r.x[17] = sv39::IPI;
+        r.sys.deadline = 100;
+        r.sys.sie = 0x222;
+        r.sys.vector_set = 1;
+        r.sys.stvec = START + 20;
+        b.machine.ctx().sys = r.sys;
+        b.machine.ctx().x = r.x;
+        for step in 0..6 {
+            if step == 3 {
+                r.sys.pending |= 0x200;
+                b.machine.ctx().sys.pending |= 0x200;
+            }
+            b.machine.ctx().exec.left = 1;
+            b.machine.vm.resume().unwrap();
+            let expected = r.step().err().unwrap_or(Stop::Budget);
+            assert_eq!(b.machine.execute(1).unwrap(), expected);
+            if expected == Stop::Sbi {
+                assert_eq!(b.service(), None);
+                r.sys.pending = 2;
+                r.x[10] = 0;
+            }
+            compare(&mut b.machine, &r, backend);
+        }
+        assert_eq!((r.x[5], r.x[6], r.x[7]), (2, (1 << 63) | 9, 6));
+        assert_eq!(r.sys.idle_ticks, 0);
+    }
 }

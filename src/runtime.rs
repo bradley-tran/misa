@@ -174,17 +174,20 @@ arm_event:
     .endm
 rv64_sbi_dispatch:
     // A completed ECALL must reach the host even on the last allowed block.
-    cmp dword ptr [r15 + {rv64_pending}], 0
+    mov edx, [r15 + {rv64_event}]
+    test edx, edx
     je 1f
-    mov dword ptr [r15 + {rv64_pending}], 0
-    mov edx, {sbi_port}
+    mov dword ptr [r15 + {rv64_event}], 0
     jmp [r15 + {leave}]
 1:
     cmp dword ptr [r15 + {exec_left}], 0
     je exit_budget
+    cmp qword ptr [r15 + {rv64_pending}], 0
+    jne 3f
     mov rax, [r15 + {rv64_time}]
     cmp rax, [r15 + {rv64_deadline}]
     jb 2f
+3:
     dispatch_helper rv64_poll
 2:
     lookup {rv64_time}, rv64_miss, {exec_key}, {exec_left}, 1
@@ -294,10 +297,10 @@ rv64_fault:
 "#,
     exec_key = const core::mem::offset_of!(Execution, key),
     exec_kind = const core::mem::offset_of!(Execution, fault_kind),
-    rv64_pending = const core::mem::offset_of!(sv39::Context, sbi_pending),
+    rv64_pending = const core::mem::offset_of!(sv39::Context, sys.pending),
+    rv64_event = const core::mem::offset_of!(sv39::Context, event),
     rv64_time = const core::mem::offset_of!(sv39::Context, sys.time),
     rv64_deadline = const core::mem::offset_of!(sv39::Context, sys.deadline),
-    sbi_port = const SBI,
     arm_ticks = const core::mem::offset_of!(arm_system::Context, board.ticks),
     arm_deadline = const core::mem::offset_of!(arm_system::Context, board.deadline),
     arm_control = const core::mem::offset_of!(arm_system::Context, sys.control),

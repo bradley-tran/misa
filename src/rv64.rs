@@ -172,5 +172,7 @@ enum Stop {
     Result(u64),
     Trap(u64, u64),
     Sbi,
+    Mmio,
+    TimerHandled,
     Budget,
 }

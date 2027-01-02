@@ -43,9 +43,11 @@ fn run() -> Result<(), String> {
            ARM ELF supports shadow, tlb256 or all for both commands
            SBI machines require a supervisor ELF of the matching RISC-V width
            --stop-after-timer requires rv64-sbi and stops on return from a serviced timer interrupt
-       misa netbsd <kernel> --disk <seed.img> (--shell|--smoke) [--backend shadow|tlb64|tlb256|tlb1024|all]
-           Boots a private copy of a 32 MiB NetBSD disk. --shell requires one backend.
-       misa netbsd <kernel> --disk <seed.img> --bench [--quick] [--compare-cache]
+       misa netbsd <kernel> [--disk <seed.img>] (--shell|--smoke) [--disposable] [--backend shadow|tlb64|tlb256|tlb1024|all]
+           --shell saves to .misa/netbsd/rootfs.img on clean reboot and poweroff. Choose one backend.
+           --smoke checks a private reboot pair. --disposable selects the original read-only rescue session.
+           The default seed is rootfs.img beside the kernel.
+       misa netbsd <kernel> [--disk <seed.img>] --bench [--quick] [--compare-cache]
            Measures boot and memory on all four backends. --compare-cache runs classic, large and reuse.
        misa linux <Image> [--shell|--timer|--smoke] [--ram-only] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa linux <Image> --bench [--quick] [--compare-cache]

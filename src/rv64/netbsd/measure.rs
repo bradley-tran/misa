@@ -271,7 +271,7 @@ fn compare_summary(times: &[CacheRound], quick: bool) -> (String, String) {
 
 pub(super) fn run(
     boot: &Boot,
-    seed: &mut fs::File,
+    source: &mut disk::Source,
     quick: bool,
     compare: bool,
 ) -> Result<(), String> {
@@ -324,7 +324,7 @@ pub(super) fn run(
         let trials = schedule(&Backend::ALL, n, compare);
         let logs = dir.join("logs").join(n.to_string());
         eprintln!("NetBSD round {n}/{rounds} (0 is warm-up)");
-        let samples = round(boot, seed, Mode::Bench, &trials, &logs)
+        let samples = round(boot, source, Mode::Bench, &trials, &logs)
             .map_err(|e| format!("round {n}: {e} (see {})", logs.display()))?;
         if n == 0 {
             continue;

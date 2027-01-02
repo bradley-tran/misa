@@ -1,9 +1,11 @@
 # Boot the same stock ELF on QEMU and Misa, diskless by default.
-param([switch]$Shell, [switch]$Bench, [switch]$CompareCache)
+param([switch]$Shell, [switch]$Reboot, [switch]$Bench, [switch]$CompareCache)
 $ErrorActionPreference = 'Stop'
 if ($CompareCache) { $Bench = $true }
-if ($Shell -and $Bench) { throw 'Choose -Shell, -Bench or -CompareCache' }
-$withDisk = $Shell -or $Bench
+if (($Shell -and $Reboot) -or ($Bench -and ($Shell -or $Reboot))) {
+    throw 'Choose -Shell, -Reboot, -Bench or -CompareCache'
+}
+$withDisk = $Shell -or $Reboot -or $Bench
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $output = 'target/misa-netbsd'
@@ -39,13 +41,27 @@ try {
         if ($Text -cnotmatch $markers) { throw "$Label missing memory workload, checksum or shutdown" }
     }
 
-    $image = 'misa-rv64-sbi:0.10.4'
+    function Assert-MisaNetBsdReboot([string]$Text, [string]$Label, [bool]$Second) {
+        $markers = '(?s)root on dk0.*?root file system type: ffs.*?/tmp/dk0 on / type ffs \(local\)' +
+            '.*?tmpfs on /tmp type tmpfs \(local\).*?\nshell=(\d+)\r?\nchild=(\d+)\r?\nchild-ok\r?\n'
+        if ($Second) {
+            $markers += '.*?\nMISA read\r?\nMisa NetBSD 0105\r?\nMISA verified\r?\n# /rescue/halt -pq.*?unmounting done.*?power off'
+        } else {
+            $markers += '.*?\nMISA saved\r?\n# /rescue/reboot -q.*?unmounting done.*?rebooting\.\.\.'
+        }
+        if ($Text -cnotmatch $markers -or [int]$Matches[1] -le 1 -or [int]$Matches[2] -le 1 -or
+            [int]$Matches[1] -eq [int]$Matches[2]) {
+            throw "$Label failed the NetBSD persistence check"
+        }
+    }
+
+    $image = 'misa-rv64-sbi:0.10.5'
     $build = @('buildx','build','--platform','linux/amd64','--load','-t',$image,
                '-f','tests/rv64-sbi/Dockerfile','tests')
     if ($withDisk) {
         $seed = "$output/rootfs.img"
         $before = (Get-FileHash -LiteralPath $seed).Hash.ToLowerInvariant()
-        $image = 'misa-netbsd:0.10.4'
+        $image = 'misa-netbsd:0.10.5'
         $build = @('buildx','build','--platform','linux/amd64','--load','-t',$image,'--target','reference','netbsd')
     }
     $native = Get-Command docker -ErrorAction SilentlyContinue
@@ -75,6 +91,7 @@ try {
                   "type=bind,source=$path,target=/kernel,readonly",'--mount',
                   "type=bind,source=$disk,target=/rootfs.img,readonly",$image)
         if ($Bench) { $qemu += @('python3','-u','/reference.py','--bench') }
+        if ($Reboot) { $qemu += @('python3','-u','/reference.py','--reboot') }
     }
     if ($native) { $lines = docker @qemu } else { $lines = wsl.exe --exec docker @qemu }
     $code = $LASTEXITCODE
@@ -133,10 +150,19 @@ try {
         }
         Write-Output "NetBSD comparison passed. See $results and $run/qemu.log"
         return
+    } elseif ($Reboot) {
+        $boots = $text -split '(?=NetBSD start)'
+        if ($boots.Count -ne 3) { throw "Expected two QEMU boots. See $run/qemu.log" }
+        Assert-MisaNetBsdConsole $boots[2] 'QEMU second boot'
+        Assert-MisaNetBsdReboot $boots[1] 'QEMU first boot' $false
+        Assert-MisaNetBsdReboot $boots[2] 'QEMU second boot' $true
+        Write-Output 'QEMU file write, reboot, readback and shutdown passed'
+        $command = @('netbsd',$kernel,'--disk',$seed,'--smoke')
+        $diagnostics = $output
     } elseif ($Shell) {
         Assert-MisaNetBsdShell $text 'QEMU'
         Write-Output 'QEMU shell, child and shutdown passed'
-        $command = @('netbsd',$kernel,'--disk',$seed,'--smoke')
+        $command = @('netbsd',$kernel,'--disk',$seed,'--smoke','--disposable')
         $diagnostics = $output
     } else {
         Write-Output 'QEMU handoff, console and timer passed'
@@ -165,7 +191,9 @@ try {
         }
     }
 
-    $digest = $null
+    $boots = @('')
+    if ($Reboot) { $boots += '/boot-2' }
+    $digests = @{}
     $states = @{}
     foreach ($round in 1,2) {
         $dir = "$run/$round"
@@ -174,35 +202,44 @@ try {
         & target/release/misa.exe @command --backend all > "$dir/misa.log"
         $code = $LASTEXITCODE
         foreach ($backend in 'shadow','tlb64','tlb256','tlb1024') {
-            $source = "$diagnostics/$backend"
-            # Keep fresh diagnostics even when a later backend fails.
-            $status = Get-Item -LiteralPath "$source/status.txt" -ErrorAction SilentlyContinue
-            if ($status -and $status.LastWriteTimeUtc -ge $started) {
-                $dest = "$dir/$backend"
-                New-Item -ItemType Directory -Path $dest | Out-Null
-                Copy-Item -LiteralPath "$source/status.txt","$source/serial.log" -Destination $dest
+            foreach ($boot in $boots) {
+                $source = "$diagnostics/$backend$boot"
+                # Keep fresh diagnostics even when a later backend fails.
+                $status = Get-Item -LiteralPath "$source/status.txt" -ErrorAction SilentlyContinue
+                if ($status -and $status.LastWriteTimeUtc -ge $started) {
+                    $dest = "$dir/$backend$boot"
+                    New-Item -ItemType Directory -Path $dest | Out-Null
+                    Copy-Item -LiteralPath "$source/status.txt","$source/serial.log" -Destination $dest
+                }
             }
         }
-        if ($Shell -and (Get-FileHash -LiteralPath $seed).Hash -ne $before) { throw 'Modified the NetBSD seed' }
+        if ($withDisk -and (Get-FileHash -LiteralPath $seed).Hash -ne $before) { throw 'Modified the NetBSD seed' }
         if ($code -ne 0) { throw "Misa failed. See $dir/misa.log" }
         foreach ($backend in 'shadow','tlb64','tlb256','tlb1024') {
-            $label = "$dir/$backend"
-            $serial = Get-Content -Raw -LiteralPath "$label/serial.log"
-            $state = Get-Content -Raw -LiteralPath "$label/status.txt"
-            Assert-MisaNetBsdConsole $serial $label
-            if ($Shell) {
-                Assert-MisaNetBsdShell $serial $label
-                if ($state -notmatch "^$backend Shutdown .*timer_interrupts=[1-9]\d* external_interrupts=[1-9]\d* .*rx_bytes=[1-9]\d* reads=[1-9]\d* errors=0\b" -or
-                    !$serial.Contains('virtio0: interrupting on plic0 irq 1')) { throw "$label missing device evidence" }
-            } else {
-                Assert-MisaNetBsdTimer $state $backend $label
+            foreach ($boot in $boots) {
+                $label = "$dir/$backend$boot"
+                $serial = Get-Content -Raw -LiteralPath "$label/serial.log"
+                $state = Get-Content -Raw -LiteralPath "$label/status.txt"
+                Assert-MisaNetBsdConsole $serial $label
+                if ($withDisk) {
+                    $reason = 'Shutdown'
+                    if ($Reboot) {
+                        Assert-MisaNetBsdReboot $serial $label ([bool]$boot)
+                        if (!$boot) { $reason = 'Reboot' }
+                        if ($state -notmatch ' writes=[1-9]\d* disk_flushes=[1-9]\d*') { throw "$label missing writes or flushes" }
+                    } else { Assert-MisaNetBsdShell $serial $label }
+                    if ($state -notmatch "^$backend $reason .*timer_interrupts=[1-9]\d* external_interrupts=[1-9]\d* .*rx_bytes=[1-9]\d* reads=[1-9]\d* errors=0\b" -or
+                        !$serial.Contains('virtio0: interrupting on plic0 irq 1')) { throw "$label missing device evidence" }
+                } else {
+                    Assert-MisaNetBsdTimer $state $backend $label
+                }
+                $actual = (Get-FileHash -LiteralPath "$label/serial.log").Hash
+                if ($digests[$boot] -and $actual -ne $digests[$boot]) { throw "$label serial mismatch" }
+                if ($round -eq 2 -and $state -cne $states["$backend$boot"]) { throw "$label repeat mismatch" }
+                $digests[$boot] = $actual
+                $states["$backend$boot"] = $state
+                Write-Output "$round $($state.Split([char]10)[0])"
             }
-            $actual = (Get-FileHash -LiteralPath "$label/serial.log").Hash
-            if ($digest -and $actual -ne $digest) { throw "$label serial mismatch" }
-            if ($round -eq 2 -and $state -cne $states[$backend]) { throw "$label repeat mismatch" }
-            $digest = $actual
-            $states[$backend] = $state
-            Write-Output "$round $($state.Split([char]10)[0])"
         }
     }
     Write-Output "NetBSD 11.1 passed. Logs in $run"

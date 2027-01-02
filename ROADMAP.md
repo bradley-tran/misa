@@ -4,7 +4,7 @@ The [next milestones](#planned-milestones) bring up non-Linux guests
 on a shared RISC-V machine running inside Windows Hypervisor Platform (WHP).
 The [RV32 SBI machine](README.md#rv32-sbi-machine) runs Linux and a
 standalone supervisor. The [RV64 SBI machine](README.md#rv64-sbi-machine)
-boots [NetBSD 11.1](README.md#boot-netbsd) into a disposable single-user shell
+boots [NetBSD 11.1](README.md#boot-netbsd) into a persistent single-user shell
 and runs a standalone supervisor. Both ELFs also boot on QEMU with OpenSBI.
 The [v0.10.4 comparison](benchmarks/v0.10.4/report.md) separates the
 effects of x64 code capacity and translated block reuse inside WHP.
@@ -906,6 +906,41 @@ memory and cache checks passed. Both Linux smoke and checkpoint suites
 passed. Quick comparisons verified 390 RV64, 450 RV32, 300 ARM register
 and 564 profile-guided trials plus all eleven Linux comparisons. Both
 managed disks and all four seed images retained their SHA-256 digests.
+
+## v0.10.5 — Boot a persistent NetBSD system (complete)
+
+Run `cargo run --locked --release -- netbsd target/misa-netbsd/netbsd-GENERIC64 --shell`
+with the v0.10.3 or v0.10.4 images. The [single-user session](README.md#boot-netbsd)
+remounts the FFS root writable and gives `/tmp` a fresh tmpfs on every
+boot. Use `reboot -q` to restart and `halt -pq` to save and exit.
+`--disposable` retains the original read-only shell.
+
+The [disk manager](src/rv64/netbsd/disk.rs) holds a session lock across
+reboots and publishes a complete image at `.misa/netbsd/rootfs.img` after
+each clean unmount and SBI reset. Host cancellation discards the current
+boot's private changes. The [Windows console check](netbsd/console.ps1)
+verified repeated reboots, exclusive access, reopening the image on
+TLB256 after a shadow session and rollback on cancellation.
+
+Run `.\netbsd\smoke.ps1 -Reboot` for the [QEMU reference](netbsd/reference.py)
+and two reboot pairs per Misa backend. The guest wrote and synced a file,
+rebooted, checked the exact contents and verified that its temporary file
+was gone. All four backends matched at both resets on serial output,
+architectural and device state, virtual time, 128 MiB of RAM and all
+32 MiB of disk. No block requests failed.
+
+| Reset | Ticks | Timer IRQs | External IRQs | Reads | Writes | Bytes written | Flushes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reboot | 30,774,662 | 56 | 239 | 204 | 13 | 43,008 | 4 |
+| Poweroff | 30,723,259 | 55 | 233 | 203 | 6 | 16,384 | 4 |
+
+All 370 release tests including WHP, seventeen ELF examples, three
+demos and the standalone QEMU supervisor passed. The NetBSD timer,
+disposable shell, memory and cache checks passed, as did both Linux
+smoke and checkpoint suites. Quick benchmarks verified 390 RV64,
+450 RV32, 300 ARM register and 564 profile-guided trials plus all
+eleven Linux comparisons. Both managed Linux disks and all four
+seed images retained their pre-test SHA-256 digests.
 
 ## Planned milestones
 

@@ -19,7 +19,7 @@ A [standalone RV32 supervisor](#rv32-sbi-machine)
 can also use the same SBI machine as Linux, including its console,
 virtual timer and reset services.
 The [RV64 SBI machine](#rv64-sbi-machine) boots [NetBSD/riscv64](#boot-netbsd)
-into a disposable single-user shell. It also runs a standalone supervisor
+into a single-user shell with a persistent FFS root. It also runs a supervisor
 that switches to a high Sv39 address, writes to the debug console and
 handles a timer interrupt before shutdown. Both ELFs boot on QEMU with OpenSBI.
 
@@ -39,7 +39,7 @@ Both canonical halves of the address space are available with 4 MiB of
 physical memory by default or 128 MiB on the SBI machine.
 
 With [translated block reuse](#measure-netbsd-block-reuse) inside WHP,
-NetBSD reached the single-user prompt in 906–941 ms on the reference
+NetBSD reached the read-only benchmark prompt in 906–941 ms on the reference
 host. The [v0.10.4 comparison](benchmarks/v0.10.4/report.md) measures
 reuse against both the original dispatcher and a larger code cache.
 The [v0.10.3 comparison](benchmarks/v0.10.3/report.md) introduced the
@@ -103,27 +103,58 @@ and embeds the runtime using `rustc` and the toolchain's `rust-lld`.
 Build the disk from the repository root, then start a single-user shell
 in a Windows console. The [build](netbsd/build.ps1) needs Docker Buildx
 directly or in the default WSL2 distribution and network access on first use.
+The v0.10.3 and v0.10.4 kernel and disk work unchanged.
 
 ```powershell
 .\netbsd\build.ps1
-cargo run --locked --release -- netbsd target/misa-netbsd/netbsd-GENERIC64 --disk target/misa-netbsd/rootfs.img --shell
+cargo run --locked --release -- netbsd target/misa-netbsd/netbsd-GENERIC64 --shell
 ```
 
-Press Enter at `Enter pathname of shell or RETURN for /rescue/sh:`.
-At the `#` prompt, try these commands.
+**Starting with v0.10.5, `--shell` saves changes.** For the previous
+private, read-only session, add `--disposable` and press Enter at the
+shell selection prompt.
+
+The default shell automatically starts `/rescue/sh`, mounts tmpfs on
+`/tmp` and remounts the FFS root writable. At the `#` prompt, save a file
+and reboot.
 
 ```sh
-/rescue/ls /
-echo shell=$$ && /bin/sh -c 'echo child=$$' && echo child-ok
-/rescue/halt -pq
+echo hello >/greeting
+echo temporary >/tmp/note
+reboot -q
 ```
 
-Use Ctrl+] to cancel from the host. Each boot uses a private copy of the
-32 MiB disk that Windows deletes on close. The seed stays unchanged.
-The shell runs as root on a read-only FFS mount with static [rescue tools](https://man.netbsd.org/rescue.8).
+After reboot, `cat /greeting` prints `hello` and `ls /tmp/note` reports
+that the file is gone. Use `halt -pq` to save and power off. Start the
+same command with `--backend tlb256` to read the file in another process.
+The shell runs as root with static [rescue tools](https://man.netbsd.org/rescue.8).
 Expect warnings about entropy, the missing time-of-day clock and
-`/etc/pwd.db`. The image omits the account database, multi-user startup
-and networking. Persistent changes and reboot sessions are unsupported.
+`/etc/pwd.db`. The image omits multi-user startup and networking.
+
+### NetBSD disk and recovery
+
+On first launch Misa copies `rootfs.img` from beside the kernel into
+`.misa/netbsd/rootfs.img` under the working directory. Use `--disk <seed.img>`
+to override the seed. All four backends share the managed disk. An
+existing image opens without the seed. Rebuilding the guest and running
+`cargo clean` leave the managed disk in place.
+
+Misa holds an exclusive session lock across reboots and runs the guest
+on a private working copy. After a clean guest unmount and SBI reboot
+or shutdown, it flushes the disk, checks both GPT copies and the
+[FFS clean flag](https://github.com/NetBSD/src/blob/netbsd-11/sys/ufs/ffs/fs.h)
+and replaces the saved image atomically. Each reboot starts a fresh WHP
+partition with empty translation caches, reset devices and a new clock.
+
+**Ctrl+] discards all changes since the last clean reboot or shutdown,
+even after `sync`.** A failed boot or save also leaves the last saved
+image intact. Keep space for a 32 MiB replacement beside the managed disk
+and a 32 MiB working copy in the Windows temporary directory.
+
+Misa refuses incompatible or unclean images. Stop Misa and back up
+the entire image before attempting recovery. Use NetBSD `fsck_ffs` on
+the unmounted `netbsd-root` partition of a copy. To start fresh, move
+the managed image to a backup location and launch again with the seed present.
 
 The [image builder](netbsd/image.sh) uses the stock NetBSD 11.1 GENERIC64
 kernel and the [riscv64 rescue set](https://cdn.netbsd.org/pub/NetBSD/NetBSD-11.1/riscv-riscv64/binary/sets/).
@@ -139,38 +170,46 @@ The device tree passes `root=dk0 -s` to the kernel.
 ### Check the NetBSD shell
 
 ```powershell
+.\netbsd\smoke.ps1 -Reboot
 .\netbsd\smoke.ps1 -Shell
 .\netbsd\console.ps1
 ```
 
-The first command builds the inputs and [boots them on QEMU](netbsd/reference.py)
-with OpenSBI, one hart, 128 MiB, modern virtio-mmio and a temporary disk
-overlay. Both disk-based QEMU checks use `-icount shift=3` to advance
-virtual time by instruction count. QEMU supplies a functional reference
-and contributes no timing samples. The script then runs the
-[serial session](src/rv64/netbsd.rs) twice on
-each Misa backend. Both machines must mount FFS, reach the shell, print
-distinct shell and child PIDs, return to the prompt and power off.
-The second command uses a hidden Windows console to test real key events,
-shutdown, cancellation and console mode restoration.
+The [smoke script](netbsd/smoke.ps1) boots the pinned kernel and disk
+on [QEMU with OpenSBI](netbsd/reference.py), then runs two rounds on
+each Misa backend. QEMU uses one hart, 128 MiB, modern virtio-mmio,
+`-icount shift=3` and a temporary overlay. It contributes no timings.
 
-With the images prepared, run the automated session offline on Misa alone.
+- `-Reboot` checks the writable root, distinct shell and child PIDs, a
+  synced file and a temporary file. The second boot must recover the exact
+  contents, find no temporary file and power off. Misa checks virtio
+  reads, writes, flushes and errors at both resets.
+- `-Shell` runs the original disposable child-process and poweroff check.
+- The [console test](netbsd/console.ps1) uses real key events in an
+  isolated working directory. It checks multiple reboots, lock contention,
+  reopening without the seed on a different backend, cancellation rollback
+  and console mode restoration.
+
+With prepared images, run the automated sessions offline on Misa alone.
 
 ```powershell
-cargo run --locked --release -- netbsd target/misa-netbsd/netbsd-GENERIC64 --disk target/misa-netbsd/rootfs.img --smoke --backend all
+cargo run --locked --release -- netbsd target/misa-netbsd/netbsd-GENERIC64 --smoke --backend all
+cargo run --locked --release -- netbsd target/misa-netbsd/netbsd-GENERIC64 --smoke --disposable --backend all
 ```
 
-Both modes default to shadow paging. `--shell` accepts one backend.
-`--smoke` allows 300 seconds and 16 MiB of output per boot. With
-`--backend all` it checks the serial stream, registers, CSRs, devices,
-virtual time, all RAM and final disk bytes across backends. Find
-`serial.log` and `status.txt` under `target/misa-netbsd/<backend>/`.
-The release script preserves both rounds under `target/misa-netbsd/smoke/`.
+`--shell` and `--smoke` default to shadow. Choose one backend for live
+input. Smoke tests and benchmarks always use private copies of the seed.
+Automated boots allow 300 seconds and 16 MiB of output per boot.
+`--backend all` compares serial bytes, registers, CSRs, devices, virtual
+time, all RAM and complete disk bytes at each corresponding reset.
+Find `serial.log` and `status.txt` under `target/misa-netbsd/<backend>/`
+and subsequent boots under `boot-2/`, `boot-3/` and so on. Release checks
+archive both rounds under `target/misa-netbsd/smoke/`.
 
 ### Measure NetBSD boot and memory
 
-**Rebuild the disk when upgrading from v0.10.2.** The old image still
-supports `--shell` and `--smoke` but lacks `/bin/misa-workload`.
+**Rebuild the disk when upgrading from v0.10.2.** The old image
+lacks `/bin/misa-workload`.
 
 ```powershell
 .\netbsd\build.ps1 -Rebuild
@@ -186,7 +225,8 @@ You can also run `/bin/misa-workload` directly at the single-user prompt.
 The [runner](src/rv64/netbsd/measure.rs) rotates shadow, TLB64, TLB256 and
 TLB1024 through one checked warm-up and 11 measured rounds. Each trial
 starts a new WHP partition with one hart, 128 MiB of RAM and a private disk.
-Boot time runs from first guest entry to the first validated `# ` prompt.
+Boot time runs from first guest entry to the first validated `# ` prompt
+on the original read-only mount. The benchmark skips writable root setup.
 The [shared loop](linux/memory.h) initializes 2,048 pages, shuffles their
 indices and makes 256 passes in that order. Only the interval between
 `MISA memory begin` and `MISA memory end` is timed. The process prints

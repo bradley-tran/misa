@@ -6,6 +6,8 @@ The [RV32 SBI machine](README.md#rv32-sbi-machine) runs Linux and a
 standalone supervisor. The [RV64 SBI machine](README.md#rv64-sbi-machine)
 boots [NetBSD 11.1](README.md#boot-netbsd) into a disposable single-user shell
 and runs a standalone supervisor. Both ELFs also boot on QEMU with OpenSBI.
+The [v0.10.3 comparison](benchmarks/v0.10.3/report.md) measures NetBSD
+boot and the same shuffled 8 MiB memory workload used on RV32 Linux.
 
 Misa boots [RV32 Linux](README.md#boot-linux) and [ARM Linux](README.md#boot-arm-linux)
 from separate writable ext2 disks. Both support guest reboot and a
@@ -838,6 +840,36 @@ both Linux smoke suites and both checkpoint checks passed. The quick
 comparisons covered 390 RV64, 450 RV32, 300 ARM register and 564
 profile-guided trials, plus both default Linux workloads. The Linux
 managed disks, Linux seeds and NetBSD seed retained their SHA-256 digests.
+
+## v0.10.3 — Measure memory performance under NetBSD (complete)
+
+Run `.\netbsd\build.ps1 -Rebuild` and `.\netbsd\smoke.ps1 -Bench` before
+the [full comparison](README.md#measure-netbsd-boot-and-memory).
+Two uncached builds of the disk with the [static probe](netbsd/workload.c)
+produced SHA-256 `76f723849e071f59ff84109ad1080e51088e337f181561aedff8cc83416fc802`.
+QEMU and all four Misa backends returned checksum `ba250d9a` and powered off.
+
+The [report](benchmarks/v0.10.3/report.md) covers 44 measured trials
+and four warm-ups. All 48 boots matched on serial bytes and virtual time.
+Each round also checked CPU state at the timing boundaries, final devices,
+128 MiB of RAM and the complete disk. The [shared loop](linux/memory.h)
+made 524,288 dependent updates to 2,048 pages. Shadow took 36.1% less
+time than the fastest software TLB and finished first in all 11 rounds.
+
+| Backend | Median boot to prompt | Median memory time | Memory refills |
+| --- | ---: | ---: | ---: |
+| Shadow | 7.512 s | 52.90 ms | 12,855 |
+| TLB64 | 7.708 s | 83.22 ms | 532,535 |
+| TLB256 | 7.691 s | 82.83 ms | 526,382 |
+| TLB1024 | 7.693 s | 83.02 ms | 525,866 |
+
+All 354 release tests including WHP, seventeen ELF examples, three demos,
+the standalone QEMU supervisor, the NetBSD timer, shell and console checks,
+both Linux smoke suites and both checkpoint checks passed. Quick runs
+verified 390 RV64, 450 RV32, 300 ARM register and 564 profile-guided
+trials plus all eleven Linux comparisons. Both Linux image builds
+reproduced every pinned artifact. Both managed Linux disks and all four
+seed images retained their pre-test digests.
 
 ## Planned milestones
 

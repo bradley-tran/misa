@@ -9,9 +9,13 @@ FROM tools AS reference
 COPY reference.py /
 CMD ["python3", "-u", "/reference.py"]
 
-FROM tools AS disk
+FROM tools AS cross
+RUN apt-get install -y --no-install-recommends gcc-riscv64-unknown-elf=14.2.0+19 binutils-riscv64-unknown-elf=2.44-3+7+b1
+
+FROM cross AS disk
 COPY --from=archives rescue.tgz /
-COPY image.sh /
+COPY --from=workload memory.h /
+COPY image.sh workload.c start.S /
 RUN sed -i 's/\r$//' /image.sh && sh /image.sh
 
 FROM scratch

@@ -38,6 +38,11 @@ precisions and checks dynamic rounding and the inexact flag inside WHP.
 Both canonical halves of the address space are available with 4 MiB of
 physical memory by default or 128 MiB on the SBI machine.
 
+The [NetBSD comparison](benchmarks/v0.10.3/report.md) measures time to
+the single-user prompt and the same [8 MiB memory loop](linux/memory.h)
+used on RV32 Linux. [Run it](#measure-netbsd-boot-and-memory) on each of
+the four RV64 backends.
+
 The [Sv39 comparison](benchmarks/v0.9.5/report.md) measures sparse shadow
 paging and three software TLBs. A [benchmark-only 2 MiB policy](#measure-sv39-paging)
 reduced a cold traversal of 512 pages under a guest superpage from
@@ -120,7 +125,11 @@ and networking. Persistent changes and reboot sessions are unsupported.
 
 The [image builder](netbsd/image.sh) uses the stock NetBSD 11.1 GENERIC64
 kernel and the [riscv64 rescue set](https://cdn.netbsd.org/pub/NetBSD/NetBSD-11.1/riscv-riscv64/binary/sets/).
-The build checks both archive digests, the ELF and the resulting disk.
+It also builds a static [memory probe](netbsd/workload.c) using a pinned
+RISC-V GCC and binutils inside Docker. The [startup code](netbsd/start.S)
+uses the [NetBSD RISC-V system call convention](https://github.com/NetBSD/src/blob/netbsd-11/sys/arch/riscv/riscv/syscall.c)
+for output and exit. The build checks both archive digests, the kernel,
+the probe's ELF headers and the resulting disk.
 Use `.\netbsd\build.ps1 -Rebuild` to recreate the disk without reusing
 its build stage. The only GPT partition is a 30 MiB FFS filesystem.
 The device tree passes `root=dk0 -s` to the kernel.
@@ -134,7 +143,10 @@ The device tree passes `root=dk0 -s` to the kernel.
 
 The first command builds the inputs and [boots them on QEMU](netbsd/reference.py)
 with OpenSBI, one hart, 128 MiB, modern virtio-mmio and a temporary disk
-overlay. It then runs the [serial session](src/rv64/netbsd.rs) twice on
+overlay. Both disk-based QEMU checks use `-icount shift=3` to advance
+virtual time by instruction count. QEMU supplies a functional reference
+and contributes no timing samples. The script then runs the
+[serial session](src/rv64/netbsd.rs) twice on
 each Misa backend. Both machines must mount FFS, reach the shell, print
 distinct shell and child PIDs, return to the prompt and power off.
 The second command uses a hidden Windows console to test real key events,
@@ -152,6 +164,42 @@ Both modes default to shadow paging. `--shell` accepts one backend.
 virtual time, all RAM and final disk bytes across backends. Find
 `serial.log` and `status.txt` under `target/misa-netbsd/<backend>/`.
 The release script preserves both rounds under `target/misa-netbsd/smoke/`.
+
+### Measure NetBSD boot and memory
+
+**Rebuild the disk when upgrading from v0.10.2.** The old image still
+supports `--shell` and `--smoke` but lacks `/bin/misa-workload`.
+
+```powershell
+.\netbsd\build.ps1 -Rebuild
+.\netbsd\smoke.ps1 -Bench
+cargo run --locked --release -- netbsd target/misa-netbsd/netbsd-GENERIC64 --disk target/misa-netbsd/rootfs.img --bench
+```
+
+The smoke script checks the workload on QEMU with OpenSBI and runs the
+three-round Misa comparison. Once the images are ready, the Cargo command
+works offline. Add `--quick` to run just the shorter comparison on Misa.
+You can also run `/bin/misa-workload` directly at the single-user prompt.
+
+The [runner](src/rv64/netbsd/measure.rs) rotates shadow, TLB64, TLB256 and
+TLB1024 through one checked warm-up and 11 measured rounds. Each trial
+starts a new WHP partition with one hart, 128 MiB of RAM and a private disk.
+Boot time runs from first guest entry to the first validated `# ` prompt.
+The [shared loop](linux/memory.h) initializes 2,048 pages, shuffles their
+indices and makes 256 passes in that order. Only the interval between
+`MISA memory begin` and `MISA memory end` is timed. The process prints
+`MISA memory ba250d9a` after folding the final page values into the checksum.
+The shell must confirm a successful exit and return to the prompt before
+Misa requests poweroff.
+
+The runner compares CPU state at the timing boundaries and checks final
+guest state, device activity, virtual time, serial bytes, RAM and disk
+contents across backends. Find host metadata, raw nanoseconds, phase
+counters, quartiles and a Markdown comparison under
+`target/misa-bench/netbsd/`. Each boot has a transcript and status under
+`logs/<round>/<backend>/`. Quick runs use the separate `quick/` directory.
+See the [v0.10.3 results](benchmarks/v0.10.3/report.md) for the timing
+boundaries and interpretation of paired differences.
 
 ### Check the diskless console and timer
 

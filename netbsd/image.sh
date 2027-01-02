@@ -4,6 +4,15 @@ mkdir -p root/bin root/sbin root/dev root/etc root/tmp root/var/run out
 tar -xzf /rescue.tgz -C root ./rescue
 ln root/rescue/init root/sbin/init
 ln root/rescue/sh root/bin/sh
+cross=riscv64-unknown-elf-
+"${cross}gcc" -O2 -Wall -Werror -march=rv64gc -mabi=lp64d -ffreestanding \
+    -nostdlib -static -s -Wl,--no-relax -o root/bin/misa-workload start.S workload.c
+"${cross}readelf" -hln root/bin/misa-workload >out/workload.elf.txt
+grep -Eq 'Type: +EXEC ' out/workload.elf.txt
+grep -Eq 'Class: +ELF64' out/workload.elf.txt
+grep -Eq 'Machine: +RISC-V' out/workload.elf.txt
+grep -Eq 'NetBSD.*IDENT' out/workload.elf.txt
+if grep -Eq 'INTERP|DYNAMIC|RWE' out/workload.elf.txt; then exit 1; fi
 printf 'console "/usr/libexec/getty std.9600" vt100 on secure\n' >root/etc/ttys
 # The riscv port uses sys/conf/majors.std. Create devices in the image only.
 cat >devices <<'EOF'
@@ -31,4 +40,4 @@ start=2048,size=61440,type=49f48d5a-b10e-11dc-b99b-0019d1879648,uuid=7ab86211-f8
 EOF
 dd if=root.ffs of=out/rootfs.img conv=notrunc bs=1M seek=1
 cd out
-sha256sum rootfs.img >SHA256SUMS
+sha256sum rootfs.img workload.elf.txt >SHA256SUMS

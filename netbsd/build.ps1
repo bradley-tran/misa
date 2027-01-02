@@ -50,13 +50,14 @@ try {
     if ((Get-FileHash -Algorithm SHA512 -LiteralPath $source).Hash -ne $rescue) {
         throw "Unexpected $source. Remove the invalid archive before retrying."
     }
-    $build = @('buildx','build','--platform','linux/amd64','--build-context',"archives=$cache")
+    $build = @('buildx','build','--platform','linux/amd64','--build-context',"archives=$cache",
+               '--build-context','workload=linux')
     if ($Rebuild) { $build += @('--no-cache-filter','disk') }
     $build += @('--output',"type=local,dest=$output",'netbsd')
     if (Get-Command docker -ErrorAction SilentlyContinue) { docker @build }
     else { wsl.exe --exec docker @build }
     if ($LASTEXITCODE -ne 0) { throw 'NetBSD disk build failed' }
-    $digest = 'ebcacb347561685b99200de15c0462bb1dca74d9ab5d0bc2dce8a095b41cc133'
+    $digest = '76f723849e071f59ff84109ad1080e51088e337f181561aedff8cc83416fc802'
     if ((Get-FileHash -LiteralPath "$output/rootfs.img").Hash -ne $digest) {
         throw 'Unexpected NetBSD disk image'
     }

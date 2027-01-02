@@ -92,7 +92,7 @@ FROM arm-disk-base AS arm-disk
 RUN sh /rootfs.sh
 
 FROM arm-disk-base AS arm-benchmark
-COPY workload.c /
+COPY workload.c memory.h /
 RUN set -eu; cross=output/host/bin/arm-buildroot-linux-musleabi-; \
     "$cross"gcc -O2 -static -s -Wall -Werror -DMISA_FILE_ONLY /workload.c -o /workload; \
     "$cross"readelf -hlA /workload > /out/workload.elf.txt; \
@@ -131,7 +131,7 @@ RUN cp /out/busybox /busybox && make -j"$(nproc)" Image && \
 
 FROM busybox AS disk
 RUN apt-get install -y --no-install-recommends genext2fs e2fsprogs
-COPY workload.c initramfs.list init inittab rootfs.sh /
+COPY workload.c memory.h initramfs.list init inittab rootfs.sh /
 RUN set -eu; sed -i 's/\r$//' /init /initramfs.list /inittab /rootfs.sh; \
     cross=output/host/bin/riscv32-buildroot-linux-musl-; \
     "$cross"gcc -O2 -static -s -Wall -Werror /workload.c -o /workload; \

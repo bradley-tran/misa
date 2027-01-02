@@ -5,53 +5,18 @@
 #include <string.h>
 #include <unistd.h>
 
-#define PAGES 2048
-#define BYTES (1 << 20)
-#ifndef MISA_FILE_ONLY
-static volatile uint32_t pages[PAGES][1024];
-#endif
-static uint32_t data[BYTES / 4];
-
 static void marker(const char *s)
 {
     puts(s);
     fflush(stdout);
 }
 
-static uint32_t next(uint32_t x)
-{
-    return x * 1664525u + 1013904223u;
-}
+/* Keep printf inside memory() to preserve the original RV32 binary. */
+#define report_checksum(x) printf("MISA memory %08x\n", (x))
+#include "memory.h"
 
-#ifndef MISA_FILE_ONLY
-static void memory(void)
-{
-    unsigned order[PAGES];
-    uint32_t x = 0x4d495341;
-    for (unsigned i = 0; i < PAGES; i++) {
-        pages[i][0] = i;
-        order[i] = i;
-    }
-    for (unsigned i = PAGES - 1; i; i--) {
-        x = next(x);
-        unsigned j = x % (i + 1);
-        unsigned tmp = order[i];
-        order[i] = order[j];
-        order[j] = tmp;
-    }
-    marker("MISA memory begin");
-    for (unsigned pass = 0; pass < 256; pass++)
-        for (unsigned i = 0; i < PAGES; i++) {
-            volatile uint32_t *p = pages[order[i]];
-            x = next(x ^ *p);
-            *p = x;
-        }
-    marker("MISA memory end");
-    for (unsigned i = 0; i < PAGES; i++)
-        x = next(x ^ pages[i][0]);
-    printf("MISA memory %08x\n", x);
-}
-#endif
+#define BYTES (1 << 20)
+static uint32_t data[BYTES / 4];
 
 int main(int argc, char **argv)
 {

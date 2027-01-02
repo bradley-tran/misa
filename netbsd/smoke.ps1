@@ -1,11 +1,13 @@
 # Boot the same stock ELF on QEMU and Misa, diskless by default.
-param([switch]$Shell)
+param([switch]$Shell, [switch]$Bench)
 $ErrorActionPreference = 'Stop'
+if ($Shell -and $Bench) { throw 'Choose either -Shell or -Bench' }
+$withDisk = $Shell -or $Bench
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $output = 'target/misa-netbsd'
     $kernel = "$output/netbsd-GENERIC64"
-    & "$PSScriptRoot/build.ps1" -KernelOnly:(!$Shell)
+    & "$PSScriptRoot/build.ps1" -KernelOnly:(!$withDisk)
     $hash = '5eaf8e79972b830e740a4de1e22f09a3e8ccfa5d2a941edc5e9570dfe2319d9a'
     $run = "$output/smoke/$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')"
     New-Item -ItemType Directory -Path $run -Force | Out-Null
@@ -30,13 +32,19 @@ try {
         }
     }
 
-    $image = 'misa-rv64-sbi:0.10.2'
+    function Assert-MisaNetBsdWorkload([string]$Text, [string]$Label) {
+        $markers = '(?s)root on dk0.*?root file system type: ffs.*?Enter pathname of shell.*?\n# /bin/misa-workload .*?' +
+            '\nMISA memory begin\r?\nMISA memory end\r?\nMISA memory ba250d9a\r?\nMISA workload ok\r?\n# /rescue/halt -pq.*?power off'
+        if ($Text -cnotmatch $markers) { throw "$Label missing memory workload, checksum or shutdown" }
+    }
+
+    $image = 'misa-rv64-sbi:0.10.3'
     $build = @('buildx','build','--platform','linux/amd64','--load','-t',$image,
                '-f','tests/rv64-sbi/Dockerfile','tests')
-    if ($Shell) {
+    if ($withDisk) {
         $seed = "$output/rootfs.img"
         $before = (Get-FileHash -LiteralPath $seed).Hash.ToLowerInvariant()
-        $image = 'misa-netbsd:0.10.2'
+        $image = 'misa-netbsd:0.10.3'
         $build = @('buildx','build','--platform','linux/amd64','--load','-t',$image,'--target','reference','netbsd')
     }
     $native = Get-Command docker -ErrorAction SilentlyContinue
@@ -59,12 +67,13 @@ try {
         '-D /dev/shm/trace || test $? = 124; echo; grep -m 6 ^Trace /dev/shm/trace'
     $qemu = @('run','--rm','--read-only','--network','none','--mount',
               "type=bind,source=$path,target=/kernel,readonly",$image,'sh','-ec',$script)
-    if ($Shell) {
+    if ($withDisk) {
         if ($native) { $disk = (Resolve-Path $seed).Path }
         else { $disk = wsl.exe --exec realpath $seed }
         $qemu = @('run','--rm','--read-only','--network','none','--tmpfs','/var/tmp','--mount',
                   "type=bind,source=$path,target=/kernel,readonly",'--mount',
                   "type=bind,source=$disk,target=/rootfs.img,readonly",$image)
+        if ($Bench) { $qemu += @('python3','-u','/reference.py','--bench') }
     }
     if ($native) { $lines = docker @qemu } else { $lines = wsl.exe --exec docker @qemu }
     $code = $LASTEXITCODE
@@ -75,12 +84,36 @@ try {
         $text -notmatch 'Domain0 Boot HART\s+: 0\b' -or $text -notmatch 'Domain0 Next Mode\s+: S-mode' -or
         $text -notmatch 'Domain0 Next Address\s+: 0x0000000080200000' -or
         $text -notmatch 'Domain0 Next Arg1\s+: 0x0000000087e00000' -or
-        (!$Shell -and $text -notmatch '(?s)/ffffffc00000e2cc/[^\r\n]* riscv_timer_intr.*?/ffffffc00000e312/[^\r\n]* riscv_timer_intr.*?/ffffffc000266edc/[^\r\n]* hardclock')) {
+        (!$withDisk -and $text -notmatch '(?s)/ffffffc00000e2cc/[^\r\n]* riscv_timer_intr.*?/ffffffc00000e312/[^\r\n]* riscv_timer_intr.*?/ffffffc000266edc/[^\r\n]* hardclock')) {
         throw "QEMU reference failed. See $run/qemu.log"
     }
     Assert-MisaNetBsdConsole $text 'QEMU'
-    if ($Shell) {
-        if ($lines -cnotcontains "$before  /rootfs.img") { throw 'QEMU used the wrong disk' }
+    if ($withDisk -and $lines -cnotcontains "$before  /rootfs.img") { throw 'QEMU used the wrong disk' }
+    if ($Bench) {
+        Assert-MisaNetBsdWorkload $text 'QEMU'
+        Write-Output 'QEMU memory checksum and shutdown passed'
+        $results = 'target/misa-bench/netbsd/quick'
+        cargo run --locked --release -- netbsd $kernel --disk $seed --bench --quick
+        if ($LASTEXITCODE) { throw "NetBSD comparison failed. See $results/logs" }
+        if ((Get-FileHash -LiteralPath $seed).Hash -ne $before) { throw 'Modified the NetBSD seed' }
+        $digest = $null
+        foreach ($round in 0..3) {
+            foreach ($backend in 'shadow','tlb64','tlb256','tlb1024') {
+                $serial = "$results/logs/$round/$backend/serial.log"
+                $text = Get-Content -Raw -LiteralPath $serial
+                Assert-MisaNetBsdConsole $text $serial
+                Assert-MisaNetBsdWorkload $text $serial
+                $actual = (Get-FileHash -LiteralPath $serial).Hash
+                if ($digest -and $actual -ne $digest) { throw "$serial mismatch" }
+                $digest = $actual
+            }
+        }
+        if ((Import-Csv "$results/samples.csv").Count -ne 24 -or (Import-Csv "$results/summary.csv").Count -ne 8) {
+            throw 'Incomplete quick comparison'
+        }
+        Write-Output "NetBSD comparison passed. See $results and $run/qemu.log"
+        return
+    } elseif ($Shell) {
         Assert-MisaNetBsdShell $text 'QEMU'
         Write-Output 'QEMU shell, child and shutdown passed'
         $command = @('netbsd',$kernel,'--disk',$seed,'--smoke')

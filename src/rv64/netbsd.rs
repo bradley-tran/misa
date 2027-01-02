@@ -13,11 +13,28 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+mod measure;
 
 const COMMAND: &[u8] = b"echo shell=$$ && /bin/sh -c 'echo child=$$' && echo child-ok\r";
+const WORKLOAD: &[u8] = b"/bin/misa-workload && echo 'MISA workload ok'\r";
+const MARKERS: [&str; 4] = [
+    "MISA memory begin",
+    "MISA memory end",
+    "MISA memory ba250d9a",
+    "MISA workload ok",
+];
 const HALT: &[u8] = b"/rescue/halt -pq\r";
+const OUTPUT_LIMIT: usize = 16 << 20;
 
-#[derive(Debug, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    Smoke,
+    Shell,
+    Bench,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 enum Stage {
     #[default]
     Boot,
@@ -28,12 +45,15 @@ enum Stage {
     Parent,
     Child,
     Success,
+    Workload(usize),
     Prompt,
     Shutdown,
+    PowerOff,
 }
 
 #[derive(Default)]
 struct Session {
+    mode: Mode,
     stage: Stage,
     line: Vec<u8>,
     parent: u32,
@@ -55,6 +75,19 @@ impl Session {
                         .filter(|&n| n > 1)
                         .ok_or_else(|| format!("bad PID line: {line}"))
                 };
+                if self.mode == Mode::Bench && line.starts_with("MISA ") {
+                    let Stage::Workload(step) = self.stage else {
+                        return Err(format!("unexpected workload marker: {line}"));
+                    };
+                    if line != MARKERS[step] {
+                        return Err(format!("expected {}, got {line}", MARKERS[step]));
+                    }
+                    self.stage = if step + 1 == MARKERS.len() {
+                        Stage::Prompt
+                    } else {
+                        Stage::Workload(step + 1)
+                    };
+                }
                 match self.stage {
                     Stage::Boot if line.contains("NetBSD 11.1 (GENERIC64)") => {
                         self.stage = Stage::Root
@@ -75,6 +108,11 @@ impl Session {
                         self.stage = Stage::Success;
                     }
                     Stage::Success if line == "child-ok" => self.stage = Stage::Prompt,
+                    Stage::Shutdown
+                        if self.mode == Mode::Bench && line.ends_with("power off...") =>
+                    {
+                        self.stage = Stage::PowerOff;
+                    }
                     _ => {}
                 }
                 self.line.clear();
@@ -103,6 +141,13 @@ impl Session {
                 self.stage = Stage::Shell;
             } else if self.line == b"# " {
                 match self.stage {
+                    Stage::Shell if self.mode == Mode::Bench => {
+                        console.enqueue(WORKLOAD)?;
+                        self.stage = Stage::Workload(0);
+                    }
+                    Stage::Workload(0) => {
+                        return Err("missing NetBSD memory workload, rebuild the disk with netbsd/build.ps1".into());
+                    }
                     Stage::Shell => {
                         console.enqueue(COMMAND)?;
                         self.stage = Stage::Parent;
@@ -119,7 +164,9 @@ impl Session {
     }
 
     fn finish(&self) -> Result<(), String> {
-        if self.stage == Stage::Shutdown {
+        if self.stage == Stage::PowerOff
+            || (self.mode == Mode::Smoke && self.stage == Stage::Shutdown)
+        {
             Ok(())
         } else {
             Err(format!("early shutdown at {:?}", self.stage))
@@ -130,7 +177,8 @@ impl Session {
 struct Options<'a> {
     kernel: &'a str,
     disk: &'a str,
-    shell: bool,
+    mode: Mode,
+    quick: bool,
     backends: &'static [Backend],
 }
 
@@ -138,7 +186,8 @@ impl<'a> Options<'a> {
     fn parse(mut args: &[&'a str]) -> Result<Self, String> {
         let mut kernel = None;
         let mut disk = None;
-        let mut shell = None;
+        let mut mode = None;
+        let mut quick = false;
         let mut selection = None;
         while !args.is_empty() {
             match args {
@@ -150,8 +199,16 @@ impl<'a> Options<'a> {
                     selection = Some(crate::backends(name)?);
                     args = rest
                 }
-                [mode @ ("--shell" | "--smoke"), rest @ ..] if shell.is_none() => {
-                    shell = Some(*mode == "--shell");
+                ["--quick", rest @ ..] if !quick => {
+                    quick = true;
+                    args = rest
+                }
+                [flag @ ("--shell" | "--smoke" | "--bench"), rest @ ..] if mode.is_none() => {
+                    mode = Some(match *flag {
+                        "--shell" => Mode::Shell,
+                        "--bench" => Mode::Bench,
+                        _ => Mode::Smoke,
+                    });
                     args = rest
                 }
                 [file, rest @ ..] if kernel.is_none() && !file.starts_with("--") => {
@@ -161,15 +218,26 @@ impl<'a> Options<'a> {
                 _ => return Err(format!("invalid or repeated netbsd argument: {}", args[0])),
             }
         }
-        let backends = selection.unwrap_or(&[Backend::Shadow]);
-        let shell = shell.ok_or("netbsd requires --shell or --smoke")?;
-        if shell && backends.len() != 1 {
+        let mode = mode.ok_or("netbsd requires --shell, --smoke or --bench")?;
+        let backends = selection.unwrap_or(if mode == Mode::Bench {
+            &Backend::ALL
+        } else {
+            &[Backend::Shadow]
+        });
+        if quick && mode != Mode::Bench {
+            return Err("--quick requires --bench".into());
+        }
+        if mode == Mode::Bench && backends != Backend::ALL {
+            return Err("--bench requires all four backends".into());
+        }
+        if mode == Mode::Shell && backends.len() != 1 {
             return Err("--shell requires a single backend".into());
         }
         Ok(Self {
             kernel: kernel.ok_or("netbsd requires a kernel")?,
             disk: disk.ok_or("netbsd requires --disk")?,
-            shell,
+            mode,
+            quick,
             backends,
         })
     }
@@ -177,10 +245,11 @@ impl<'a> Options<'a> {
 
 fn execute(
     board: &mut Board,
-    shell: bool,
     session: &mut Session,
-    log: &mut fs::File,
+    log: &mut impl Write,
+    meter: &mut measure::Meter,
 ) -> Result<(), String> {
+    let shell = session.mode == Mode::Shell;
     let mut terminal = shell
         .then(|| Terminal::open("/rescue/halt -pq"))
         .transpose()?;
@@ -189,6 +258,9 @@ fn execute(
     let mut stdout = io::stdout().lock();
     let mut bytes = 0usize;
     board.machine.ctx().exec.left = BLOCK_LIMIT;
+    if session.mode == Mode::Bench {
+        meter.start(board);
+    }
     loop {
         if let Some(input) = &mut terminal {
             if poll.elapsed() >= Duration::from_millis(5) {
@@ -202,15 +274,22 @@ fn execute(
             Event::Console => {
                 let out = &board.console.output;
                 bytes += out.len();
-                if !shell && bytes > 16 << 20 {
+                if !shell && bytes > OUTPUT_LIMIT {
                     return Err("console exceeded 16 MiB".into());
                 }
-                log.write_all(out)
-                    .and_then(|_| stdout.write_all(out))
-                    .and_then(|_| stdout.flush())
-                    .map_err(|e| e.to_string())?;
+                log.write_all(out).map_err(|e| e.to_string())?;
+                if session.mode != Mode::Bench {
+                    stdout
+                        .write_all(out)
+                        .and_then(|_| stdout.flush())
+                        .map_err(|e| e.to_string())?;
+                }
                 if !shell {
+                    let before = session.stage;
                     session.observe(&mut board.console)?;
+                    if session.mode == Mode::Bench && session.stage != before {
+                        meter.observe(board, session.stage)?;
+                    }
                 }
             }
             Event::TimerSet(_) | Event::TimerEnabled => {}
@@ -233,23 +312,56 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     if seed.metadata().map_err(|e| e.to_string())?.len() != DISK_BYTES {
         return Err("expected a 32 MiB NetBSD disk".into());
     }
+    if opts.mode == Mode::Bench {
+        return measure::run(&boot, &mut seed, opts.quick);
+    }
+    round(
+        &boot,
+        &mut seed,
+        opts.mode,
+        opts.backends,
+        Path::new("target/misa-netbsd"),
+    )?;
+    Ok(())
+}
+
+// Compare one completed boot at a time against the first in this round.
+// Retain the reference bytes, but release its partition before the next boot.
+fn round(
+    boot: &Boot,
+    seed: &mut fs::File,
+    mode: Mode,
+    backends: &[Backend],
+    root: &Path,
+) -> Result<Vec<[measure::Sample; 2]>, String> {
     let mut first = None;
-    for &backend in opts.backends {
+    let mut results = Vec::new();
+    for &backend in backends {
         let name = backend.name();
-        let dir = Path::new("target/misa-netbsd").join(name);
+        let dir = root.join(name);
         let mut file = disk::private().map_err(|e| e.to_string())?;
         seed.rewind().map_err(|e| e.to_string())?;
-        if io::copy(&mut seed, &mut file).map_err(|e| e.to_string())? != DISK_BYTES {
+        if io::copy(seed, &mut file).map_err(|e| e.to_string())? != DISK_BYTES {
             return Err("disk changed during copy".into());
         }
-        let mut board = Board::with_disk(&boot, backend, Some(file))?;
-        let mut session = Session::default();
+        let mut board = Board::with_disk(boot, backend, Some(file))?;
+        let mut session = Session {
+            mode,
+            ..Default::default()
+        };
+        let mut meter = measure::Meter::default();
         let serial = dir.join("serial.log");
-        let mut log = fs::create_dir_all(&dir)
+        let log = fs::create_dir_all(&dir)
             .and_then(|_| fs::File::create(&serial))
             .map_err(|e| format!("{}: {e}", dir.display()))?;
-        let result = execute(&mut board, opts.shell, &mut session, &mut log).and_then(|()| {
-            if !opts.shell
+        // Keep interactive logs live. Benchmark transcripts fit in the buffer
+        // and go to disk after both measurement intervals have ended.
+        let mut log =
+            io::BufWriter::with_capacity(if mode == Mode::Bench { OUTPUT_LIMIT } else { 0 }, log);
+        let result = execute(&mut board, &mut session, &mut log, &mut meter);
+        log.flush().map_err(|e| e.to_string())?;
+        let result = result.and_then(|()| {
+            if mode != Mode::Shell
                 && (board.devices.counts.errors != 0
                     || board.devices.counts.reads == 0
                     || board.devices.rx_bytes == 0
@@ -271,10 +383,10 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             Ok(()) => "Shutdown".to_owned(),
             Err(e) => format!("FAIL {e}"),
         };
-        let pids = if opts.shell {
-            String::new()
-        } else {
+        let pids = if mode == Mode::Smoke {
             format!(" shell={} child={}", session.parent, session.child)
+        } else {
+            String::new()
         };
         let summary = format!(
             "{name} {reason} pc={pc:#018x} ticks={} idle_ticks={} timer_interrupts={} external_interrupts={}{pids} rx_bytes={} reads={} errors={}",
@@ -296,8 +408,9 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         fs::write(dir.join("status.txt"), status).map_err(|e| e.to_string())?;
         println!("{summary}");
         result.map_err(|e| format!("{name}: {e} (see {})", dir.display()))?;
-        if opts.backends.len() > 1 {
+        if backends.len() > 1 {
             let state = (
+                meter.boundaries,
                 state,
                 dev,
                 board.console.input,
@@ -306,7 +419,9 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             let ram = m.vm.ram();
             if let Some((ref previous, ref memory, ref image)) = first {
                 if &state != previous {
-                    return Err(format!("{name}: CPU, device or console mismatch"));
+                    return Err(format!(
+                        "{name}: phase or final CPU, device or console mismatch"
+                    ));
                 }
                 if let Some(i) = ram.iter().zip(memory).position(|(a, b)| a != b) {
                     return Err(format!(
@@ -321,8 +436,16 @@ pub fn run(args: &[&str]) -> Result<(), String> {
                 first = Some((state, ram.to_vec(), disk));
             }
         }
+        if mode == Mode::Bench {
+            results.push(
+                meter
+                    .samples
+                    .try_into()
+                    .map_err(|_| "incomplete NetBSD benchmark")?,
+            );
+        }
     }
-    Ok(())
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -335,7 +458,7 @@ mod tests {
             Options::parse(&["--backend", "all", "kernel", "--smoke", "--disk", "seed"]).unwrap();
         assert_eq!(all.backends, Backend::ALL);
         let live = Options::parse(&["kernel", "--disk", "seed", "--shell"]).unwrap();
-        assert!(live.shell);
+        assert_eq!(live.mode, Mode::Shell);
         assert_eq!(live.backends, &[Backend::Shadow]);
         for args in [
             &["--disk", "seed", "--shell"][..],
@@ -352,6 +475,94 @@ mod tests {
 
     const BOOT: &[u8] = b"NetBSD 11.1 (GENERIC64) #0\r\nroot on dk0\n\
         root file system type: ffs\nEnter pathname of shell or RETURN for /rescue/sh: \r\n# ";
+
+    #[test]
+    fn bench_requires_every_backend_and_is_the_only_quick_mode() {
+        let args = ["kernel", "--disk", "seed", "--bench"];
+        let full = Options::parse(&args).unwrap();
+        assert_eq!(full.mode, Mode::Bench);
+        assert!(!full.quick);
+        assert_eq!(full.backends, Backend::ALL);
+        let quick = Options::parse(&[
+            "--quick",
+            "kernel",
+            "--bench",
+            "--disk",
+            "seed",
+            "--backend",
+            "all",
+        ])
+        .unwrap();
+        assert!(quick.quick && quick.backends == Backend::ALL);
+        for extra in [
+            &["--backend", "tlb256"][..],
+            &["--shell"],
+            &["--smoke"],
+            &["--bench"],
+            &["--quick", "--quick"],
+        ] {
+            assert!(Options::parse(&[args.as_slice(), extra].concat()).is_err());
+        }
+        for mode in ["--shell", "--smoke"] {
+            assert!(Options::parse(&["kernel", "--disk", "seed", mode, "--quick"]).is_err());
+        }
+    }
+
+    fn workload_start() -> (Session, Console) {
+        let mut s = Session {
+            mode: Mode::Bench,
+            ..Default::default()
+        };
+        let mut c = Console {
+            output: BOOT.to_vec(),
+            ..Default::default()
+        };
+        s.observe(&mut c).unwrap();
+        assert_eq!(
+            c.input.drain(..).collect::<Vec<_>>(),
+            [b"\r".as_slice(), WORKLOAD].concat()
+        );
+        c.output = [WORKLOAD, b"\n"].concat();
+        s.observe(&mut c).unwrap();
+        assert_eq!(s.stage, Stage::Workload(0));
+        (s, c)
+    }
+
+    #[test]
+    fn benchmark_requires_checksum_success_prompt_and_poweroff() {
+        let (mut s, mut c) = workload_start();
+        for line in MARKERS {
+            for byte in line.bytes().chain(*b"\r\n") {
+                c.output = vec![byte];
+                s.observe(&mut c).unwrap();
+            }
+            assert!(c.input.is_empty() && s.finish().is_err());
+        }
+        c.output = b"# ".to_vec();
+        s.observe(&mut c).unwrap();
+        assert_eq!(c.input.drain(..).collect::<Vec<_>>(), HALT);
+        assert!(s.finish().is_err());
+        c.output = [HALT, b"\n[   1.85] power off...\r\n"].concat();
+        s.observe(&mut c).unwrap();
+        s.finish().unwrap();
+    }
+
+    #[test]
+    fn reject_incomplete_or_invalid_memory_trials() {
+        for bad in [
+            "-sh: /bin/misa-workload: not found\n# ",
+            "MISA memory end\n",
+            "MISA memory begin\nMISA memory begin\n",
+            "MISA memory begin\nMISA memory end\nMISA memory ba250d9b\n",
+            "MISA memory begin\nMISA memory end\nMISA memory ba250d9a\n# ",
+            "MISA memory begin\nMISA memory end\nMISA memory ba250d9a\nMISA workload ok\nMISA workload ok\n",
+            "MISA memory begin\npanic: ",
+        ] {
+            let (mut s, mut c) = workload_start();
+            c.output = bad.into();
+            assert!(s.observe(&mut c).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn fragmented_serial_requires_real_child_output_and_second_prompt() {

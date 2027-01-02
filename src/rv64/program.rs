@@ -4,11 +4,29 @@ use crate::{
     sv39::{Context, Fetch, System},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cache {
+    Classic,
+    Large,
+    Reuse,
+}
+
+impl Cache {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Large => "large",
+            Self::Reuse => "reuse",
+        }
+    }
+}
+
 pub(super) struct Machine {
     pub vm: FlatVm,
     plan: Plan,
     backend: Backend,
     rvc: bool,
+    cache: Cache,
     pub translations: usize,
     pub returns: usize,
 }
@@ -35,7 +53,14 @@ impl Machine {
         } else {
             System::fixed()
         };
-        let mut m = Self::start(image.entry, image.rvc, image.supervisor, sys, backend)?;
+        let mut m = Self::start(
+            image.entry,
+            image.rvc,
+            image.supervisor,
+            sys,
+            backend,
+            Cache::Classic,
+        )?;
         m.vm.ram()
             .copy_from_slice(object::pod::bytes_of_slice(&image.ram));
         if !image.supervisor {
@@ -50,12 +75,16 @@ impl Machine {
         supervisor: bool,
         sys: System,
         backend: Backend,
+        cache: Cache,
     ) -> Result<Self, String> {
+        assert!(cache == Cache::Classic || (supervisor && sys.config.sbi != 0));
         let mut plan = Plan::new(false, &[]);
         if supervisor {
             let v = crate::whp::vectors();
             plan = plan.with_services(Services {
-                dispatch: if sys.config.sbi != 0 {
+                dispatch: if cache == Cache::Reuse {
+                    v.rv64_reuse_dispatch
+                } else if sys.config.sbi != 0 {
                     v.rv64_sbi_dispatch
                 } else {
                     v.rv64_dispatch
@@ -66,13 +95,20 @@ impl Machine {
                 instruction: v.rv64_system,
             });
         }
-        let mut vm = FlatVm::sv39(backend, &plan, sys.config.bytes as usize)?;
+        // Both enlarged configurations use the same GPA and capacity.
+        // Large keeps the original dispatcher and never publishes snapshots.
+        let storage = match cache {
+            Cache::Classic => CacheMode::Classic,
+            Cache::Large | Cache::Reuse => CacheMode::Reuse,
+        };
+        let mut vm = FlatVm::sv39(backend, &plan, sys.config.bytes as usize, storage)?;
         vm.prepare(entry, BLOCK_LIMIT)?;
         let mut m = Self {
             vm,
             plan,
             backend,
             rvc,
+            cache,
             translations: 0,
             returns: 0,
         };
@@ -116,8 +152,23 @@ impl Machine {
         };
         let mut split = [0; 4];
         let bytes = instruction_bytes(self.vm.ram(), fetch, &mut split);
-        let code = jit::block(bytes, pc, self.rvc, &sys, limit, &self.plan, self.backend);
-        self.vm.install(pc, &code, 0..0)?;
+        let (code, len) = jit::block(bytes, pc, self.rvc, &sys, limit, &self.plan, self.backend);
+        let start = fetch.pa as usize;
+        let range =
+            if self.cache == Cache::Reuse && fetch.suffix_plus_one == 0 && limit == BLOCK_WORDS {
+                start..start + len
+            } else {
+                0..0
+            };
+        self.vm.install(
+            pc,
+            &code,
+            crate::whp::Snapshot::Rv64 {
+                range,
+                bare: sys.satp == 0,
+                rvc: self.rvc,
+            },
+        )?;
         self.translations += 1;
         Ok(None)
     }

@@ -430,7 +430,13 @@ fn disk_mmio_matches_interpreter_and_rejects_byte_loads() {
     assert!(Board::reset(&boot, Backend::Shadow).is_err());
     let words = [i(3, 2, 5, 3, 0), i(3, 6, 6, 3, 0x100), i(3, 4, 7, 3, 0)];
     for backend in Backend::ALL {
-        let mut b = Board::with_disk(&boot, backend, Some(crate::devices::scratch())).unwrap();
+        let mut b = Board::with_disk(
+            &boot,
+            backend,
+            Some(crate::devices::scratch()),
+            crate::rv64::program::Cache::Classic,
+        )
+        .unwrap();
         let mut r = Reference::sbi(&boot);
         let at = (START - Config::SBI.base) as usize;
         let code = object::pod::bytes_of_slice(&words);

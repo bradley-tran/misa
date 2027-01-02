@@ -38,7 +38,9 @@ pub(super) fn block(
     limit: usize,
     plan: &Plan,
     backend: Backend,
-) -> Code {
+) -> (Code, usize) {
+    let available = bytes.len();
+    let mut incomplete = false;
     let mut b = Block {
         code: Code::default(),
         plan,
@@ -59,6 +61,9 @@ pub(super) fn block(
         } else {
             // Dispatch to the split instruction before walking the next page.
             let Some((full, rest)) = bytes.split_first_chunk::<4>() else {
+                // The prefix affected block length. A patch to make it a
+                // compressed instruction would change the next dispatch.
+                incomplete = true;
                 break;
             };
             let word = u32::from_le_bytes(*full);
@@ -67,17 +72,24 @@ pub(super) fn block(
         };
         let next = b.pc.wrapping_add(len);
         match word.and_then(|w| b.instruction(w, raw, next)) {
-            Some(true) => return b.code,
+            Some(true) => return (b.code, available - bytes.len()),
             Some(false) => b.pc = next,
             None => {
                 b.trap(2, u64::from(raw));
-                return b.code;
+                return (b.code, available - bytes.len());
             }
         }
     }
     b.key(b.pc);
     b.code.dispatch();
-    b.code
+    (
+        b.code,
+        if incomplete {
+            0
+        } else {
+            available - bytes.len()
+        },
+    )
 }
 
 impl Block<'_> {
@@ -457,5 +469,33 @@ impl Block<'_> {
         if f & 2 != 0 {
             self.code.emit(&[0x48, 0x89, 0xd0]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_ends_with_the_last_decoded_instruction() {
+        let plan = Plan::new(false, &[]);
+        let bytes = |half: &[u16]| {
+            block(
+                object::pod::bytes_of_slice(half),
+                0x1002,
+                true,
+                &sv39::System::fixed(),
+                BLOCK_WORDS,
+                &plan,
+                Backend::Shadow,
+            )
+            .1
+        };
+        // C.NOP, ADDI and a terminating jump, followed by unrelated code.
+        assert_eq!(bytes(&[1, 0x13, 0, 0x6f, 0, 1]), 10);
+        assert_eq!(bytes(&[1, 0, 1]), 4); // illegal compressed instruction
+        assert_eq!(bytes(&[1, 0xffff, 0xffff, 1]), 6);
+        assert_eq!(bytes(&[1, 1, 0x13]), 0); // incomplete prefix affects the block
+        assert_eq!(bytes(&[1; BLOCK_WORDS + 1]), BLOCK_WORDS * 2);
     }
 }

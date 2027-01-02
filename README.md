@@ -38,10 +38,12 @@ precisions and checks dynamic rounding and the inexact flag inside WHP.
 Both canonical halves of the address space are available with 4 MiB of
 physical memory by default or 128 MiB on the SBI machine.
 
-The [NetBSD comparison](benchmarks/v0.10.3/report.md) measures time to
-the single-user prompt and the same [8 MiB memory loop](linux/memory.h)
-used on RV32 Linux. [Run it](#measure-netbsd-boot-and-memory) on each of
-the four RV64 backends.
+With [translated block reuse](#measure-netbsd-block-reuse) inside WHP,
+NetBSD reached the single-user prompt in 906–941 ms on the reference
+host. The [v0.10.4 comparison](benchmarks/v0.10.4/report.md) measures
+reuse against both the original dispatcher and a larger code cache.
+The [v0.10.3 comparison](benchmarks/v0.10.3/report.md) introduced the
+same [8 MiB memory loop](linux/memory.h) used on RV32 Linux.
 
 The [Sv39 comparison](benchmarks/v0.9.5/report.md) measures sparse shadow
 paging and three software TLBs. A [benchmark-only 2 MiB policy](#measure-sv39-paging)
@@ -200,6 +202,61 @@ counters, quartiles and a Markdown comparison under
 `logs/<round>/<backend>/`. Quick runs use the separate `quick/` directory.
 See the [v0.10.3 results](benchmarks/v0.10.3/report.md) for the timing
 boundaries and interpretation of paired differences.
+
+### Measure NetBSD block reuse
+
+```powershell
+.\netbsd\smoke.ps1 -CompareCache
+cargo run --locked --release -- netbsd target/misa-netbsd/netbsd-GENERIC64 --disk target/misa-netbsd/rootfs.img --bench --compare-cache
+```
+
+Disk-backed NetBSD sessions use `reuse` by default, including `--shell`,
+`--smoke` and ordinary `--bench`. The v0.10.3 kernel and disk still work.
+The smoke script checks the same workload under QEMU and runs the quick
+comparison on Misa. The Cargo command runs the full comparison offline
+with prepared images. Add `--quick` for three measured rounds.
+
+| Configuration | x64 code | L2 index | Instruction snapshots | Extra partition storage |
+| --- | ---: | ---: | ---: | ---: |
+| `classic` | 1 MiB | — | — | — |
+| `large` | 6 MiB | Unused | Unused | 8 MiB |
+| `reuse` | 6 MiB | 1 MiB | 1 MiB | 8 MiB |
+
+All three use the same 4,096-entry first-level dispatch table (L1).
+The two larger configurations map the same extra storage beyond the
+128 MiB guest RAM. Only `reuse` populates the second level (L2).
+The [host](src/whp/cache.rs) publishes the index and snapshots read-only
+to the virtual processor and maps generated code read-only and executable.
+Each new partition starts empty.
+
+On an L1 miss the [RV64 runtime](src/runtime/rv64.rs) hashes the halfword
+address into 65,536 slots. A candidate must match the full virtual PC,
+Bare or Sv39 addressing and the compressed instruction setting. A fresh
+instruction fetch checks the current mapping, privilege and execute
+permission and updates the accessed bit. If every instruction byte
+matches, the runtime restores L1 and executes the block inside WHP.
+Changed code goes to the translator. Failed fetches take the normal
+trap path. Both successful dispatches and failed fetches cost one tick.
+
+Fences and address-space changes still invalidate L1. A split instruction
+and a block shortened by a trailing split prefix stay in L1 only.
+Recycling code or snapshot storage clears both levels. Diskless boots
+and the standalone RV64 runners retain `classic`.
+
+The [comparison](benchmarks/v0.10.4/report.md) rotates backend order and
+runs the three configurations consecutively for each backend, rotating
+which runs first. It checks one warm-up and measures 11 rounds. Each
+round compares architectural state and device activity at each timing
+boundary and checks final serial bytes, RAM and disk. Paging work must
+also match between configurations on the same backend.
+
+Find results in `target/misa-bench/netbsd/compare-cache/` or its `quick/`
+subdirectory. Look for transcripts and status files under
+`logs/<round>/<backend>/<cache>/`.
+The summary pairs each candidate with its control in the same round.
+Only the full comparison evaluates the release target. On every backend
+the median time to the prompt with reuse must fall at least 20% below
+classic and finish strictly below large.
 
 ### Check the diskless console and timer
 
@@ -1943,7 +2000,9 @@ Device tests exercise signed and unsigned UART loads, compressed PLIC
 transfers, RAM-to-MMIO remapping, self-IPIs, interrupt priority and
 timer stops with missing service or return. Tests also cover simultaneous
 disk and UART interrupts, input waking `WFI`, DMA bounds above the RAM
-base and shell responses split across serial writes. The [NetBSD checks](#boot-netbsd)
+base and shell responses split across serial writes. The [reuse tests](src/rv64/tests/whp/reuse.rs)
+check L1 collisions, timer delivery, fences, modified instructions, remapping,
+privilege changes and faults on split fetches. The [NetBSD checks](#boot-netbsd)
 run separately from Cargo tests.
 
 The [ARM differential tests](src/arm/program/tests.rs) cover shadow and

@@ -1,5 +1,6 @@
 //! Single-user NetBSD sessions on the RV64 SBI board.
 use super::board::{Boot, system::Board};
+use super::program::Cache;
 use crate::{
     abi::{BLOCK_LIMIT, Backend},
     devices::{Console, DISK_BYTES, disk},
@@ -14,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 mod measure;
+
+// The v0.10.4 full comparison met both boot targets on every backend.
+const DEFAULT_CACHE: Cache = Cache::Reuse;
 
 const COMMAND: &[u8] = b"echo shell=$$ && /bin/sh -c 'echo child=$$' && echo child-ok\r";
 const WORKLOAD: &[u8] = b"/bin/misa-workload && echo 'MISA workload ok'\r";
@@ -179,6 +183,7 @@ struct Options<'a> {
     disk: &'a str,
     mode: Mode,
     quick: bool,
+    compare_cache: bool,
     backends: &'static [Backend],
 }
 
@@ -188,6 +193,7 @@ impl<'a> Options<'a> {
         let mut disk = None;
         let mut mode = None;
         let mut quick = false;
+        let mut compare_cache = false;
         let mut selection = None;
         while !args.is_empty() {
             match args {
@@ -201,6 +207,10 @@ impl<'a> Options<'a> {
                 }
                 ["--quick", rest @ ..] if !quick => {
                     quick = true;
+                    args = rest
+                }
+                ["--compare-cache", rest @ ..] if !compare_cache => {
+                    compare_cache = true;
                     args = rest
                 }
                 [flag @ ("--shell" | "--smoke" | "--bench"), rest @ ..] if mode.is_none() => {
@@ -227,6 +237,9 @@ impl<'a> Options<'a> {
         if quick && mode != Mode::Bench {
             return Err("--quick requires --bench".into());
         }
+        if compare_cache && mode != Mode::Bench {
+            return Err("--compare-cache requires --bench".into());
+        }
         if mode == Mode::Bench && backends != Backend::ALL {
             return Err("--bench requires all four backends".into());
         }
@@ -238,6 +251,7 @@ impl<'a> Options<'a> {
             disk: disk.ok_or("netbsd requires --disk")?,
             mode,
             quick,
+            compare_cache,
             backends,
         })
     }
@@ -313,13 +327,13 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         return Err("expected a 32 MiB NetBSD disk".into());
     }
     if opts.mode == Mode::Bench {
-        return measure::run(&boot, &mut seed, opts.quick);
+        return measure::run(&boot, &mut seed, opts.quick, opts.compare_cache);
     }
     round(
         &boot,
         &mut seed,
         opts.mode,
-        opts.backends,
+        &measure::schedule(opts.backends, 0, false),
         Path::new("target/misa-netbsd"),
     )?;
     Ok(())
@@ -331,20 +345,29 @@ fn round(
     boot: &Boot,
     seed: &mut fs::File,
     mode: Mode,
-    backends: &[Backend],
+    trials: &[measure::Trial],
     root: &Path,
 ) -> Result<Vec<[measure::Sample; 2]>, String> {
     let mut first = None;
     let mut results = Vec::new();
-    for &backend in backends {
+    let mut previous_paging = None;
+    for &measure::Trial {
+        backend,
+        cache,
+        compare,
+    } in trials
+    {
         let name = backend.name();
-        let dir = root.join(name);
+        let mut dir = root.join(name);
+        if compare {
+            dir.push(cache.name());
+        }
         let mut file = disk::private().map_err(|e| e.to_string())?;
         seed.rewind().map_err(|e| e.to_string())?;
         if io::copy(seed, &mut file).map_err(|e| e.to_string())? != DISK_BYTES {
             return Err("disk changed during copy".into());
         }
-        let mut board = Board::with_disk(boot, backend, Some(file))?;
+        let mut board = Board::with_disk(boot, backend, Some(file), cache)?;
         let mut session = Session {
             mode,
             ..Default::default()
@@ -377,7 +400,9 @@ fn round(
         let pc = c.exec.key;
         let s = c.sys;
         let (x, f, fcsr, reservation, mapped) = (c.x, c.f, c.fcsr, c.reservation, c.sv39_fetch);
-        let state = (pc, x, f, fcsr, reservation, s, mapped);
+        let state = (pc, x, f, fcsr, reservation, s, mapped, c.exec.left);
+        let reuse = c.reuse;
+        let paging = measure::paging(c);
         let dev = board.devices;
         let reason = match &result {
             Ok(()) => "Shutdown".to_owned(),
@@ -389,26 +414,46 @@ fn round(
             String::new()
         };
         let summary = format!(
-            "{name} {reason} pc={pc:#018x} ticks={} idle_ticks={} timer_interrupts={} external_interrupts={}{pids} rx_bytes={} reads={} errors={}",
+            "{name} {reason} pc={pc:#018x} ticks={} idle_ticks={} timer_interrupts={} external_interrupts={}{pids} rx_bytes={} reads={} errors={} cache={}",
             s.time,
             s.idle_ticks,
             s.timer_interrupts,
             s.external_interrupts,
             dev.rx_bytes,
             dev.counts.reads,
-            dev.counts.errors
+            dev.counts.errors,
+            cache.name()
         );
         let ram_crc = crc32fast::hash(m.vm.ram());
         let disk = disk::snapshot(board.disk.as_mut().unwrap())?;
         let disk_crc = crc32fast::hash(&disk);
         let status = format!(
-            "{summary}\nram_crc32={ram_crc:08x} disk_crc32={disk_crc:08x}\ntranslations={} bytes={} flushes={} whp_returns={}\nsv39_fetch={mapped} system={s:#x?}\nx={x:#x?}\nf={f:#x?}\nfcsr={fcsr:#x} reservation={reservation:#x}\ndevices={dev:?}\n",
-            m.translations, m.vm.code_bytes, m.vm.cache.flushes, m.returns
+            "{summary}\nram_crc32={ram_crc:08x} disk_crc32={disk_crc:08x}\ntranslations={} bytes={} flushes={} whp_returns={}\n{reuse:?} replacements={} source_full={} paging={paging:?}\nsv39_fetch={mapped} system={s:#x?}\nx={x:#x?}\nf={f:#x?}\nfcsr={fcsr:#x} reservation={reservation:#x}\ndevices={dev:?}\n",
+            m.translations,
+            m.vm.code_bytes,
+            m.vm.cache.flushes,
+            m.returns,
+            m.vm.cache.replacements,
+            m.vm.cache.source_flushes
         );
         fs::write(dir.join("status.txt"), status).map_err(|e| e.to_string())?;
         println!("{summary}");
         result.map_err(|e| format!("{name}: {e} (see {})", dir.display()))?;
-        if backends.len() > 1 {
+        if compare {
+            if cache == Cache::Reuse && reuse.hits == 0 {
+                return Err(format!("{name}: no RV64 reuse hits"));
+            }
+            meter.paging.push(paging);
+            // Trials for a backend are adjacent, even when their order rotates.
+            if let Some((prior, ref work)) = previous_paging
+                && prior == backend
+                && work != &meter.paging
+            {
+                return Err(format!("{name}/{}: paging work mismatch", cache.name()));
+            }
+            previous_paging = Some((backend, meter.paging));
+        }
+        if trials.len() > 1 {
             let state = (
                 meter.boundaries,
                 state,
@@ -481,10 +526,11 @@ mod tests {
         let args = ["kernel", "--disk", "seed", "--bench"];
         let full = Options::parse(&args).unwrap();
         assert_eq!(full.mode, Mode::Bench);
-        assert!(!full.quick);
+        assert!(!full.quick && !full.compare_cache);
         assert_eq!(full.backends, Backend::ALL);
         let quick = Options::parse(&[
             "--quick",
+            "--compare-cache",
             "kernel",
             "--bench",
             "--disk",
@@ -493,18 +539,22 @@ mod tests {
             "all",
         ])
         .unwrap();
-        assert!(quick.quick && quick.backends == Backend::ALL);
+        assert!(quick.quick && quick.compare_cache && quick.backends == Backend::ALL);
         for extra in [
             &["--backend", "tlb256"][..],
             &["--shell"],
             &["--smoke"],
             &["--bench"],
             &["--quick", "--quick"],
+            &["--compare-cache", "--compare-cache"],
         ] {
             assert!(Options::parse(&[args.as_slice(), extra].concat()).is_err());
         }
         for mode in ["--shell", "--smoke"] {
             assert!(Options::parse(&["kernel", "--disk", "seed", mode, "--quick"]).is_err());
+            assert!(
+                Options::parse(&["kernel", "--disk", "seed", mode, "--compare-cache"]).is_err()
+            );
         }
     }
 

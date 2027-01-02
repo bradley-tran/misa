@@ -1,6 +1,6 @@
 //! One RV64 SBI boot. The caller decides when to stop or start a new boot.
 use super::*;
-use crate::rv64::program::Machine;
+use crate::rv64::program::{Cache, Machine};
 
 pub(crate) struct Board {
     pub machine: Machine,
@@ -11,18 +11,19 @@ pub(crate) struct Board {
 
 impl Board {
     pub fn reset(boot: &Boot, backend: Backend) -> Result<Self, String> {
-        Self::with_disk(boot, backend, None)
+        Self::with_disk(boot, backend, None, Cache::Classic)
     }
 
     pub fn with_disk(
         boot: &Boot,
         backend: Backend,
         disk: Option<std::fs::File>,
+        cache: Cache,
     ) -> Result<Self, String> {
         if (boot.sys.config.disk != 0) != disk.is_some() {
             return Err("RV64 disk attachment disagrees with device tree".into());
         }
-        let mut machine = Machine::start(boot.entry, boot.rvc, true, boot.sys, backend)?;
+        let mut machine = Machine::start(boot.entry, boot.rvc, true, boot.sys, backend, cache)?;
         machine.ctx().x = boot.x;
         boot.install(machine.vm.ram());
         Ok(Self {

@@ -66,6 +66,7 @@ pub struct Vectors {
     pub rv64_trap: u64,
     pub rv64_system: u64,
     pub rv64_sbi_dispatch: u64,
+    pub rv64_reuse_dispatch: u64,
 }
 
 // Common prefix of an execution context. Guest registers and flags follow
@@ -194,6 +195,60 @@ impl CachedBlock {
     }
 }
 
+// The RV64 direct-mapped index occupies the same 1 MiB as the RV32 one.
+// The 20-bit snapshot offset leaves space for the 9-bit byte count and
+// both JIT mode bits. A zero length denotes an empty slot, even at PC 0.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Rv64Block {
+    pub pc: u64,
+    pub code: u32,
+    meta: u32,
+}
+
+impl Rv64Block {
+    pub fn slot(pc: u64) -> usize {
+        ((pc >> 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize
+    }
+
+    fn mode(bare: bool, rvc: bool) -> u32 {
+        (u32::from(bare) << 29) | (u32::from(rvc) << 30)
+    }
+
+    pub fn new(pc: u64, code: usize, source: usize, bytes: usize, bare: bool, rvc: bool) -> Self {
+        assert!(code < L2_CODE && source < L2_SOURCE && bytes <= BLOCK_WORDS * 4);
+        let block = Self {
+            pc,
+            code: code as u32,
+            meta: source as u32 | ((bytes as u32) << 20) | Self::mode(bare, rvc),
+        };
+        assert!(block.matches(pc, bare, rvc));
+        block
+    }
+
+    pub fn bytes(self) -> usize {
+        ((self.meta >> 20) & 511) as usize
+    }
+
+    pub fn source(self) -> usize {
+        self.meta as usize & (L2_SOURCE - 1)
+    }
+
+    pub fn matches(self, pc: u64, bare: bool, rvc: bool) -> bool {
+        let width = if rvc { 2 } else { 4 };
+        let bytes = self.bytes();
+        self.pc == pc
+            && self.meta & (7 << 29) == Self::mode(bare, rvc)
+            && (pc as usize).is_multiple_of(width)
+            && (width..=BLOCK_WORDS * 4).contains(&bytes)
+            && bytes.is_multiple_of(width)
+            && pc as usize % PAGE + bytes <= PAGE
+            && self.source().is_multiple_of(4)
+            && self.source() + bytes <= L2_SOURCE
+            && (self.code as usize) < L2_CODE
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReuseCounts {
@@ -301,6 +356,8 @@ impl Entry {
 
 const _: () = {
     assert!(size_of::<CachedBlock>() == 16);
+    assert!(size_of::<Rv64Block>() * L2_SLOTS == L2_INDEX);
+    assert!(L2_SLOTS == 1 << 16 && L2_SOURCE == 1 << 20 && BLOCK_WORDS * 4 < 512);
     assert!(L2_SIZE == 8 << 20);
     assert!(CacheLayout::BASE.size() == L2_SIZE);
     assert!(CacheLayout::ARM_DISK.size() == 32 << 20);
@@ -503,6 +560,49 @@ pub const LEFT: usize = core::mem::offset_of!(Cpu, blocks_left);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rv64_snapshots_check_the_full_key_profile_and_both_ends() {
+        assert!(!Rv64Block::default().matches(0, false, true));
+        let pc = 0xffff_ffc0_0000_0002;
+        let first = Rv64Block::new(pc, 0, 0, 6, false, true);
+        assert!(first.matches(pc, false, true));
+        assert!(!first.matches(2, false, true));
+        assert!(!first.matches(pc, true, true));
+        assert!(!first.matches(pc, false, false));
+        let last = Rv64Block::new(0xf00, L2_CODE - 1, L2_SOURCE - 256, 256, true, false);
+        assert_eq!((last.bytes(), last.source()), (256, L2_SOURCE - 256));
+        assert!(!last.matches(last.pc, true, true));
+        for bad in [
+            Rv64Block {
+                pc: pc + 1,
+                ..first
+            },
+            Rv64Block { pc: 4092, ..first },
+            Rv64Block {
+                code: L2_CODE as u32,
+                ..first
+            },
+            Rv64Block {
+                meta: first.meta | 2,
+                ..first
+            },
+            Rv64Block {
+                meta: first.meta | (L2_SOURCE as u32 - 4),
+                ..first
+            },
+            Rv64Block {
+                meta: first.meta | (1 << 20),
+                ..first
+            },
+            Rv64Block {
+                meta: first.meta | (256 << 20),
+                ..first
+            },
+        ] {
+            assert!(!bad.matches(bad.pc, false, true));
+        }
+    }
 
     #[test]
     fn cached_blocks_require_the_full_pc_and_bounded_offsets() {

@@ -33,7 +33,7 @@ vectors:
     .quad arm_linux_dispatch, arm_reuse_dispatch, arm_disk_dispatch
     .quad rv64_fault, rv64_refill, rv64_instruction
     .quad rv64_dispatch, rv64_trap, rv64_system
-    .quad rv64_sbi_dispatch
+    .quad rv64_sbi_dispatch, rv64_reuse_dispatch
 trap:
     // Reached from the JIT, a redirected #PF, or a host fetch failure.
     // A data miss can instead request host MMIO. In both cases unwind
@@ -172,7 +172,7 @@ arm_event:
     pop r10
     pop r9
     .endm
-rv64_sbi_dispatch:
+    .macro rv64_poll_events
     // A completed ECALL must reach the host even on the last allowed block.
     mov edx, [r15 + {rv64_event}]
     test edx, edx
@@ -190,6 +190,18 @@ rv64_sbi_dispatch:
 3:
     dispatch_helper rv64_poll
 2:
+    .endm
+rv64_reuse_dispatch:
+    rv64_poll_events
+    lookup {rv64_time}, rv64_probe, {exec_key}, {exec_left}, 1
+rv64_probe:
+    dispatch_helper rv64_reuse_fetch
+    // Rejoin after polling. Only the successful L1 lookup charges a hit.
+    cmp eax, 2
+    je 2b
+    jmp rv64_fetched
+rv64_sbi_dispatch:
+    rv64_poll_events
     lookup {rv64_time}, rv64_miss, {exec_key}, {exec_left}, 1
 rv64_dispatch:
     cmp dword ptr [r15 + {exec_left}], 0
@@ -197,6 +209,7 @@ rv64_dispatch:
     lookup 0, rv64_miss, {exec_key}, {exec_left}, 1
 rv64_miss:
     dispatch_helper rv64_fetch
+rv64_fetched:
     test eax, eax
     jnz exit_miss
     jmp [r15 + {exec_trap}]

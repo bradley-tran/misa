@@ -457,17 +457,14 @@ impl FlatVm {
         )
     }
 
-    pub fn sv39(backend: Backend, plan: &Plan, ram_bytes: usize) -> Result<Self, String> {
+    pub fn sv39(
+        backend: Backend,
+        plan: &Plan,
+        ram_bytes: usize,
+        cache: CacheMode,
+    ) -> Result<Self, String> {
         assert!(!plan.legacy);
-        Self::start(
-            backend,
-            plan,
-            &[],
-            Memory::Sv39,
-            ram_bytes,
-            CacheMode::Classic,
-            None,
-        )
+        Self::start(backend, plan, &[], Memory::Sv39, ram_bytes, cache, None)
     }
 
     fn start(
@@ -570,7 +567,7 @@ impl FlatVm {
         &mut self,
         key: u64,
         code: &Code,
-        snapshot: std::ops::Range<usize>,
+        snapshot: impl Into<whp::Snapshot>,
     ) -> Result<(), String> {
         self.cache
             .install(self.vm.storage(), key, &code.0, snapshot)?;

@@ -1,7 +1,8 @@
 # Boot the same stock ELF on QEMU and Misa, diskless by default.
-param([switch]$Shell, [switch]$Bench)
+param([switch]$Shell, [switch]$Bench, [switch]$CompareCache)
 $ErrorActionPreference = 'Stop'
-if ($Shell -and $Bench) { throw 'Choose either -Shell or -Bench' }
+if ($CompareCache) { $Bench = $true }
+if ($Shell -and $Bench) { throw 'Choose -Shell, -Bench or -CompareCache' }
 $withDisk = $Shell -or $Bench
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
@@ -38,13 +39,13 @@ try {
         if ($Text -cnotmatch $markers) { throw "$Label missing memory workload, checksum or shutdown" }
     }
 
-    $image = 'misa-rv64-sbi:0.10.3'
+    $image = 'misa-rv64-sbi:0.10.4'
     $build = @('buildx','build','--platform','linux/amd64','--load','-t',$image,
                '-f','tests/rv64-sbi/Dockerfile','tests')
     if ($withDisk) {
         $seed = "$output/rootfs.img"
         $before = (Get-FileHash -LiteralPath $seed).Hash.ToLowerInvariant()
-        $image = 'misa-netbsd:0.10.3'
+        $image = 'misa-netbsd:0.10.4'
         $build = @('buildx','build','--platform','linux/amd64','--load','-t',$image,'--target','reference','netbsd')
     }
     $native = Get-Command docker -ErrorAction SilentlyContinue
@@ -92,24 +93,43 @@ try {
     if ($Bench) {
         Assert-MisaNetBsdWorkload $text 'QEMU'
         Write-Output 'QEMU memory checksum and shutdown passed'
-        $results = 'target/misa-bench/netbsd/quick'
-        cargo run --locked --release -- netbsd $kernel --disk $seed --bench --quick
+        $results = 'target/misa-bench/netbsd'
+        $command = @('netbsd', $kernel, '--disk', $seed, '--bench', '--quick')
+        $variants = @('')
+        if ($CompareCache) {
+            $command += '--compare-cache'
+            $results += '/compare-cache'
+            $variants = @('/classic','/large','/reuse')
+        }
+        $results += '/quick'
+        cargo run --locked --release -- @command
         if ($LASTEXITCODE) { throw "NetBSD comparison failed. See $results/logs" }
         if ((Get-FileHash -LiteralPath $seed).Hash -ne $before) { throw 'Modified the NetBSD seed' }
         $digest = $null
         foreach ($round in 0..3) {
             foreach ($backend in 'shadow','tlb64','tlb256','tlb1024') {
-                $serial = "$results/logs/$round/$backend/serial.log"
-                $text = Get-Content -Raw -LiteralPath $serial
-                Assert-MisaNetBsdConsole $text $serial
-                Assert-MisaNetBsdWorkload $text $serial
-                $actual = (Get-FileHash -LiteralPath $serial).Hash
-                if ($digest -and $actual -ne $digest) { throw "$serial mismatch" }
-                $digest = $actual
+                foreach ($variant in $variants) {
+                    $serial = "$results/logs/$round/$backend$variant/serial.log"
+                    $text = Get-Content -Raw -LiteralPath $serial
+                    Assert-MisaNetBsdConsole $text $serial
+                    Assert-MisaNetBsdWorkload $text $serial
+                    $actual = (Get-FileHash -LiteralPath $serial).Hash
+                    if ($digest -and $actual -ne $digest) { throw "$serial mismatch" }
+                    $digest = $actual
+                }
             }
         }
-        if ((Import-Csv "$results/samples.csv").Count -ne 24 -or (Import-Csv "$results/summary.csv").Count -ne 8) {
+        $samples = Import-Csv "$results/samples.csv"
+        if ($samples.Count -ne (24 * $variants.Count) -or
+            (Import-Csv "$results/summary.csv").Count -ne (8 * $variants.Count)) {
             throw 'Incomplete quick comparison'
+        }
+        if ($CompareCache) {
+            foreach ($sample in $samples) {
+                if ($sample.cache -eq 'reuse') {
+                    if ($sample.phase -eq 'boot' -and [long]$sample.l2_hits -le 0) { throw 'No reuse during boot' }
+                } elseif ([long]$sample.l2_probes -ne 0) { throw 'Unexpected L2 probe in control' }
+            }
         }
         Write-Output "NetBSD comparison passed. See $results and $run/qemu.log"
         return

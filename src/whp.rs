@@ -4,7 +4,7 @@ mod cache;
 pub(crate) mod counters;
 pub(crate) mod dirty;
 use crate::abi::*;
-pub(crate) use cache::{CodeCache, Occupancy};
+pub(crate) use cache::{CodeCache, Occupancy, Snapshot};
 use std::{mem::size_of_val, ptr, slice};
 use windows_sys::Win32::System::{Hypervisor::*, Memory::*};
 
@@ -245,7 +245,7 @@ impl Vm {
     }
 
     pub fn install_sv39(&mut self, handler: u64) {
-        let mapped = self.main.size;
+        let mapped = self.local_base() + self.local.as_ref().map_or(0, |l| l.size);
         install_x64(self.memory(), handler, mapped, true);
     }
 

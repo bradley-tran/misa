@@ -45,8 +45,8 @@ fn run() -> Result<(), String> {
            --stop-after-timer requires rv64-sbi and stops on return from a serviced timer interrupt
        misa netbsd <kernel> --disk <seed.img> (--shell|--smoke) [--backend shadow|tlb64|tlb256|tlb1024|all]
            Boots a private copy of a 32 MiB NetBSD disk. --shell requires one backend.
-       misa netbsd <kernel> --disk <seed.img> --bench [--quick]
-           Measures boot and shuffled memory updates on all four backends.
+       misa netbsd <kernel> --disk <seed.img> --bench [--quick] [--compare-cache]
+           Measures boot and memory on all four backends. --compare-cache runs classic, large and reuse.
        misa linux <Image> [--shell|--timer|--smoke] [--ram-only] [--ram MiB] [--backend shadow|tlb64|tlb256|tlb1024|all]
        misa linux <Image> --bench [--quick] [--compare-cache]
        misa linux <Image> --arch arm [--shell|--timer|--smoke] [--ram-only] [--ram 128] [--backend shadow|tlb256|all]

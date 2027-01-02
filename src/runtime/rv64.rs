@@ -29,8 +29,46 @@ unsafe fn memory<'a>() -> (&'a mut Context, &'a mut [u64]) {
 
 #[unsafe(no_mangle)]
 extern "C" fn rv64_fetch() -> u32 {
+    fetch(false)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rv64_reuse_fetch() -> u32 {
+    fetch(true)
+}
+
+// Each saved instruction is part of the same checked page. Use halfwords
+// even for 32-bit instructions, which may start at PC + 2.
+fn unchanged(ram: &[u64], pa: usize, snapshots: usize, block: Rv64Block) -> bool {
+    let source = (snapshots + block.source()) as *const u16;
+    for i in 0..block.bytes() / 2 {
+        let at = pa + i * 2;
+        let Some(&word) = ram.get(at / 8) else { stop::<BUG>() };
+        let half = (word >> ((at & 6) * 8)) as u16;
+        // SAFETY: matches bounds the complete aligned snapshot.
+        if half != unsafe { *source.add(i) } {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(always)]
+fn fetch(reuse: bool) -> u32 {
     let (ctx, ram) = unsafe { memory() };
-    match sv39::fetch(ram, &ctx.sys, ctx.exec.key, ctx.rvc != 0) {
+    let pc = ctx.exec.key;
+    let index = HIGH + RAM + size_of_val(ram);
+    let candidate = if reuse {
+        ctx.reuse.probes += 1;
+        // SAFETY: only the reuse dispatcher reaches here. Its host appends
+        // a read-only, complete 65536-entry index immediately after RAM.
+        let block = unsafe { *(index as *const Rv64Block).add(Rv64Block::slot(pc)) };
+        block.matches(pc, ctx.sys.satp == 0, ctx.rvc != 0).then_some(block)
+    } else {
+        None
+    };
+    // This single walk also sets A and supplies the host on a miss.
+    match sv39::fetch(ram, &ctx.sys, pc, ctx.rvc != 0) {
         Ok(fetch) => {
             if ctx.sys.config.sbi != 0
                 && ctx.sys.satp != 0
@@ -39,9 +77,21 @@ extern "C" fn rv64_fetch() -> u32 {
                 ctx.sv39_fetch = 1;
             }
             ctx.fetch = fetch;
+            if let Some(block) = candidate {
+                if fetch.suffix_plus_one == 0 && unchanged(ram, fetch.pa as usize, index + L2_INDEX, block) {
+                    let slot = HIGH + dispatch_slot(pc);
+                    let target = index + CacheLayout::BASE.code_offset() + block.code as usize;
+                    // SAFETY: the VP exclusively owns the aligned L1 slot.
+                    unsafe { (slot as *mut [u64; 2]).write([pc, target as u64]) };
+                    ctx.reuse.hits += 1;
+                    return 2;
+                }
+                ctx.reuse.changed += 1;
+            }
             1
         }
         Err((cause, value)) => {
+            ctx.reuse.denied += u64::from(candidate.is_some());
             ctx.exec.left -= 1;
             ctx.sys.time = ctx.sys.time.wrapping_add(ctx.sys.config.sbi.into());
             ctx.exec.fault_kind = cause;

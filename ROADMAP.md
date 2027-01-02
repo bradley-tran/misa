@@ -6,6 +6,8 @@ The [RV32 SBI machine](README.md#rv32-sbi-machine) runs Linux and a
 standalone supervisor. The [RV64 SBI machine](README.md#rv64-sbi-machine)
 boots [NetBSD 11.1](README.md#boot-netbsd) into a disposable single-user shell
 and runs a standalone supervisor. Both ELFs also boot on QEMU with OpenSBI.
+The [v0.10.4 comparison](benchmarks/v0.10.4/report.md) separates the
+effects of x64 code capacity and translated block reuse inside WHP.
 The [v0.10.3 comparison](benchmarks/v0.10.3/report.md) measures NetBSD
 boot and the same shuffled 8 MiB memory workload used on RV32 Linux.
 
@@ -870,6 +872,40 @@ verified 390 RV64, 450 RV32, 300 ARM register and 564 profile-guided
 trials plus all eleven Linux comparisons. Both Linux image builds
 reproduced every pinned artifact. Both managed Linux disks and all four
 seed images retained their pre-test digests.
+
+## v0.10.4 — Faster NetBSD boots through RV64 block reuse (complete)
+
+Run `.\netbsd\smoke.ps1 -CompareCache` for the quick check and
+[`--bench --compare-cache`](README.md#measure-netbsd-block-reuse) for the
+full comparison. After a first-level dispatch miss, the [RV64 runtime](src/runtime/rv64.rs)
+can now recover translated code inside WHP. It checks the full PC, Bare
+or Sv39 addressing, compressed instruction setting, fetch permissions
+and every saved instruction byte before dispatch.
+
+The [report](benchmarks/v0.10.4/report.md) compares the original code
+cache, a larger cache alone and the same larger cache with reuse.
+All 132 measured trials and 12 warm-ups agreed on guest behavior.
+Each boot to the prompt executed 27,834,630 blocks.
+
+| Backend | Classic | Large | Reuse | Reduction from classic |
+| --- | ---: | ---: | ---: | ---: |
+| Shadow | 7,599.9 ms | 7,431.8 ms | 905.7 ms | 88.08% |
+| TLB64 | 7,827.0 ms | 7,589.9 ms | 941.0 ms | 87.98% |
+| TLB256 | 7,818.0 ms | 7,575.8 ms | 927.8 ms | 88.13% |
+| TLB1024 | 7,813.9 ms | 7,577.7 ms | 936.0 ms | 88.02% |
+
+Reuse exceeded the 20% median boot improvement target on every backend
+and beat the larger cache alone in all 44 boot pairs. It is now the
+default for NetBSD disk sessions and adds 8 MiB outside guest RAM.
+On shadow, boot translations fell from 1,454,910 to 66,498. The shuffled
+memory loop fell from 53.34 to 31.92 ms with the same 12,855 data refills.
+
+All 365 release tests including WHP, seventeen ELF examples, three demos,
+the standalone QEMU supervisor and the NetBSD timer, shell, console,
+memory and cache checks passed. Both Linux smoke and checkpoint suites
+passed. Quick comparisons verified 390 RV64, 450 RV32, 300 ARM register
+and 564 profile-guided trials plus all eleven Linux comparisons. Both
+managed disks and all four seed images retained their SHA-256 digests.
 
 ## Planned milestones
 

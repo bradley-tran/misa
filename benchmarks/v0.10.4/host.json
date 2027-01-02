@@ -1,0 +1,35 @@
+{
+    "misa":  "0.10.4",
+    "started_utc":  "2027-01-02T14:19:13.3822054Z",
+    "cpu":  "AMD Ryzen 7 4800H with Radeon Graphics",
+    "windows_build":  "26300.10251",
+    "rustc":  "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "profile":  "release",
+    "arch":  "rv64",
+    "guest":  "NetBSD 11.1 GENERIC64",
+    "caches":  [
+                   "classic",
+                   "large",
+                   "reuse"
+               ],
+    "l1_slots":  4096,
+    "enlarged_extra_bytes":  8388608,
+    "enlarged_code_bytes":  6291456,
+    "l2_slots":  65536,
+    "snapshot_bytes":  1048576,
+    "ram_mib":  128,
+    "disk_mib":  32,
+    "memory_pages":  2048,
+    "memory_passes":  256,
+    "seed":  "0x4d495341",
+    "checksum":  "ba250d9a",
+    "backends":  [
+                     "shadow",
+                     "tlb64",
+                     "tlb256",
+                     "tlb1024"
+                 ],
+    "warmup_rounds":  1,
+    "measured_rounds":  11,
+    "quick":  false
+}

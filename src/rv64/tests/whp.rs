@@ -7,6 +7,7 @@ mod atomics;
 mod board;
 mod compressed;
 mod float;
+mod reuse;
 mod supervisor;
 
 const END: u32 = 0x0010_0073; // EBREAK

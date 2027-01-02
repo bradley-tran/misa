@@ -152,6 +152,7 @@ pub struct Context {
     pub transfer: Transfer,
     pub mmio_pa: u32,
     pub timer: TimerCheck,
+    pub reuse: ReuseCounts,
 }
 
 const _: () = assert!(size_of::<Context>() <= PAGE);
